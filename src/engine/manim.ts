@@ -1,9 +1,9 @@
 import {
-  SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, resolveSceneBackground,
-  sceneBackgroundGeometry, sceneDuration, type Clip, type NodeStyle, type Obj2D, type Project, type SceneObject,
+  DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, resolveSceneBackground,
+  sceneBackgroundGeometry, sceneDuration, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type Project, type SceneObject,
 } from '../types';
 import { svgWithVertices } from './vertices';
-import { expressionToPython, normalizePlane } from './cartesianPlane';
+import { dashPattern, expressionToPython, normalizePlane } from './cartesianPlane';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
 
@@ -139,8 +139,24 @@ function pathCode(object: Obj2D, unit: number, strokeWidth: number) {
   return { points: points.length ? `np.array([${points.join(', ')}])` : null, tips: [tip(start), tip(end)].filter((list): list is string[] => !!list && list.length >= 3) };
 }
 
-/** Plano cartesiano → `NumberPlane` de Manim (cuadrícula, subcuadrícula, ejes con punta Stealth, coordenadas). */
-function planeCode(object: Obj2D, style: NodeStyle, width: number, height: number) {
+/**
+ * Estilo discontinuo / punteado → parámetros de Manim (`dash_length` en unidades de Manim y `dashed_ratio`).
+ * `null` para trazo continuo. Los puntos se aproximan con guiones cortos de longitud igual al grosor.
+ */
+function manimDash(dash: PlaneDash | undefined, width: number, pxUnit: number) {
+  const pattern = dashPattern(dash, width);
+  if (!pattern) return null;
+  const on = dash === 'dotted' ? Math.max(0.5, width) : pattern[0];
+  const period = on + pattern[1];
+  return { length: on * pxUnit, period: period * pxUnit, ratio: on / period };
+}
+
+/**
+ * Plano cartesiano → `NumberPlane` de Manim (cuadrícula, subcuadrícula, ejes con punta Stealth, coordenadas).
+ * `ownGuides`: puntos cuyas líneas guía tienen clip propio (`guide:<id>`); sus líneas se añaden aparte del
+ * VGroup del punto para que `Create(...)` las trace en su propio momento.
+ */
+function planeCode(object: Obj2D, style: NodeStyle, width: number, height: number, ownGuides: ReadonlySet<string> = new Set()) {
   const plane = normalizePlane(object.plane);
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
@@ -188,18 +204,36 @@ function planeCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
     const to = Math.min(plot.xEnd ?? plane.xMax, plane.xMax);
     if (!body || !(to > from)) continue;
     const id = `${name}_${plot.id}`;
-    commands.push(`${id} = ${name}.plot(lambda x: ${body}, x_range=[${n(from)}, ${n(to)}], color=${color(plot.color)}, stroke_width=${n(plot.width)})`, `${name}.add(${id})`);
+    commands.push(`${id} = ${name}.plot(lambda x: ${body}, x_range=[${n(from)}, ${n(to)}], color=${color(plot.color)}, stroke_width=${n(plot.width)})`);
+    const dash = manimDash(plot.strokeDash, plot.width, pxUnit);
+    if (dash) commands.push(`${id} = DashedVMobject(${id}, num_dashes=max(2, int(${id}.get_arc_length() / ${n(dash.period)})), dashed_ratio=${n(dash.ratio)})`);
+    // Halo: trazo de fondo más ancho (background stroke), dibujado bajo la curva y animado con ella.
+    if (plot.outlineWidth && plot.outlineWidth > 0) {
+      commands.push(`${id}.set_stroke(color=${color(plot.outlineColor ?? '#000000')}, width=${n(plot.width + 2 * plot.outlineWidth)}, opacity=1, background=True)`);
+    }
+    commands.push(`${name}.add(${id})`);
   }
   for (const point of plane.points ?? []) {
     // Igual que en el editor, los puntos fuera del rango del plano no se dibujan.
     if (!point.visible || point.x < plane.xMin || point.x > plane.xMax || point.y < plane.yMin || point.y > plane.yMax) continue;
     const id = `${name}_${point.id}`;
     const at = `${name}.c2p(${n(point.x)}, ${n(point.y)})`;
-    commands.push(`${id}_dot = Dot(${at}, color=${color(point.color)}, radius=${n(point.radius * pxUnit)})`);
+    const ring = point.strokeWidth && point.strokeWidth > 0
+      ? `, stroke_color=${color(point.strokeColor ?? '#FFFFFF')}, stroke_width=${n(point.strokeWidth)}` : '';
+    commands.push(`${id}_dot = Dot(${at}, color=${color(point.color)}, radius=${n(point.radius * pxUnit)}${ring})`);
     const parts = [`${id}_dot`];
     if (point.showGuideLines) {
-      commands.push(`${id}_lines = ${name}.get_lines_to_point(${at}, color=${color(point.color)}, stroke_width=1.4)`);
-      parts.push(`${id}_lines`);
+      const guideWidth = point.guideWidth ?? DEFAULT_GUIDE_WIDTH;
+      const dash = manimDash(point.guideDash ?? 'dashed', guideWidth, pxUnit);
+      const lineFunc = dash
+        ? `line_func=DashedLine, line_config={"dash_length": ${n(dash.length)}, "dashed_ratio": ${n(dash.ratio)}, "stroke_opacity": 0.85}`
+        : 'line_func=Line, line_config={"stroke_opacity": 0.85}';
+      commands.push(`${id}_lines = ${name}.get_lines_to_point(${at}, ${lineFunc}, color=${color(point.guideColor ?? point.color)}, stroke_width=${n(guideWidth)})`);
+      if (ownGuides.has(point.id)) {
+        // Guías con animación propia: se trazan desde el punto hacia los ejes (como en el editor) y no forman
+        // parte del VGroup del punto, así `GrowFromPoint(punto)` y `Create(guías)` son independientes.
+        commands.push(`for _line in ${id}_lines:`, '    _line.reverse_points()', '    _line.submobjects.reverse()', `${name}.add(${id}_lines)`);
+      } else parts.push(`${id}_lines`);
     }
     if (point.label) {
       commands.push(`${id}_label = MathTex(${quoted(point.label)}, font_size=${n(Math.max(4, plane.numberSize * 1.3 * pxUnit * 100))}, color=${color(point.color)}).next_to(${id}_dot, UR, buff=${n(3 * pxUnit)})`);
@@ -215,8 +249,8 @@ function planeCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
   return commands;
 }
 
-function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles']) {
-  if (object.plane) return planeCode(object, style, width, height);
+function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>) {
+  if (object.plane) return planeCode(object, style, width, height, ownGuides);
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
   const info = object.kind === 'formula' && object.tex && !object.vector ? texInfo(object) : null;
@@ -318,12 +352,25 @@ function colorChangeCode(clip: Clip, variable: string, defaultStrokeWidth?: numb
 }
 
 /**
- * Animación Manim de un clip dirigido a una gráfica (`o1_f1`) o a un punto (`o1_pt1`, VGroup con su círculo,
- * líneas guía y etiqueta) de un plano. `null` si el elemento no existe o no se exportó.
+ * Animación Manim de un clip dirigido a una gráfica (`o1_f1`), a un punto (`o1_pt1`, VGroup con su círculo,
+ * líneas guía y etiqueta) o a las líneas guía de un punto (`o1_pt1_lines`) de un plano.
+ * `null` si el elemento no existe o no se exportó.
  */
-function planeSubAnimation(clip: Clip, plane: NonNullable<Obj2D['plane']>, variable: string, kind: 'plot' | 'point', id: string) {
+function planeSubAnimation(clip: Clip, plane: NonNullable<Obj2D['plane']>, variable: string, kind: 'plot' | 'point' | 'guide', id: string) {
   const geometry = normalizePlane(plane);
   const duration = `run_time=${n(clip.duration)}`;
+  if (kind === 'guide') {
+    const point = geometry.points?.find((entry) => entry.id === id);
+    if (!point?.visible || !point.showGuideLines || point.x < geometry.xMin || point.x > geometry.xMax
+      || point.y < geometry.yMin || point.y > geometry.yMax) return null;
+    // Create / Write: cada línea se traza desde el punto hacia su eje, con un leve escalonado entre ambas.
+    if (clip.type === 'draw') return `AnimationGroup(*[Create(_line) for _line in ${variable}], lag_ratio=0.6, ${duration})`;
+    if (clip.type === 'appear') return `FadeIn(${variable}, ${duration})`;
+    if (clip.type === 'indicate') return `Indicate(${variable}, scale_factor=1, color=${quoted(cssColor(String(clip.parameters.color)) ?? '#ffff00')}, ${duration})`;
+    if (clip.type === 'colorChange') return colorChangeCode(clip, variable);
+    if (clip.type === 'disappear') return disappearCode(clip, variable);
+    return null;
+  }
   if (kind === 'plot') {
     const plot = geometry.plots?.find((entry) => entry.id === id);
     if (!plot?.visible || !expressionToPython(plot.expression)) return null;
@@ -679,12 +726,12 @@ export function generateManim(project: Project): { script: string; notes: string
     const sub = planeSubElementOf(clip);
     if (sub || clip.parameters.subElementId !== undefined) {
       // Clip independiente de una gráfica o punto del plano (`Create(graph)`, `GrowFromCenter(dot)`…).
-      const code = sub && object.plane ? planeSubAnimation(clip, object.plane, `${object.id}_${sub.id}`, sub.kind, sub.id) : null;
+      const target = sub ? `${object.id}_${sub.id}${sub.kind === 'guide' ? '_lines' : ''}` : '';
+      const code = sub && object.plane ? planeSubAnimation(clip, object.plane, target, sub.kind, sub.id) : null;
       if (!sub || !code) {
-        notes.add('Se omitieron clips de gráficas o puntos de un plano que ya no existen o no se exportan.');
+        notes.add('Se omitieron clips de gráficas, puntos o líneas guía de un plano que ya no existen o no se exportan.');
         continue;
       }
-      const target = `${object.id}_${sub.id}`;
       const start = Math.max(clip.start, ends.get(target) ?? 0);
       if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
       ends.set(target, start + clip.duration);
@@ -805,17 +852,25 @@ export function generateManim(project: Project): { script: string; notes: string
   }
   events.sort((a, b) => a.start - b.start);
   if (project.objects.some((object) => object.plane?.plots?.length)) notes.add('Gráficas f(x): Manim no recorta al área del plano; las funciones con dominio restringido o asíntotas pueden requerir ajustar x_range o discontinuities.');
-  if (project.objects.some((object) => object.plane)) notes.add('Planos cartesianos: se exportan como NumberPlane; el tamaño de los números y los grosores se aproximan a las unidades de Manim.');
+  if (project.objects.some((object) => object.plane)) notes.add('Planos cartesianos: se exportan como NumberPlane; el tamaño de los números, los grosores y los guiones (DashedLine / DashedVMobject) se aproximan a las unidades de Manim.');
   if (svg) notes.add('Los SVG se incrustan. Manim interpreta sus estilos y filtros según su compatibilidad.');
   if (project.voice || project.clips.some((clip) => clip.sound)) notes.add('El audio queda fuera del script.');
   const background = resolveSceneBackground(project);
   if (project.background === 'grid' && !project.sceneBackground) notes.add('La cuadrícula clásica se exporta como fondo liso (usa una plantilla de fondo para exportar la retícula).');
   if (Object.entries(project.styles).some(([id, style]) => id.includes('.') && Object.keys(style).some((key) => key !== 'vertices'))) notes.add('Los estilos del inspector aplicados a nodos SVG no se trasladan a Manim.');
 
+  // Puntos cuyas líneas guía tienen clip propio (`guide:<id>`), por plano.
+  const ownGuides = new Map<string, Set<string>>();
+  for (const clip of project.clips) {
+    const sub = planeSubElementOf(clip);
+    if (sub?.kind !== 'guide') continue;
+    const owner = clip.targetId.split('.')[0];
+    ownGuides.set(owner, (ownGuides.get(owner) ?? new Set()).add(sub.id));
+  }
   const body = [
     ...backgroundCode(background, w, h),
     ...project.objects.flatMap((object, index) =>
-      [...objectCode(object, project.styles[object.id] ?? {}, w, h, project.styles), `${object.id}.set_z_index(${index})`, '']),
+      [...objectCode(object, project.styles[object.id] ?? {}, w, h, project.styles, ownGuides.get(object.id)), `${object.id}.set_z_index(${index})`, '']),
   ];
   // Grupos guardados con etiqueta → VGroup con nombre (solo agrupan; no cambian el orden ni las animaciones).
   for (const group of project.savedGroups ?? []) {

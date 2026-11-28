@@ -24,6 +24,37 @@ const PLANE_PHASES: Record<string, [number, number]> = { grid: [0, 0.5], axis: [
 
 type Props = Record<string, string>;
 
+/**
+ * `stroke-dasharray` que muestra solo los primeros `progress × length` de un trazo discontinuo o punteado
+ * (patrón `pattern`, p. ej. `"6 5"` o `"0 4"`) y oculta el resto: «Create» sin convertir la guía en línea continua.
+ * Devuelve `null` si no hay patrón válido o si haría falta un número desmesurado de tramos.
+ */
+function dashedReveal(pattern: string | null, length: number, progress: number): string | null {
+  if (!pattern || !(length > 0)) return null;
+  const base = pattern.trim().split(/[\s,]+/).map(Number);
+  if (!base.length || base.some((v) => !Number.isFinite(v) || v < 0)) return null;
+  const unit = base.length % 2 ? [...base, ...base] : base;
+  const period = unit.reduce((a, b) => a + b, 0);
+  if (!(period > 0) || length / period > 600) return null;
+  const visible = length * clamp01(progress);
+  if (visible <= 0) return `0 ${length * 2}`;
+  if (visible >= length) return unit.join(' ');
+  const hide = length * 2;
+  const out: number[] = [];
+  let at = 0;
+  for (let k = 0; at < visible; k = (k + 2) % unit.length) {
+    const dash = Math.min(unit[k], visible - at);
+    at += dash;
+    if (at >= visible) { out.push(dash, hide); return out.map((v) => v.toFixed(3)).join(' '); }
+    out.push(dash, unit[k + 1]);
+    at += unit[k + 1];
+  }
+  // El último hueco ya alcanzó el progreso: se alarga para ocultar el resto (sin tramos de longitud 0,
+  // que con extremos redondeados pintarían un punto de más).
+  out[out.length - 1] = hide;
+  return out.map((v) => v.toFixed(3)).join(' ');
+}
+
 export interface NodeInfo {
   id: string;
   name: string;
@@ -1369,11 +1400,14 @@ export class SceneRuntime {
       const n = this.nodes.get(id);
       if (!n) continue;
       // Las gráficas y puntos con clip de entrada propio no siguen el `Create` del plano base.
+      // Se comprueban todos los sub-elementos ancestros: las guías (`guide:<id>`) van anidadas en su punto.
       const owned = n.isRoot ? this.ownedSubs.get(id) : undefined;
-      const geoms = this.geomsOf(n).filter((el) => {
-        const sub = owned && el.closest('[data-mm-sub]')?.getAttribute('data-mm-sub');
-        return !(sub && owned!.has(sub));
-      });
+      const geoms = owned ? this.geomsOf(n).filter((el) => {
+        for (let sub = el.closest('[data-mm-sub]'); sub; sub = sub.parentElement?.closest('[data-mm-sub]') ?? null) {
+          if (owned.has(sub.getAttribute('data-mm-sub') ?? '')) return false;
+        }
+        return true;
+      }) : this.geomsOf(n);
       if (!geoms.length) continue;
       if (n.isRoot) this.objs.get(id)?.svg.querySelectorAll('[data-mm-tip]').forEach((tip) => mul(tip, 'fill-opacity', clamp01((st.draw! - 0.8) / 0.2), 1));
       const glyphCount = n.isRoot ? this.objs.get(id)?.glyphs.length ?? 0 : 0;
@@ -1415,8 +1449,10 @@ export class SceneRuntime {
         const hasFill = fill !== 'none';
         const hasStroke = stroke !== 'none' && sw > 0;
         if (hasStroke) {
-          pr['stroke-dasharray'] = String(info.dashLen);
-          pr['stroke-dashoffset'] = String(info.dashLen * (1 - ps));
+          // Trazos discontinuos / punteados (`data-mm-dash`): se revelan conservando su patrón.
+          const dashed = dashedReveal(el.getAttribute('data-mm-dash'), info.dashLen, ps);
+          pr['stroke-dasharray'] = dashed ?? String(info.dashLen);
+          pr['stroke-dashoffset'] = dashed ? '0' : String(info.dashLen * (1 - ps));
           if (ps <= 0) pr['stroke-opacity'] = '0';
           if (hasFill) mul(el, 'fill-opacity', pf, info.fillOpacity);
         } else if (hasFill) {
@@ -1498,8 +1534,9 @@ export class SceneRuntime {
   }
 
   /**
-   * Los clips con `parameters.subElementId` (`plot:<id>` / `point:<id>`) se redirigen al grupo SVG de ese
-   * elemento y se animan como un nodo hijo. `Create` sobre un punto equivale a «brotar». Los clips cuyo
+   * Los clips con `parameters.subElementId` (`plot:<id>` / `point:<id>` / `guide:<id>`) se redirigen al grupo SVG
+   * de ese elemento y se animan como un nodo hijo. `Create` sobre un punto equivale a «brotar»; sobre sus guías,
+   * traza cada línea desde el punto hacia su eje (conservando el patrón discontinuo/punteado). Los clips cuyo
    * elemento ya no existe se omiten. Un elemento con clip de entrada (`draw`/`appear`) queda oculto hasta su inicio.
    */
   private resolveSubClips(clips: Clip[]): Clip[] {

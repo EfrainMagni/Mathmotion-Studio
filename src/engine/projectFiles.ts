@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SOUND_IDS, parseFocusTargets, parseObjectIds, pruneFocusClips, pruneGroupClips,
+  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_SUB_ID, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SOUND_IDS, parseFocusTargets, parseObjectIds, pruneFocusClips, pruneGroupClips,
   pruneSavedGroups, type Obj2D, type Project,
 } from '../types';
 import { prepareSvg } from './svgImport';
@@ -22,13 +22,21 @@ const term = z.object({
 });
 const hex = z.string().regex(/^#[\da-f]{3,8}$/i);
 const planeItemId = z.string().regex(/^[a-z]{1,3}\d{1,6}$/);
+const planeDash = z.enum(['solid', 'dashed', 'dotted']);
 const planePlot = z.object({
   id: planeItemId, expression: z.string().max(200), color: hex, width: positive,
-  xStart: number.optional(), xEnd: number.optional(), visible: z.boolean(),
+  xStart: number.optional(), xEnd: number.optional(),
+  // Estilo de trazo y halo: opcionales (proyectos antiguos); `normalizePlane` acota los rangos al abrir.
+  strokeDash: planeDash.optional(), outlineColor: hex.optional(), outlineWidth: nonnegative.optional(),
+  visible: z.boolean(),
 });
 const planePoint = z.object({
   id: planeItemId, x: number, y: number, color: hex, radius: positive,
-  label: z.string().max(24).optional(), showGuideLines: z.boolean().optional(), visible: z.boolean(),
+  label: z.string().max(24).optional(), showGuideLines: z.boolean().optional(),
+  // Contorno del punto y estilo de sus líneas guía: opcionales, con valores por defecto seguros.
+  strokeColor: hex.optional(), strokeWidth: nonnegative.optional(),
+  guideColor: hex.optional(), guideWidth: positive.optional(), guideDash: planeDash.optional(),
+  visible: z.boolean(),
 });
 /** Plano cartesiano: todos los campos son opcionales; `normalizePlane` completa y sanea al abrir. */
 const plane = z.object({
@@ -103,7 +111,7 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
     (input.term !== undefined && !/^t[1-9]\d*$/.test(String(input.term))) ||
     (input.toTerm !== undefined && !/^t[1-9]\d*$/.test(String(input.toTerm))) ||
     (input.glyphs !== undefined && !/^[\d,\s-]*$/.test(String(input.glyphs))) ||
-    (input.subElementId !== undefined && !/^(plot|point):[a-z]{1,3}\d{1,6}$/.test(String(input.subElementId))) ||
+    (input.subElementId !== undefined && !PLANE_SUB_ID.test(String(input.subElementId))) ||
     // Transformación de grupo: listas de ids de objeto raíz separadas por comas.
     (input.sourceObjectIds !== undefined && !objectIdList.safeParse(input.sourceObjectIds).success) ||
     (input.targetObjectIds !== undefined && !objectIdList.safeParse(input.targetObjectIds).success) ||

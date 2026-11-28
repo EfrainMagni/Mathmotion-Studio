@@ -3,9 +3,9 @@ import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, Copy, Italic,
 import { GROUP_STAGGER_MAX, actions, defaultClipParams, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
-  ARC_LIMITS, DEFAULT_ARC, DEFAULT_TEXT_STYLE, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
+  ARC_LIMITS, DEFAULT_ARC, DEFAULT_TEXT_STYLE, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
-  type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type TextAlign, type TextStyle,
+  type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type TextAlign, type TextStyle,
 } from '../types';
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
@@ -719,7 +719,7 @@ function OptionalNumber({ value, placeholder, label, onCommit }: {
   );
 }
 
-/** Crea un clip independiente para una gráfica o un punto del plano, en el instante actual del cabezal. */
+/** Crea un clip independiente para una gráfica, un punto o las líneas guía de un punto, en el instante actual del cabezal. */
 function addPlaneClip(object: Obj2D, subElementId: string, type: ClipType, duration: number, extra: Record<string, string> = {}) {
   actions.addClip({
     targetId: object.id, type, start: Math.round(store.getState().ui.time * 100) / 100, duration,
@@ -735,6 +735,15 @@ function removePlaneClips(object: Obj2D, subElementId: string) {
 }
 
 const PLANE_HEADING = 'pt-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500';
+
+/** Selector compacto de estilo de trazo (continua / discontinua / punteada). */
+function DashSelect({ value, label, disabled, onChange }: { value: PlaneDash; label: string; disabled?: boolean; onChange: (value: PlaneDash) => void }) {
+  return (
+    <select className={compact} aria-label={label} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value as PlaneDash)}>
+      {PLANE_DASHES.map((dash) => <option key={dash.id} value={dash.id}>{dash.label}</option>)}
+    </select>
+  );
+}
 
 /** Salida de una gráfica o un punto: Desvanecer (FadeOut) o Contraer (ShrinkToCenter) en el cabezal. */
 function PlaneExitButtons({ object, subElementId }: { object: Obj2D; subElementId: string }) {
@@ -885,6 +894,22 @@ function PlaneInspector() {
                 <OptionalNumber label={`x final de ${plot.id}`} placeholder={String(p.xMax)} value={plot.xEnd} onCommit={(xEnd) => patch({ xEnd })} />
               </Mini>
             </div>
+            <div className="grid grid-cols-[1fr_auto_3.5rem] items-end gap-1">
+              <Mini label="Estilo de trazo">
+                <DashSelect label={`Estilo de trazo de ${plot.id}`} value={plot.strokeDash ?? 'solid'}
+                  onChange={(strokeDash) => patch({ strokeDash: strokeDash === 'solid' ? undefined : strokeDash })} />
+              </Mini>
+              <Mini label="Halo">
+                <input type="color" className={colorInput} aria-label={`Color del contorno (halo) de ${plot.id}`} value={plot.outlineColor ?? '#000000'}
+                  title="Contorno exterior bajo la curva: da contraste sobre la cuadrícula"
+                  onChange={(event) => patch({ outlineColor: event.target.value, outlineWidth: plot.outlineWidth || 2 })} />
+              </Mini>
+              <Mini label="Halo px">
+                <NumberInput className={compact} ariaLabel={`Grosor del contorno (halo) de ${plot.id}`} value={plot.outlineWidth ?? 0}
+                  min={PLANE_STROKE_LIMITS.plotOutline.min} max={PLANE_STROKE_LIMITS.plotOutline.max} step={0.5}
+                  onChange={(outlineWidth) => patch({ outlineWidth: outlineWidth > 0 ? outlineWidth : undefined })} />
+              </Mini>
+            </div>
             <div className="flex gap-1" role="group" aria-label={`Animar ${plot.id}`}>
               <button className={`${btn} flex-1`} title="Crea un clip Create de esta gráfica en el cabezal"
                 onClick={() => addPlaneClip(object, `plot:${plot.id}`, 'draw', 1.5)}>Animar (Create)</button>
@@ -918,6 +943,7 @@ function PlaneInspector() {
                 onClick={() => {
                   set({ points: (p.points ?? []).filter((entry) => entry.id !== point.id) });
                   removePlaneClips(object, `point:${point.id}`);
+                  removePlaneClips(object, `guide:${point.id}`);
                 }}>
                 <Trash2 size={12} />
               </button>
@@ -930,14 +956,48 @@ function PlaneInspector() {
                 <CommitInput label={`Etiqueta de ${point.id}`} value={point.label ?? ''} placeholder="A" onCommit={(label) => patch({ label: label.trim() ? label : undefined })} />
               </Mini>
             </div>
+            <div className="grid grid-cols-[auto_1fr] items-end gap-1">
+              <Mini label="Contorno">
+                <input type="color" className={colorInput} aria-label={`Color del contorno de ${point.id}`} value={point.strokeColor ?? '#FFFFFF'}
+                  onChange={(event) => patch({ strokeColor: event.target.value, strokeWidth: point.strokeWidth || 2 })} />
+              </Mini>
+              <Mini label="Grosor contorno (px)">
+                <NumberInput className={compact} ariaLabel={`Grosor del contorno de ${point.id}`} value={point.strokeWidth ?? 0}
+                  min={PLANE_STROKE_LIMITS.pointStroke.min} max={PLANE_STROKE_LIMITS.pointStroke.max} step={0.5}
+                  onChange={(strokeWidth) => patch({ strokeWidth: strokeWidth > 0 ? strokeWidth : undefined })} />
+              </Mini>
+            </div>
             <Toggle label="Líneas guía a los ejes" checked={point.showGuideLines === true}
               onChange={(showGuideLines) => patch({ showGuideLines: showGuideLines || undefined })} />
-            <div className="flex gap-1" role="group" aria-label={`Animar ${point.id}`}>
-              <button className={`${btn} flex-1`} title="Crea un clip de brotar (Pop) de este punto en el cabezal"
-                onClick={() => addPlaneClip(object, `point:${point.id}`, 'appear', 0.6, { mode: 'pop' })}>Brotar (Pop)</button>
-              <button className={`${btn} flex-1`} title="Crea un clip Indicate de este punto en el cabezal"
+            {point.showGuideLines && (
+              <div className="grid grid-cols-[auto_3.5rem_1fr] items-end gap-1" role="group" aria-label={`Líneas guía de ${point.id}`}>
+                <Mini label="Color guía">
+                  <input type="color" className={colorInput} aria-label={`Color de las líneas guía de ${point.id}`}
+                    title="Por defecto, el color del punto" value={point.guideColor ?? point.color}
+                    onChange={(event) => patch({ guideColor: event.target.value })} />
+                </Mini>
+                <Mini label="Px">
+                  <NumberInput className={compact} ariaLabel={`Grosor de las líneas guía de ${point.id}`} value={point.guideWidth ?? DEFAULT_GUIDE_WIDTH}
+                    min={PLANE_STROKE_LIMITS.guideWidth.min} max={PLANE_STROKE_LIMITS.guideWidth.max} step={0.5}
+                    onChange={(guideWidth) => patch({ guideWidth })} />
+                </Mini>
+                <Mini label="Estilo">
+                  <DashSelect label={`Estilo de las líneas guía de ${point.id}`} value={point.guideDash ?? 'dashed'}
+                    onChange={(guideDash) => patch({ guideDash })} />
+                </Mini>
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-1" role="group" aria-label={`Animar ${point.id}`}>
+              <button className={btn} title="Crea un clip de brotar (Pop) de este punto en el cabezal"
+                onClick={() => addPlaneClip(object, `point:${point.id}`, 'appear', 0.6, { mode: 'pop' })}>Brotar Punto (Pop)</button>
+              <button className={btn} disabled={!point.showGuideLines}
+                title={point.showGuideLines
+                  ? 'Crea un clip Create de las líneas guía (del punto hacia los ejes) en el cabezal, independiente del punto'
+                  : 'Activa «Líneas guía a los ejes» para animarlas'}
+                onClick={() => addPlaneClip(object, `guide:${point.id}`, 'draw', 1)}>Animar Guías (Create)</button>
+              <button className={btn} title="Crea un clip Indicate de este punto en el cabezal"
                 onClick={() => addPlaneClip(object, `point:${point.id}`, 'indicate', 1)}>Indicate</button>
-              <button className={`${btn} flex-1`} title="Cambiar Color permanente de este punto (edítalo en la línea de tiempo)"
+              <button className={btn} title="Cambiar Color permanente de este punto (edítalo en la línea de tiempo)"
                 onClick={() => addPlaneClip(object, `point:${point.id}`, 'colorChange', 1)}>Color</button>
             </div>
             <PlaneExitButtons object={object} subElementId={`point:${point.id}`} />
