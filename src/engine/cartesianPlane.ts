@@ -1,4 +1,4 @@
-import { DEFAULT_PLANE, type PlaneGeometry, type PlanePlot, type PlanePoint } from '../types';
+import { DEFAULT_GUIDE_WIDTH, DEFAULT_PLANE, PLANE_STROKE_LIMITS, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint } from '../types';
 
 /** Límite de líneas por dirección (cuadrícula principal + subcuadrícula): protege el DOM de rangos absurdos. */
 const MAX_LINES = 400;
@@ -60,6 +60,26 @@ export const PLOT_COLORS = ['#FFFF00', '#83C167', '#FF8080', '#FC6255', '#58C4DD
 const ITEM_ID = /^[a-z]{1,3}\d{1,6}$/;
 const optionalNumber = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
 const hexOr = (value: unknown, fallback: string) => (typeof value === 'string' && HEX.test(value) ? value : fallback);
+const optionalHex = (value: unknown) => (typeof value === 'string' && HEX.test(value) ? value : undefined);
+const dashOf = (value: unknown): PlaneDash | undefined => (value === 'solid' || value === 'dashed' || value === 'dotted' ? value : undefined);
+
+/**
+ * Patrón `stroke-dasharray` (unidades del plano) para un estilo de trazo y un grosor, o `null` si es continuo.
+ * La punteada usa guiones de longitud 0 con extremos redondeados (puntos perfectos de diámetro = grosor).
+ */
+export function dashPattern(dash: PlaneDash | undefined, width: number): number[] | null {
+  const w = Math.max(0.5, width);
+  if (dash === 'dashed') return [Math.max(4, 4 * w), Math.max(3.5, 3.4 * w)];
+  if (dash === 'dotted') return [0, Math.max(3, 2.4 * w)];
+  return null;
+}
+/** Atributos SVG del estilo de trazo; `data-mm-dash` permite al runtime trazar progresivamente sin perder el patrón. */
+function dashAttrs(dash: PlaneDash | undefined, width: number) {
+  const pattern = dashPattern(dash, width);
+  if (!pattern) return ' stroke-linecap="round"';
+  const value = pattern.map(f).join(' ');
+  return ` stroke-dasharray="${value}" data-mm-dash="${value}" stroke-linecap="${dash === 'dotted' ? 'round' : 'butt'}"`;
+}
 
 /** Identificadores únicos con prefijo (`f1`, `pt2`…): se reasignan si faltan, son inválidos o están repetidos. */
 function uniqueId(raw: unknown, prefix: string, taken: Set<string>) {
@@ -80,7 +100,12 @@ function normalizePlots(input: unknown): PlanePlot[] {
     out.push({
       id, expression: typeof item.expression === 'string' ? item.expression.slice(0, 200) : '',
       color: hexOr(item.color, PLOT_COLORS[0]), width: clamp(finite(item.width, 3), 0.5, 40),
-      xStart: optionalNumber(item.xStart), xEnd: optionalNumber(item.xEnd), visible: item.visible !== false,
+      xStart: optionalNumber(item.xStart), xEnd: optionalNumber(item.xEnd),
+      strokeDash: dashOf(item.strokeDash) === 'solid' ? undefined : dashOf(item.strokeDash),
+      outlineColor: optionalHex(item.outlineColor),
+      outlineWidth: optionalNumber(item.outlineWidth) !== undefined && item.outlineWidth > 0
+        ? clamp(item.outlineWidth, PLANE_STROKE_LIMITS.plotOutline.min, PLANE_STROKE_LIMITS.plotOutline.max) : undefined,
+      visible: item.visible !== false,
     });
   }
   return out;
@@ -98,7 +123,15 @@ function normalizePoints(input: unknown): PlanePoint[] {
       id, x: finite(item.x, 0), y: finite(item.y, 0), color: hexOr(item.color, '#FF8080'),
       radius: clamp(finite(item.radius, 5), 1, 60),
       label: typeof item.label === 'string' && item.label.trim() ? item.label.slice(0, 24) : undefined,
-      showGuideLines: item.showGuideLines === true ? true : undefined, visible: item.visible !== false,
+      showGuideLines: item.showGuideLines === true ? true : undefined,
+      strokeColor: optionalHex(item.strokeColor),
+      strokeWidth: optionalNumber(item.strokeWidth) !== undefined && item.strokeWidth > 0
+        ? clamp(item.strokeWidth, PLANE_STROKE_LIMITS.pointStroke.min, PLANE_STROKE_LIMITS.pointStroke.max) : undefined,
+      guideColor: optionalHex(item.guideColor),
+      guideWidth: optionalNumber(item.guideWidth) !== undefined
+        ? clamp(item.guideWidth, PLANE_STROKE_LIMITS.guideWidth.min, PLANE_STROKE_LIMITS.guideWidth.max) : undefined,
+      guideDash: dashOf(item.guideDash),
+      visible: item.visible !== false,
     });
   }
   return out;
@@ -451,8 +484,13 @@ export function planeSvg(plane: PlaneGeometry): string {
       connected = true;
       previous = { y, py };
     }
+    if (!d) continue;
+    // Halo opcional: trazo más ancho debajo de la curva (mismo patrón) para destacarla sobre la cuadrícula.
+    const outline = plot.outlineWidth && plot.outlineWidth > 0
+      ? `<path data-mm-outline="" d="${d}" fill="none" stroke="${plot.outlineColor ?? '#000000'}" stroke-width="${f(plot.width + 2 * plot.outlineWidth)}" stroke-linejoin="round"${dashAttrs(plot.strokeDash, plot.width)}/>`
+      : '';
     // Cada gráfica vive en su propio grupo (`data-mm-sub`) para poder animarla de forma independiente.
-    if (d) plotPaths.push(`<g data-mm-sub="plot:${plot.id}"><path d="${d}" fill="none" stroke="${plot.color}" stroke-width="${plot.width}" stroke-linejoin="round" stroke-linecap="round"/></g>`);
+    plotPaths.push(`<g data-mm-sub="plot:${plot.id}">${outline}<path d="${d}" fill="none" stroke="${plot.color}" stroke-width="${plot.width}" stroke-linejoin="round"${dashAttrs(plot.strokeDash, plot.width)}/></g>`);
   }
 
   // Puntos (x, y) en píxeles reales del plano; los que quedan fuera del rango no se dibujan.
@@ -465,11 +503,19 @@ export function planeSvg(plane: PlaneGeometry): string {
     const cy = sy(point.y);
     const parts: string[] = [];
     if (point.showGuideLines) {
-      const dash = `stroke="${point.color}" stroke-width="1.4" stroke-opacity="0.85" stroke-dasharray="6 5" fill="none"`;
-      parts.push(`<line x1="${f(cx)}" y1="${f(cy)}" x2="${f(cx)}" y2="${f(ay)}" ${dash}/>`,
-        `<line x1="${f(cx)}" y1="${f(cy)}" x2="${f(ax)}" y2="${f(cy)}" ${dash}/>`);
+      // Líneas guía en su propio grupo (`guide:<id>`): se trazan desde el punto hacia cada eje y pueden
+      // animarse aparte. Anidadas en el grupo del punto, siguen al punto si no tienen clip propio.
+      const width = point.guideWidth ?? DEFAULT_GUIDE_WIDTH;
+      const style = `stroke="${point.guideColor ?? point.color}" stroke-width="${f(width)}" stroke-opacity="0.85" fill="none"${dashAttrs(point.guideDash ?? 'dashed', width)}`;
+      const lines: string[] = [];
+      if (Math.abs(cy - ay) > 1e-6) lines.push(`<line x1="${f(cx)}" y1="${f(cy)}" x2="${f(cx)}" y2="${f(ay)}" ${style}/>`);
+      if (Math.abs(cx - ax) > 1e-6) lines.push(`<line x1="${f(cx)}" y1="${f(cy)}" x2="${f(ax)}" y2="${f(cy)}" ${style}/>`);
+      if (lines.length) parts.push(`<g data-mm-sub="guide:${point.id}">${lines.join('')}</g>`);
     }
-    parts.push(`<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(point.radius)}" fill="${point.color}" stroke="none"/>`);
+    const ring = point.strokeWidth && point.strokeWidth > 0
+      ? `stroke="${point.strokeColor ?? '#FFFFFF'}" stroke-width="${f(point.strokeWidth)}"`
+      : 'stroke="none"';
+    parts.push(`<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(point.radius)}" fill="${point.color}" ${ring}/>`);
     if (point.label) {
       const size = p.numberSize * 1.3;
       parts.push(`<text x="${f(cx + point.radius + 4)}" y="${f(cy - point.radius - 3)}" text-anchor="start" font-family="${SERIF}" font-size="${f(size)}" fill="${point.color}" xml:space="preserve">${escapeXml(point.label)}</text>`);

@@ -178,7 +178,8 @@ const laneOf = (clip: Clip) => (focusSpecOf(clip) ? FOCUS_LANE : clip.targetId);
 /** Alcance legible de un clip: término, glifos o destino (para bloques y descripciones). */
 function clipSubject(clip: Clip, objects: Project['objects']): string {
   const p = clip.parameters;
-  // Clip de una gráfica o punto de un plano cartesiano: «Plano · f(x) = x^2» / «Plano · Punto (2, 2)».
+  // Clip de una gráfica, punto o líneas guía de un plano cartesiano:
+  // «Plano · f(x) = x^2» / «Plano · Punto (2, 2)» / «Plano · Guías (2, 2)» (guías animadas aparte del punto).
   const sub = planeSubElementOf(clip);
   if (sub) return `Plano · ${planeSubLabel(objects.find((o) => o.id === clip.targetId.split('.')[0])?.plane, sub)}`;
   const focus = focusSpecOf(clip);

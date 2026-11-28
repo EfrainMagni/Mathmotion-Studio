@@ -716,6 +716,19 @@ export const ARC_LIMITS = { startAngle: { min: 0, max: 360 }, sweep: { min: -360
 
 export type PlaneArrowTips = 'both' | 'positive' | 'none';
 
+/** Estilo de trazo de gráficas y líneas guía del plano: continua, discontinua o punteada. */
+export type PlaneDash = 'solid' | 'dashed' | 'dotted';
+export const PLANE_DASHES: readonly { id: PlaneDash; label: string }[] = [
+  { id: 'solid', label: 'Continua' }, { id: 'dashed', label: 'Discontinua' }, { id: 'dotted', label: 'Punteada' },
+];
+/** Rangos de los controles de contorno y líneas guía (px lógicos del plano). */
+export const PLANE_STROKE_LIMITS = {
+  pointStroke: { min: 0, max: 12 },
+  guideWidth: { min: 0.5, max: 8 },
+  plotOutline: { min: 0, max: 24 },
+} as const;
+export const DEFAULT_GUIDE_WIDTH = 1.5;
+
 /** Gráfica `f(x)` dentro de un plano (estilo `plane.plot(...)` de Manim). `expression` usa `x`, `+ - * / ^`, funciones y `pi`/`e`. */
 export interface PlanePlot {
   id: string;
@@ -725,6 +738,12 @@ export interface PlanePlot {
   /** Extremos del dominio; por defecto, los del plano. */
   xStart?: number;
   xEnd?: number;
+  /** Estilo del trazo (por defecto `solid`): `dashed`/`dotted` para asíntotas o curvas auxiliares. */
+  strokeDash?: PlaneDash;
+  /** Halo / contorno exterior bajo la curva (contraste sobre la cuadrícula). Sin efecto si `outlineWidth` es 0. */
+  outlineColor?: string;
+  /** Grosor extra del halo en px a cada lado de la curva (0 = sin halo). */
+  outlineWidth?: number;
   visible: boolean;
 }
 
@@ -738,6 +757,16 @@ export interface PlanePoint {
   label?: string;
   /** Líneas punteadas perpendiculares hacia los ejes. */
   showGuideLines?: boolean;
+  /** Color del contorno del círculo (por defecto `#FFFFFF` cuando `strokeWidth` > 0). */
+  strokeColor?: string;
+  /** Grosor del contorno del círculo, 0–12 px (por defecto 0: sin contorno). */
+  strokeWidth?: number;
+  /** Color de las líneas guía hacia los ejes (por defecto, el color del punto). */
+  guideColor?: string;
+  /** Grosor de las líneas guía, 0.5–8 px (por defecto 1.5). */
+  guideWidth?: number;
+  /** Estilo de las líneas guía (por defecto `dashed`). */
+  guideDash?: PlaneDash;
   visible: boolean;
 }
 
@@ -778,24 +807,29 @@ export interface PlaneGeometry {
   points?: PlanePoint[];
 }
 
-/** Sub-elemento de un plano al que apunta un clip (`parameters.subElementId`): `plot:<id>` o `point:<id>`. */
-export const PLANE_SUB_ID = /^(plot|point):([a-z]{1,3}\d{1,6})$/;
+/**
+ * Sub-elemento de un plano al que apunta un clip (`parameters.subElementId`): `plot:<id>`, `point:<id>` o
+ * `guide:<pointId>` (las líneas guía de un punto, animables con independencia del propio punto).
+ */
+export const PLANE_SUB_ID = /^(plot|point|guide):([a-z]{1,3}\d{1,6})$/;
+export type PlaneSubKind = 'plot' | 'point' | 'guide';
 
-export function planeSubElementOf(clip: Pick<Clip, 'parameters'>): { kind: 'plot' | 'point'; id: string } | null {
+export function planeSubElementOf(clip: Pick<Clip, 'parameters'>): { kind: PlaneSubKind; id: string } | null {
   const raw = clip.parameters.subElementId;
   const match = typeof raw === 'string' ? PLANE_SUB_ID.exec(raw) : null;
-  return match ? { kind: match[1] as 'plot' | 'point', id: match[2] } : null;
+  return match ? { kind: match[1] as PlaneSubKind, id: match[2] } : null;
 }
 
-/** Nombre legible del sub-elemento de un plano (para la línea de tiempo): `f(x) = x^2` o `Punto (2, 2)`. */
-export function planeSubLabel(plane: PlaneGeometry | undefined, sub: { kind: 'plot' | 'point'; id: string }): string {
+/** Nombre legible del sub-elemento de un plano (para la línea de tiempo): `f(x) = x^2`, `Punto (2, 2)` o `Guías (2, 2)`. */
+export function planeSubLabel(plane: PlaneGeometry | undefined, sub: { kind: PlaneSubKind; id: string }): string {
   const round = (value: number) => String(Number(value.toFixed(2)));
   if (sub.kind === 'plot') {
     const plot = plane?.plots?.find((entry) => entry.id === sub.id);
     return plot ? `f(x) = ${plot.expression.trim() || '…'}` : 'f(x) (eliminada)';
   }
   const point = plane?.points?.find((entry) => entry.id === sub.id);
-  return point ? `Punto${point.label ? ` ${point.label}` : ''} (${round(point.x)}, ${round(point.y)})` : 'Punto (eliminado)';
+  const name = sub.kind === 'guide' ? 'Guías' : 'Punto';
+  return point ? `${name}${point.label ? ` ${point.label}` : ''} (${round(point.x)}, ${round(point.y)})` : `${name} (eliminado)`;
 }
 
 /** Colores clásicos 3Blue1Brown (cuadrícula principal, subcuadrícula, ejes). */
