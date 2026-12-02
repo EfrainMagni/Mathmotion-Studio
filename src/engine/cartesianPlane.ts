@@ -676,16 +676,27 @@ export function makeProjector(p: PlaneGeometry, tilt: number, yaw: number): Plan
   };
   let fit = 1;
   if (tilt !== 0 || yaw !== 0) {
-    let mx = 0;
-    let my = 0;
-    for (const x of [p.xMin, p.xMax]) for (const y of [p.yMin, p.yMax]) for (const z of [zMin, zMax]) {
-      const q = local((x - xc) * kx, (y - yc) * ky, (z - zc) * kz);
-      mx = Math.max(mx, Math.abs(q.x));
-      my = Math.max(my, Math.abs(q.y));
-    }
-    // Margen creciente con el giro: continuo en 0°, de modo que la cámara no «salta» al empezar a moverse.
-    const margin = 1 - 0.04 * Math.min(1, (tilt + Math.abs(yaw)) / 10);
-    fit = Math.min(1, mx > 0 ? (margin * W) / 2 / mx : 1, my > 0 ? (margin * H) / 2 / my : 1);
+    // Extensión máxima (en px) de las esquinas de la caja dada, ya proyectadas.
+    const extent = (zs: number[]) => {
+      let mx = 0;
+      let my = 0;
+      for (const x of [p.xMin, p.xMax]) for (const y of [p.yMin, p.yMax]) for (const z of zs) {
+        const q = local((x - xc) * kx, (y - yc) * ky, (z - zc) * kz);
+        mx = Math.max(mx, Math.abs(q.x));
+        my = Math.max(my, Math.abs(q.y));
+      }
+      return { mx, my };
+    };
+    const fitOf = (e: { mx: number; my: number }, slack: number) =>
+      Math.min(1, e.mx > 0 ? (slack * W) / 2 / e.mx : 1, e.my > 0 ? (slack * H) / 2 / e.my : 1);
+    // Vistas habituales: la escala de X e Y se conserva (el plano gira en su sitio, sin alejarse). Solo se encoge si el
+    // rectángulo XY rotado se pasa de su recuadro más de `XY_SLACK` (p. ej. un giro de 45°); la perspectiva suave y la
+    // altura de Z pueden sobresalir un poco (el SVG es `overflow="visible"`). Continuo: a 0° es exactamente el 2D.
+    const XY_SLACK = 1.12;
+    const fitXY = fitOf(extent([clamp(0, zMin, zMax)]), XY_SLACK);
+    // Hacia la vista de perfil (≥ 70°) el eje Z sí debe caber: se mezcla con el encaje de la caja completa.
+    const side = sideBlend(tilt);
+    fit = side > 0 ? fitXY + (fitOf(extent([zMin, zMax]), 0.96) - fitXY) * side : fitXY;
   }
   const out = (q: Projected): Projected => ({ x: W / 2 + q.x * fit, y: H / 2 - q.y * fit, depth: q.depth });
   return {
