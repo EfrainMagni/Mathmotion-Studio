@@ -820,7 +820,7 @@ export interface PlaneGeometry {
    * que antes. `enable3D` o una inclinación > 0 habilitan el eje Z y la proyección 3D.
    */
   enable3D?: boolean;
-  /** Inclinación vertical φ en grados: 0 = vista cenital 2D pura `XY`; hasta 80 = perspectiva 3D. */
+  /** Inclinación vertical φ en grados: 0 = vista cenital 2D pura `XY`; 90 = vista de perfil pura (`XZ` / `YZ`). */
   tiltAngle?: number;
   /** Rotación horizontal θ alrededor del eje Z en grados (−180 a 180). */
   yawAngle?: number;
@@ -831,7 +831,7 @@ export interface PlaneGeometry {
 
 /** Valores por defecto y límites del modo 3D de un plano. */
 export const PLANE_3D_DEFAULTS = { zMin: -3, zMax: 3, zStep: 1, zLabel: 'z', zColor: '#83C167' } as const;
-export const PLANE_3D_LIMITS = { tilt: { min: 0, max: 80 }, yaw: { min: -180, max: 180 } } as const;
+export const PLANE_3D_LIMITS = { tilt: { min: 0, max: 90 }, yaw: { min: -180, max: 180 } } as const;
 
 /** Vista de cámara de un plano: inclinación φ y rotación θ, en grados. */
 export interface PlaneView { tilt: number; yaw: number }
@@ -852,6 +852,20 @@ export interface Camera3dParams {
   returnTo2D?: boolean;
 }
 export const DEFAULT_CAMERA3D = { targetTilt: 65, targetYaw: -35 } as const;
+
+/**
+ * Vistas ortogonales rápidas de un plano. `XY` = cenital 2D; `XZ` = frontal (X horizontal, Z vertical);
+ * `YZ` = lateral (Y horizontal, Z vertical); `3D` = perspectiva clásica. `enable3D: true` activa el eje Z
+ * (en `XY` no se toca el interruptor: solo se fijan los ángulos).
+ */
+export type PlaneViewPresetId = 'xy' | 'xz' | 'yz' | '3d';
+export interface PlaneViewPreset { id: PlaneViewPresetId; label: string; short: string; tilt: number; yaw: number; enable3D: boolean }
+export const PLANE_VIEW_PRESETS: readonly PlaneViewPreset[] = [
+  { id: 'xy', label: 'Plano XY', short: 'XY', tilt: 0, yaw: 0, enable3D: false },
+  { id: 'xz', label: 'Plano XZ', short: 'XZ', tilt: 90, yaw: 0, enable3D: true },
+  { id: 'yz', label: 'Plano YZ', short: 'YZ', tilt: 90, yaw: -90, enable3D: true },
+  { id: '3d', label: 'Vista 3D', short: '3D', tilt: DEFAULT_CAMERA3D.targetTilt, yaw: DEFAULT_CAMERA3D.targetYaw, enable3D: true },
+];
 
 const clampNumber = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 export const clampTilt = (v: number) => clampNumber(v, PLANE_3D_LIMITS.tilt.min, PLANE_3D_LIMITS.tilt.max);

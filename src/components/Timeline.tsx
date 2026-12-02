@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Magnet, Minus, Music2, Pause, Play, Plus, RotateCcw, StepBack, StepForward, Trash2, Volume2 } from 'lucide-react';
 import { actions, store, useStore } from '../store';
-import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, sceneDuration, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, sceneDuration, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
 import { formatGlyphList } from '../engine/glyphs';
 import { audio, engine } from '../engine';
 
@@ -389,13 +389,26 @@ function ClipEditor() {
       )}
       {clip.type === 'camera3d' && (
         <>
-          <label className="flex items-center gap-1" title="Inclinación vertical φ de la cámara: 0° = vista cenital 2D, hasta 80° = perspectiva 3D (phi de move_camera)">
+          <label className="flex items-center gap-1" title="Inclinación vertical φ de la cámara: 0° = vista cenital 2D, 90° = vista de perfil XZ / YZ (phi de move_camera)">
             Inclinación
             <NumberInput className={`${input} w-14`} ariaLabel="Inclinación de destino (°)" min={PLANE_3D_LIMITS.tilt.min} max={PLANE_3D_LIMITS.tilt.max} step={5}
               value={cameraSpecOf(clip.parameters).tilt ?? DEFAULT_CAMERA3D.targetTilt}
               onChange={(v) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, targetTilt: Math.min(PLANE_3D_LIMITS.tilt.max, Math.max(PLANE_3D_LIMITS.tilt.min, v)) } })} />
             °
           </label>
+          <input type="range" className="w-24 accent-accent" aria-label="Inclinación de destino (deslizador)"
+            min={PLANE_3D_LIMITS.tilt.min} max={PLANE_3D_LIMITS.tilt.max} step={1}
+            value={cameraSpecOf(clip.parameters).tilt ?? DEFAULT_CAMERA3D.targetTilt}
+            onChange={(e) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, targetTilt: Number(e.target.value) } })} />
+          <span className="flex items-center gap-1" role="group" aria-label="Vistas rápidas de la cámara">
+            {PLANE_VIEW_PRESETS.map((view) => (
+              <button key={view.id} className={`${input} px-1.5`} aria-label={view.label}
+                title={`${view.label}: la cámara gira hacia inclinación ${view.tilt}°, rotación ${view.yaw}°`}
+                onClick={() => actions.updateClip(clip.id, { parameters: { ...clip.parameters, targetTilt: view.tilt, targetYaw: view.yaw } })}>
+                {view.short}
+              </button>
+            ))}
+          </span>
           <label className="flex items-center gap-1" title="Rotación horizontal θ alrededor del eje Z (−180° a 180°)">
             Rotación
             <NumberInput className={`${input} w-14`} ariaLabel="Rotación de destino (°)" min={PLANE_3D_LIMITS.yaw.min} max={PLANE_3D_LIMITS.yaw.max} step={5}
