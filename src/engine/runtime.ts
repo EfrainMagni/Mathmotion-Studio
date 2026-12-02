@@ -1,7 +1,8 @@
-import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeSubElementOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
+import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeSubElementOf, planeViewAt, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
-import { SELECTABLE_SHAPES } from './svgImport';
+import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
+import { planeSvg } from './cartesianPlane';
 import {
   clipGlyphs, connectorPlan, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphChar, glyphKey, glyphRuns, matchGlyphs, mixColor,
   type DirectedGlyphClip,
@@ -123,7 +124,12 @@ interface GlyphGeo {
 interface ObjRec {
   id: string;
   kind: 'svg' | 'formula';
+  /** SVG montado ahora mismo (el del objeto, o el de la vista de cámara 3D de este instante). */
   markup: string;
+  /** `markup` del objeto del que se montó (base); si cambia en el proyecto, el objeto se vuelve a montar. */
+  base: string;
+  /** Vista de cámara 3D montada (`"tilt|yaw"`), o `''` si es la propia del plano. */
+  view: string;
   wrapper: HTMLDivElement;
   svg: SVGSVGElement;
   rootId: string;
@@ -427,7 +433,7 @@ export class SceneRuntime {
     }
     for (const o of list) {
       let rec = this.objs.get(o.id);
-      if (!rec || rec.markup !== o.markup) {
+      if (!rec || rec.base !== o.markup) {
         if (rec) this.unmount(rec);
         rec = this.mount(o);
         this.objs.set(o.id, rec);
@@ -482,8 +488,8 @@ export class SceneRuntime {
     }
   }
 
-  private mount(o: Obj2D): ObjRec {
-    const doc = new DOMParser().parseFromString(o.markup, 'image/svg+xml');
+  private mount(o: Obj2D, markup: string = o.markup, view = ''): ObjRec {
+    const doc = new DOMParser().parseFromString(markup, 'image/svg+xml');
     const svg = document.importNode(doc.documentElement, true) as unknown as SVGSVGElement;
     const wrapper = document.createElement('div');
     wrapper.className = 'mm-obj';
@@ -530,7 +536,7 @@ export class SceneRuntime {
           return { index, el, parent: el.parentNode as SVGGraphicsElement, char: glyphChar(el), key: glyphKey(el) };
         })
       : [];
-    return { id: o.id, kind: o.kind, markup: o.markup, wrapper, svg, rootId: o.id, lastCss: '', glyphs, geo: null };
+    return { id: o.id, kind: o.kind, markup, base: o.markup, view, wrapper, svg, rootId: o.id, lastCss: '', glyphs, geo: null };
   }
 
   private unmount(rec: ObjRec) {
@@ -1137,10 +1143,39 @@ export class SceneRuntime {
 
   // ------------------------------------------------------------------ render
 
+  /**
+   * Cámara 3D de los planos cartesianos: con clips `camera3d`, el SVG del plano se regenera con la inclinación y la
+   * rotación de ese instante (`planeViewAt`, función pura de t) y se vuelve a montar en su misma posición de capa.
+   * Sin clips, o con la vista propia del plano, se monta el SVG del objeto. La exportación MP4 pasa por aquí.
+   */
+  private syncPlaneCameras(p: Project, t: number) {
+    p.objects.forEach((o, index) => {
+      const rec = this.objs.get(o.id);
+      if (!rec || !o.plane) return;
+      let key = '';
+      let view = { tilt: 0, yaw: 0 };
+      if (p.clips.some((c) => c.type === 'camera3d' && c.targetId === o.id)) {
+        const tenth = (v: number) => Math.round(v * 10) / 10;
+        const now = planeViewAt(o.plane, p.clips, o.id, t);
+        view = { tilt: tenth(now.tilt), yaw: tenth(now.yaw) };
+        if (view.tilt !== tenth(o.plane.tiltAngle ?? 0) || view.yaw !== tenth(o.plane.yawAngle ?? 0)) key = `${view.tilt}|${view.yaw}`;
+      }
+      if (rec.view === key) return;
+      const markup = key ? prepareSvg(planeSvg(o.plane, view), o.id).markup : o.markup;
+      this.unmount(rec);
+      const next = this.mount(o, markup, key);
+      this.objs.set(o.id, next);
+      next.wrapper.style.width = `${o.bw}px`;
+      next.wrapper.style.height = `${o.bh}px`;
+      this.els.layer.insertBefore(next.wrapper, this.els.layer.children[index] ?? null);
+    });
+  }
+
   renderAt(t: number) {
     this.time = t;
     const p = this.project;
     if (!p) return;
+    this.syncPlaneCameras(p, t);
 
     // Invalida medidas cuando cambian estilos de pintura o clips de dibujo.
     const key =

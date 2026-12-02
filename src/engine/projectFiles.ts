@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_SUB_ID, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SOUND_IDS, parseFocusTargets, parseObjectIds, pruneFocusClips, pruneGroupClips,
+  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SOUND_IDS, parseFocusTargets, parseObjectIds, pruneFocusClips, pruneGroupClips,
   pruneSavedGroups, type Obj2D, type Project,
 } from '../types';
 import { prepareSvg } from './svgImport';
@@ -24,14 +24,15 @@ const hex = z.string().regex(/^#[\da-f]{3,8}$/i);
 const planeItemId = z.string().regex(/^[a-z]{1,3}\d{1,6}$/);
 const planeDash = z.enum(['solid', 'dashed', 'dotted']);
 const planePlot = z.object({
-  id: planeItemId, expression: z.string().max(200), color: hex, width: positive,
+  // `kind`: opcional (planos antiguos = `y_of_x`); `z_of_xy` es una superficie z = f(x, y).
+  id: planeItemId, kind: z.enum(['y_of_x', 'z_of_xy']).optional(), expression: z.string().max(200), color: hex, width: positive,
   xStart: number.optional(), xEnd: number.optional(),
   // Estilo de trazo y halo: opcionales (proyectos antiguos); `normalizePlane` acota los rangos al abrir.
   strokeDash: planeDash.optional(), outlineColor: hex.optional(), outlineWidth: nonnegative.optional(),
   visible: z.boolean(),
 });
 const planePoint = z.object({
-  id: planeItemId, x: number, y: number, color: hex, radius: positive,
+  id: planeItemId, x: number, y: number, z: number.optional(), color: hex, radius: positive,
   label: z.string().max(24).optional(), showGuideLines: z.boolean().optional(),
   // Contorno del punto y estilo de sus líneas guía: opcionales, con valores por defecto seguros.
   strokeColor: hex.optional(), strokeWidth: nonnegative.optional(),
@@ -50,6 +51,9 @@ const plane = z.object({
   showTicks: z.boolean(), tickLength: nonnegative, showNumbers: z.boolean(), numberColor: hex,
   numberSize: positive, showOriginZero: z.boolean(),
   plots: z.array(planePlot).max(50), points: z.array(planePoint).max(200),
+  // Modo 3D (ThreeDAxes): opcional; `normalizePlane` acota ángulos y rango Z y descarta lo que sea el valor por defecto.
+  enable3D: z.boolean(), tiltAngle: number, yawAngle: number,
+  zMin: number, zMax: number, zStep: positive, zLabel: z.string().max(12), zColor: hex,
 }).partial();
 const baseObject = { id: objectId, name: z.string(), scale: positive, rotation: number };
 const object2D = z.object({
@@ -133,7 +137,13 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
     (input.useFill !== undefined && typeof input.useFill !== 'boolean') ||
     (input.strokeColor !== undefined && !paint.safeParse(input.strokeColor).success) ||
     (input.strokeWidth !== undefined && (typeof input.strokeWidth !== 'number' ||
-      input.strokeWidth < INDICATE_STROKE_LIMITS.min || input.strokeWidth > INDICATE_STROKE_LIMITS.max))
+      input.strokeWidth < INDICATE_STROKE_LIMITS.min || input.strokeWidth > INDICATE_STROKE_LIMITS.max)) ||
+    // Cámara 3D: inclinación objetivo (0–80°), rotación objetivo (−180–180°) y regreso a la vista 2D.
+    (input.targetTilt !== undefined && (typeof input.targetTilt !== 'number' ||
+      input.targetTilt < PLANE_3D_LIMITS.tilt.min || input.targetTilt > PLANE_3D_LIMITS.tilt.max)) ||
+    (input.targetYaw !== undefined && (typeof input.targetYaw !== 'number' ||
+      input.targetYaw < PLANE_3D_LIMITS.yaw.min || input.targetYaw > PLANE_3D_LIMITS.yaw.max)) ||
+    (input.returnTo2D !== undefined && typeof input.returnTo2D !== 'boolean')
   ) ctx.addIssue({ code: 'custom', message: 'Parámetros de animación no válidos.' });
 });
 // Catálogo completo de efectos (los 4 originales siguen siendo válidos: los proyectos antiguos abren igual).
@@ -163,13 +173,15 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,
   }).refine((clip) => clip.parameters.targets === undefined || clip.type === 'focus', { message: 'Objetivos de enfoque en un clip que no es Focus.' })
     .refine((clip) => clip.type !== 'disappear' || clip.parameters.mode === undefined || clip.parameters.mode === 'fade' || clip.parameters.mode === 'shrink',
-    { message: 'Modo de salida no válido.' })),
+    { message: 'Modo de salida no válido.' })
+    // Cámara 3D: solo sobre el objeto raíz (un plano cartesiano) y con ángulos dentro de sus límites.
+    .refine((clip) => clip.type !== 'camera3d' || !clip.targetId.includes('.'), { message: 'La cámara 3D se aplica a un plano completo.' })),
   // Grupos guardados con etiqueta (opcional: los archivos antiguos no los tienen).
   savedGroups: z.array(z.object({
     id: z.string().regex(/^g[1-9]\d*$/),
@@ -233,6 +245,9 @@ export function parseProject(text: string): Project {
     return [{ ...object, plane: undefined, markup }];
   });
   const targets = new Set(objects.map((object) => object.id));
+  // Un clip de cámara 3D solo tiene sentido sobre un plano cartesiano: sobre otro objeto se descarta.
+  const planeIds = new Set(objects.filter((object) => object.plane).map((object) => object.id));
+  p.clips = p.clips.filter((clip) => clip.type !== 'camera3d' || planeIds.has(clip.targetId));
   // Transformaciones de grupo: ambas listas deben existir y referirse a objetos del archivo; los objetos 3D
   // descartados se quitan de las listas (y el clip desaparece si un grupo queda vacío).
   if (p.clips.some((clip) => clip.type === 'groupTransform' && (

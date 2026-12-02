@@ -3,14 +3,14 @@ import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, Copy, Italic,
 import { GROUP_STAGGER_MAX, actions, defaultClipParams, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
-  ARC_LIMITS, DEFAULT_ARC, DEFAULT_TEXT_STYLE, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
+  ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type TextAlign, type TextStyle,
 } from '../types';
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
-import { compileExpression, newPlot, newPoint } from '../engine/cartesianPlane';
+import { compileExpression, compileExpression2, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
 import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
 import { Field, NumberInput, Section, btn, btnPrimary, input } from './ui';
 
@@ -763,9 +763,33 @@ function PlaneInspector() {
     const id = s.ui.selection;
     return id && !id.includes('.') ? s.project.objects.find((o) => o.id === id && o.plane) ?? null : null;
   });
+  // Un arrastre de deslizador (inclinación / rotación) = una sola entrada de historial (Ctrl+Z).
+  const dragGroup = useRef<symbol>(Symbol('plane-3d'));
   if (!object?.plane) return null;
   const p = object.plane;
   const set = (patch: Partial<PlaneGeometry>) => actions.editPlane(object, patch);
+  const tilt = p.tiltAngle ?? 0;
+  const yaw = p.yawAngle ?? 0;
+  const show3D = p.enable3D === true || tilt > 0 || yaw !== 0;
+  const showZ = show3D || !!p.points?.some((entry) => entry.z);
+  const restartDrag = () => { dragGroup.current = Symbol('plane-3d'); };
+  const angle = (label: string, key: 'tiltAngle' | 'yawAngle', limits: { min: number; max: number }) => (
+    <div className="flex flex-col gap-0.5">
+      <Field label={label}>
+        <NumberInput className={`${input} w-16`} value={p[key] ?? 0} min={limits.min} max={limits.max} step={1} ariaLabel={`${label} (grados)`}
+          onChange={(value) => set({ [key]: Math.min(limits.max, Math.max(limits.min, value)) })} />
+      </Field>
+      <input type="range" className="w-full accent-accent" aria-label={label} min={limits.min} max={limits.max} step={1} value={p[key] ?? 0}
+        onPointerDown={restartDrag} onKeyDown={restartDrag}
+        onChange={(event) => actions.editPlane(object, { [key]: Number(event.target.value) }, dragGroup.current)} />
+    </div>
+  );
+  const zNumber = (label: string, key: 'zMin' | 'zMax' | 'zStep', extra: { min?: number; max?: number; step?: number } = {}) => (
+    <Mini label={label}>
+      <NumberInput className={compact} ariaLabel={label} value={p[key] ?? PLANE_3D_DEFAULTS[key]} step={extra.step ?? 0.5}
+        min={extra.min} max={extra.max} onChange={(value) => set({ [key]: value })} />
+    </Mini>
+  );
   const n = (label: string, key: keyof PlaneGeometry, extra: { min?: number; max?: number; step?: number } = {}) => (
     <Mini label={label}>
       <NumberInput className={compact} ariaLabel={label} value={p[key] as number} step={extra.step ?? 0.5}
@@ -787,6 +811,38 @@ function PlaneInspector() {
         {n('Ancho', 'width', { min: 20, step: 10 })}
         {n('Alto', 'height', { min: 20, step: 10 })}
       </div>
+
+      <div className={PLANE_HEADING}>Modo 3D y Eje Z</div>
+      <Toggle label="Habilitar Eje Z / 3D" checked={p.enable3D === true}
+        onChange={(enable3D) => set({ enable3D: enable3D || undefined })} />
+      {show3D && (
+        <div className="space-y-1" role="group" aria-label="Cámara y eje Z">
+          {angle('Inclinación (°)', 'tiltAngle', PLANE_3D_LIMITS.tilt)}
+          {angle('Rotación (°)', 'yawAngle', PLANE_3D_LIMITS.yaw)}
+          <div className="grid grid-cols-3 gap-1">
+            {zNumber('Z mín', 'zMin', { max: (p.zMax ?? PLANE_3D_DEFAULTS.zMax) - eps })}
+            {zNumber('Z máx', 'zMax', { min: (p.zMin ?? PLANE_3D_DEFAULTS.zMin) + eps })}
+            {zNumber('Paso Z', 'zStep', { min: eps, step: 0.25 })}
+          </div>
+          <div className="grid grid-cols-[1fr_auto] items-end gap-1">
+            <Mini label="Etiqueta Z">
+              <CommitInput label="Etiqueta del eje Z" value={p.zLabel ?? PLANE_3D_DEFAULTS.zLabel} placeholder="z"
+                onCommit={(zLabel) => set({ zLabel })} />
+            </Mini>
+            <Mini label="Color Z">
+              <input type="color" className={colorInput} aria-label="Color del eje Z" value={p.zColor ?? PLANE_3D_DEFAULTS.zColor}
+                onChange={(event) => set({ zColor: event.target.value })} />
+            </Mini>
+          </div>
+        </div>
+      )}
+      <button className={btn} title="Crea un clip de cámara 3D en el cabezal: inclina y rota la cámara (smooth) para revelar el eje Z; edítalo en la línea de tiempo"
+        onClick={() => actions.addClip({
+          targetId: object.id, type: 'camera3d', start: Math.round(store.getState().ui.time * 100) / 100, duration: 2,
+          parameters: { targetTilt: DEFAULT_CAMERA3D.targetTilt, targetYaw: DEFAULT_CAMERA3D.targetYaw }, sound: null,
+        })}>
+        + Animar Inclinación 3D
+      </button>
 
       <div className={PLANE_HEADING}>Ejes y flechas</div>
       <div className="flex items-center justify-between gap-2">
@@ -859,17 +915,19 @@ function PlaneInspector() {
         </Mini>
       </div>
 
-      <div className={PLANE_HEADING}>Funciones f(x)</div>
+      <div className={PLANE_HEADING}>Funciones f(x) y superficies z = f(x, y)</div>
       {(p.plots ?? []).map((plot) => {
         const patch = (change: Partial<PlanePlot>) =>
           set({ plots: (p.plots ?? []).map((entry) => (entry.id === plot.id ? { ...entry, ...change } : entry)) });
+        const surface = plot.kind === 'z_of_xy';
+        const valid = surface ? !!compileExpression2(plot.expression) : !!compileExpression(plot.expression);
         return (
           <div key={plot.id} className="space-y-1 rounded border border-bezel p-1">
             <div className="flex items-center gap-1">
               <input type="checkbox" aria-label={`Mostrar ${plot.id}`} checked={plot.visible} onChange={(event) => patch({ visible: event.target.checked })} />
               <span className="shrink-0 font-mono text-[10px] text-slate-500">{plot.id}</span>
-              <CommitInput label={`Expresión de ${plot.id}`} value={plot.expression} placeholder="2*x + 1"
-                invalid={!compileExpression(plot.expression)} onCommit={(expression) => patch({ expression })} />
+              <CommitInput label={`Expresión de ${plot.id}`} value={plot.expression} placeholder={surface ? 'sin(x)*cos(y)' : '2*x + 1'}
+                invalid={!valid} onCommit={(expression) => patch({ expression })} />
               <input type="color" className={colorInput} aria-label={`Color de ${plot.id}`} value={plot.color}
                 onChange={(event) => patch({ color: event.target.value })} />
               <button className="shrink-0 text-slate-400 hover:text-rose-300" title="Eliminar función" aria-label={`Eliminar ${plot.id}`}
@@ -880,11 +938,13 @@ function PlaneInspector() {
                 <Trash2 size={12} />
               </button>
             </div>
-            {!compileExpression(plot.expression) && (
-              <p className="text-[10px] text-rose-300">Expresión no válida (usa x, + - * / ^, sin, cos, tan, sqrt, abs, ln, log, exp, pi, e).</p>
+            {!valid && (
+              <p className="text-[10px] text-rose-300">
+                Expresión no válida (usa {surface ? 'x, y' : 'x'}, + - * / ^, sin, cos, tan, sqrt, abs, ln, log, exp, pi, e).
+              </p>
             )}
             <div className="grid grid-cols-3 gap-1">
-              <Mini label="Grosor">
+              <Mini label={surface ? 'Grosor malla' : 'Grosor'}>
                 <NumberInput className={compact} ariaLabel={`Grosor de ${plot.id}`} value={plot.width} min={0.5} step={0.5} onChange={(width) => patch({ width })} />
               </Mini>
               <Mini label="x desde">
@@ -894,7 +954,7 @@ function PlaneInspector() {
                 <OptionalNumber label={`x final de ${plot.id}`} placeholder={String(p.xMax)} value={plot.xEnd} onCommit={(xEnd) => patch({ xEnd })} />
               </Mini>
             </div>
-            <div className="grid grid-cols-[1fr_auto_3.5rem] items-end gap-1">
+            {!surface && <div className="grid grid-cols-[1fr_auto_3.5rem] items-end gap-1">
               <Mini label="Estilo de trazo">
                 <DashSelect label={`Estilo de trazo de ${plot.id}`} value={plot.strokeDash ?? 'solid'}
                   onChange={(strokeDash) => patch({ strokeDash: strokeDash === 'solid' ? undefined : strokeDash })} />
@@ -909,7 +969,7 @@ function PlaneInspector() {
                   min={PLANE_STROKE_LIMITS.plotOutline.min} max={PLANE_STROKE_LIMITS.plotOutline.max} step={0.5}
                   onChange={(outlineWidth) => patch({ outlineWidth: outlineWidth > 0 ? outlineWidth : undefined })} />
               </Mini>
-            </div>
+            </div>}
             <div className="flex gap-1" role="group" aria-label={`Animar ${plot.id}`}>
               <button className={`${btn} flex-1`} title="Crea un clip Create de esta gráfica en el cabezal"
                 onClick={() => addPlaneClip(object, `plot:${plot.id}`, 'draw', 1.5)}>Animar (Create)</button>
@@ -925,8 +985,13 @@ function PlaneInspector() {
       <button className={btn} disabled={(p.plots?.length ?? 0) >= 50} onClick={() => set({ plots: [...(p.plots ?? []), newPlot(p)] })}>
         + Función / Recta f(x)
       </button>
+      <button className={btn} disabled={(p.plots?.length ?? 0) >= 50}
+        title="Superficie z = f(x, y), p. ej. sin(x)*cos(y) o x^2 + y^2: malla con degradado de altura (se ve desde arriba hasta inclinar la cámara)"
+        onClick={() => set({ plots: [...(p.plots ?? []), newSurface(p)] })}>
+        + Superficie z = f(x, y)
+      </button>
 
-      <div className={PLANE_HEADING}>Puntos (x, y)</div>
+      <div className={PLANE_HEADING}>{showZ ? 'Puntos (x, y, z)' : 'Puntos (x, y)'}</div>
       {(p.points ?? []).map((point) => {
         const patch = (change: Partial<PlanePoint>) =>
           set({ points: (p.points ?? []).map((entry) => (entry.id === point.id ? { ...entry, ...change } : entry)) });
@@ -937,6 +1002,7 @@ function PlaneInspector() {
               <span className="shrink-0 font-mono text-[10px] text-slate-500">{point.id}</span>
               <NumberInput className={compact} ariaLabel={`x de ${point.id}`} value={point.x} step={0.5} onChange={(x) => patch({ x })} />
               <NumberInput className={compact} ariaLabel={`y de ${point.id}`} value={point.y} step={0.5} onChange={(y) => patch({ y })} />
+              {showZ && <NumberInput className={compact} ariaLabel={`z de ${point.id}`} value={point.z ?? 0} step={0.5} onChange={(z) => patch({ z: z || undefined })} />}
               <input type="color" className={colorInput} aria-label={`Color de ${point.id}`} value={point.color}
                 onChange={(event) => patch({ color: event.target.value })} />
               <button className="shrink-0 text-slate-400 hover:text-rose-300" title="Eliminar punto" aria-label={`Eliminar ${point.id}`}
@@ -1005,7 +1071,7 @@ function PlaneInspector() {
         );
       })}
       <button className={btn} disabled={(p.points?.length ?? 0) >= 200} onClick={() => set({ points: [...(p.points ?? []), newPoint(p)] })}>
-        + Punto (x, y)
+        {showZ ? '+ Punto (x, y, z)' : '+ Punto (x, y)'}
       </button>
     </Section>
   );

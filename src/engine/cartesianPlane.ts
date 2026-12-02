@@ -1,4 +1,7 @@
-import { DEFAULT_GUIDE_WIDTH, DEFAULT_PLANE, PLANE_STROKE_LIMITS, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint } from '../types';
+import {
+  DEFAULT_GUIDE_WIDTH, DEFAULT_PLANE, PLANE_3D_DEFAULTS, PLANE_STROKE_LIMITS, clampTilt, clampYaw, planeIs3D,
+  type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type PlaneView,
+} from '../types';
 
 /** Límite de líneas por dirección (cuadrícula principal + subcuadrícula): protege el DOM de rangos absurdos. */
 const MAX_LINES = 400;
@@ -51,7 +54,42 @@ export function normalizePlane(input: Partial<PlaneGeometry> = {}): PlaneGeometr
   else delete p.plots;
   if (points.length) p.points = points;
   else delete p.points;
+  normalize3D(p, input);
   return p;
+}
+
+/**
+ * Campos del modo 3D: solo se conservan los que difieren del valor por defecto, de modo que un plano 2D
+ * (o un archivo antiguo) sigue siendo idéntico tras normalizarlo.
+ */
+function normalize3D(p: PlaneGeometry, input: Partial<PlaneGeometry>) {
+  const dflt = PLANE_3D_DEFAULTS;
+  delete p.enable3D; delete p.tiltAngle; delete p.yawAngle;
+  delete p.zMin; delete p.zMax; delete p.zStep; delete p.zLabel; delete p.zColor;
+  if (input.enable3D === true) p.enable3D = true;
+  const tilt = clampTilt(finite(input.tiltAngle, 0));
+  if (tilt > 0) p.tiltAngle = tilt;
+  const yaw = clampYaw(finite(input.yawAngle, 0));
+  if (yaw !== 0) p.yawAngle = yaw;
+  const zMin = finite(input.zMin, dflt.zMin);
+  const zMax = finite(input.zMax, dflt.zMax) > zMin ? finite(input.zMax, dflt.zMax) : zMin + 1;
+  const zStep = finite(input.zStep, dflt.zStep) > 0 ? finite(input.zStep, dflt.zStep) : dflt.zStep;
+  if (zMin !== dflt.zMin) p.zMin = zMin;
+  if (zMax !== dflt.zMax) p.zMax = zMax;
+  if (zStep !== dflt.zStep) p.zStep = zStep;
+  if (typeof input.zLabel === 'string' && input.zLabel.slice(0, 12) !== dflt.zLabel) p.zLabel = input.zLabel.slice(0, 12);
+  if (typeof input.zColor === 'string' && HEX.test(input.zColor) && input.zColor.toLowerCase() !== dflt.zColor.toLowerCase()) p.zColor = input.zColor;
+}
+
+/** Rango, paso, etiqueta y color efectivos del eje Z (con los valores por defecto aplicados). */
+export function zAxisOf(p: Pick<PlaneGeometry, 'zMin' | 'zMax' | 'zStep' | 'zLabel' | 'zColor'>) {
+  const d = PLANE_3D_DEFAULTS;
+  const zMin = p.zMin ?? d.zMin;
+  return {
+    zMin, zMax: (p.zMax ?? d.zMax) > zMin ? (p.zMax ?? d.zMax) : zMin + 1,
+    zStep: (p.zStep ?? d.zStep) > 0 ? (p.zStep ?? d.zStep) : d.zStep,
+    zLabel: p.zLabel ?? d.zLabel, zColor: p.zColor ?? d.zColor,
+  };
 }
 
 // ------------------------------------------------------------------ gráficas y puntos
@@ -98,7 +136,8 @@ function normalizePlots(input: unknown): PlanePlot[] {
     const id = uniqueId(item.id, 'f', taken);
     taken.add(id);
     out.push({
-      id, expression: typeof item.expression === 'string' ? item.expression.slice(0, 200) : '',
+      id, kind: item.kind === 'z_of_xy' ? 'z_of_xy' : undefined,
+      expression: typeof item.expression === 'string' ? item.expression.slice(0, 200) : '',
       color: hexOr(item.color, PLOT_COLORS[0]), width: clamp(finite(item.width, 3), 0.5, 40),
       xStart: optionalNumber(item.xStart), xEnd: optionalNumber(item.xEnd),
       strokeDash: dashOf(item.strokeDash) === 'solid' ? undefined : dashOf(item.strokeDash),
@@ -120,7 +159,8 @@ function normalizePoints(input: unknown): PlanePoint[] {
     const id = uniqueId(item.id, 'pt', taken);
     taken.add(id);
     out.push({
-      id, x: finite(item.x, 0), y: finite(item.y, 0), color: hexOr(item.color, '#FF8080'),
+      id, x: finite(item.x, 0), y: finite(item.y, 0), z: optionalNumber(item.z) ? item.z : undefined,
+      color: hexOr(item.color, '#FF8080'),
       radius: clamp(finite(item.radius, 5), 1, 60),
       label: typeof item.label === 'string' && item.label.trim() ? item.label.slice(0, 24) : undefined,
       showGuideLines: item.showGuideLines === true ? true : undefined,
@@ -146,6 +186,12 @@ export function newPlot(plane: PlaneGeometry): PlanePlot {
   return { id: nextId(plots, 'f'), expression: 'x', color: PLOT_COLORS[plots.length % PLOT_COLORS.length], width: 3, visible: true };
 }
 
+/** Superficie `z = f(x, y)` nueva (`sin(x)*cos(y)` por defecto, en azul Manim). */
+export function newSurface(plane: PlaneGeometry): PlanePlot {
+  const plots = plane.plots ?? [];
+  return { id: nextId(plots, 'f'), kind: 'z_of_xy', expression: 'sin(x)*cos(y)', color: '#58C4DD', width: 1, visible: true };
+}
+
 /** Punto nuevo en el origen (o en el centro del rango si el origen queda fuera). */
 export function newPoint(plane: PlaneGeometry): PlanePoint {
   const p = normalizePlane(plane);
@@ -162,6 +208,7 @@ type Ast =
   | { t: 'num'; v: number }
   | { t: 'const'; name: 'pi' | 'e' }
   | { t: 'x' }
+  | { t: 'y' }
   | { t: 'neg'; a: Ast }
   | { t: 'bin'; op: '+' | '-' | '*' | '/' | '^'; a: Ast; b: Ast }
   | { t: 'fn'; name: FnName; a: Ast };
@@ -174,7 +221,7 @@ const FUNCTIONS: Record<FnName, (value: number) => number> = {
 const PYTHON_FN: Record<FnName, string> = {
   sin: 'np.sin', cos: 'np.cos', tan: 'np.tan', sqrt: 'np.sqrt', abs: 'np.abs', ln: 'np.log', log: 'np.log10', exp: 'np.exp',
 };
-const KNOWN_NAMES = ['sqrt', 'sin', 'cos', 'tan', 'abs', 'exp', 'log', 'ln', 'pi', '\u03c0', 'e', 'x'];
+const KNOWN_NAMES = ['sqrt', 'sin', 'cos', 'tan', 'abs', 'exp', 'log', 'ln', 'pi', '\u03c0', 'e', 'x', 'y'];
 const MAX_EXPRESSION = 200;
 const MAX_DEPTH = 60;
 
@@ -212,8 +259,11 @@ function tokenize(source: string): Token[] | null {
   return tokens;
 }
 
-/** Analiza `expression` (variable `x`); `null` si no es válida. Admite multiplicación implícita (`2x`, `3(x+1)`, `x sin(x)`). */
-function parseExpression(expression: string): Ast | null {
+/**
+ * Analiza `expression` (variable `x`; con `withY`, también `y`); `null` si no es válida. Admite multiplicación
+ * implícita (`2x`, `3(x+1)`, `x sin(x)`, `xy`). Sin `withY`, una `y` no es válida (como en `y = f(x)`).
+ */
+function parseExpression(expression: string, withY = false): Ast | null {
   if (!expression.trim() || expression.length > MAX_EXPRESSION) return null;
   const tokens = tokenize(expression);
   if (!tokens?.length) return null;
@@ -268,6 +318,7 @@ function parseExpression(expression: string): Ast | null {
     }
     if (token.k === 'id') {
       if (token.v === 'x') return { t: 'x' };
+      if (token.v === 'y' && withY) return { t: 'y' };
       if (token.v === 'pi' || token.v === 'e') return { t: 'const', name: token.v };
       if (token.v in FUNCTIONS) {
         if (!isOp(tokens[pos++], '(')) fail();
@@ -287,16 +338,17 @@ function parseExpression(expression: string): Ast | null {
   }
 }
 
-function evaluate(ast: Ast, x: number): number {
+function evaluate(ast: Ast, x: number, y = 0): number {
   switch (ast.t) {
     case 'num': return ast.v;
     case 'const': return ast.name === 'pi' ? Math.PI : Math.E;
     case 'x': return x;
-    case 'neg': return -evaluate(ast.a, x);
-    case 'fn': return FUNCTIONS[ast.name](evaluate(ast.a, x));
+    case 'y': return y;
+    case 'neg': return -evaluate(ast.a, x, y);
+    case 'fn': return FUNCTIONS[ast.name](evaluate(ast.a, x, y));
     case 'bin': {
-      const a = evaluate(ast.a, x);
-      const b = evaluate(ast.b, x);
+      const a = evaluate(ast.a, x, y);
+      const b = evaluate(ast.b, x, y);
       return ast.op === '+' ? a + b : ast.op === '-' ? a - b : ast.op === '*' ? a * b : ast.op === '/' ? a / b : Math.pow(a, b);
     }
   }
@@ -308,11 +360,18 @@ export function compileExpression(expression: string): ((x: number) => number) |
   return ast ? (x) => evaluate(ast, x) : null;
 }
 
+/** Función JavaScript de `(x, y)` para una superficie `z = f(x, y)`, o `null` si no es válida. Sin `eval`. */
+export function compileExpression2(expression: string): ((x: number, y: number) => number) | null {
+  const ast = parseExpression(expression, true);
+  return ast ? (x, y) => evaluate(ast, x, y) : null;
+}
+
 function toPython(ast: Ast): string {
   switch (ast.t) {
     case 'num': return String(ast.v);
     case 'const': return ast.name === 'pi' ? 'np.pi' : 'np.e';
     case 'x': return 'x';
+    case 'y': return 'y';
     case 'neg': return `(-${toPython(ast.a)})`;
     case 'fn': return `${PYTHON_FN[ast.name]}(${toPython(ast.a)})`;
     case 'bin': return `(${toPython(ast.a)} ${ast.op === '^' ? '**' : ast.op} ${toPython(ast.b)})`;
@@ -322,6 +381,12 @@ function toPython(ast: Ast): string {
 /** Cuerpo de `lambda x: ...` en Python (NumPy) equivalente a la expresión, o `null` si no es válida. */
 export function expressionToPython(expression: string): string | null {
   const ast = parseExpression(expression);
+  return ast ? toPython(ast) : null;
+}
+
+/** Cuerpo de `lambda x, y: ...` (NumPy) de una superficie `z = f(x, y)`, o `null` si no es válida. */
+export function expressionToPython2(expression: string): string | null {
+  const ast = parseExpression(expression, true);
   return ast ? toPython(ast) : null;
 }
 
@@ -378,8 +443,7 @@ function stealthTip(x: number, y: number, theta: number, length: number, halfWid
  * Capas: subcuadrícula → cuadrícula → ejes (con ticks y puntas) → números y etiquetas.
  * Cada grupo lleva `data-mm-phase` (`grid` | `axis` | `label`) para el reveal escalonado de `Create`.
  */
-export function planeSvg(plane: PlaneGeometry): string {
-  const p = normalizePlane(plane);
+function planeSvg2D(p: PlaneGeometry): string {
   const W = p.width;
   const H = p.height;
   const sx = (x: number) => ((x - p.xMin) * W) / (p.xMax - p.xMin);
@@ -465,7 +529,14 @@ export function planeSvg(plane: PlaneGeometry): string {
 
   // Gráficas f(x): ~200 muestras en [xStart, xEnd], cortes en asíntotas/indefinidos y recorte al área del plano.
   const plotPaths: string[] = [];
+  const surfacePaths: string[] = [];
   for (const plot of p.plots ?? []) {
+    if (plot.kind === 'z_of_xy') {
+      // Superficie z = f(x, y) vista desde arriba (cenital): misma malla que en 3D, con el degradado de altura.
+      const surface = plot.visible ? surfaceSvg(plot, p, makeProjector(p, 0, 0)) : '';
+      if (surface) surfacePaths.push(surface);
+      continue;
+    }
     const fn = plot.visible ? compileExpression(plot.expression) : null;
     const a = clamp(plot.xStart ?? p.xMin, p.xMin, p.xMax);
     const b = clamp(plot.xEnd ?? p.xMax, p.xMin, p.xMax);
@@ -528,7 +599,382 @@ export function planeSvg(plane: PlaneGeometry): string {
     items.length ? `<g data-mm-phase="${phase}" data-mm-layer="${layer}"${extra}>${items.join('')}</g>` : '';
   const clip = plotPaths.length ? `<defs><clipPath id="plane-clip" clipPathUnits="userSpaceOnUse"><rect x="0" y="0" width="${f(W)}" height="${f(H)}"/></clipPath></defs>` : '';
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
-    + clip + group('grid', 'subGrid', sub) + group('grid', 'grid', main) + group('axis', 'axes', axis) + group('label', 'labels', labels)
+    + clip + group('grid', 'subGrid', sub) + group('grid', 'grid', main) + group('plot', 'surfaces', surfacePaths)
+    + group('axis', 'axes', axis) + group('label', 'labels', labels)
     + group('plot', 'plots', plotPaths, ' clip-path="url(#plane-clip)"') + group('point', 'points', pointItems)
     + '</svg>';
+}
+
+// ------------------------------------------------------------------ modo 3D: ThreeDAxes proyectado en SVG puro
+
+const RAD = Math.PI / 180;
+/** Divisiones por lado de la malla de una superficie `z = f(x, y)` (malla de DIV × DIV celdas). */
+const SURFACE_DIV = 20;
+
+/** Punto proyectado: `x`/`y` en la pantalla (y hacia arriba) y `depth` hacia la cámara (mayor = más cerca). */
+export interface Projected { x: number; y: number; depth: number }
+
+/**
+ * Proyección ortográfica del espacio de la escena a la pantalla, con la convención de `set_camera_orientation`
+ * de Manim: inclinación `φ` (0° = cenital) y azimut `θ = −90° + yaw` (yaw 0° = vista 2D estándar, x a la derecha).
+ * `(x, y, z)` están en unidades de escena (px del plano, con el origen en el centro de la vista); el resultado
+ * usa los mismos ejes con `y` hacia arriba.
+ *
+ * Con `tiltDeg === 0` y `yawDeg === 0` devuelve **exactamente** `(x, y)` (con `depth = z`): paridad total con 2D.
+ */
+export function project3D(x: number, y: number, z: number, tiltDeg: number, yawDeg: number): Projected {
+  const phi = tiltDeg * RAD;
+  const psi = yawDeg * RAD;
+  const cp = Math.cos(phi);
+  const sp = Math.sin(phi);
+  const cy = Math.cos(psi);
+  const sy = Math.sin(psi);
+  return {
+    x: x * cy + y * sy,
+    y: -x * cp * sy + y * cp * cy + z * sp,
+    depth: x * sp * sy - y * sp * cy + z * cp,
+  };
+}
+
+/** Proyector de un plano: de unidades de datos `(x, y, z)` a px del SVG (`0..width` × `0..height`). */
+export interface PlaneProjector {
+  at(x: number, y: number, z: number): Projected;
+  /** Como `at`, con un desplazamiento `(dx, dy, dz)` en px de escena antes de proyectar (marcas de los ejes). */
+  atOffset(x: number, y: number, z: number, dx: number, dy: number, dz: number): Projected;
+}
+
+/**
+ * Proyector con perspectiva suave (nula a 0° de inclinación) y encaje automático: la caja `X × Y × Z` se reduce lo
+ * justo para quedar dentro del recuadro del plano. A `tilt = yaw = 0` equivale a la transformación 2D del plano.
+ */
+export function makeProjector(p: PlaneGeometry, tilt: number, yaw: number): PlaneProjector {
+  const { zMin, zMax } = zAxisOf(p);
+  const W = p.width;
+  const H = p.height;
+  const kx = W / (p.xMax - p.xMin);
+  const ky = H / (p.yMax - p.yMin);
+  const kz = ky; // una unidad de z mide lo mismo que una de y
+  const xc = (p.xMin + p.xMax) / 2;
+  const yc = (p.yMin + p.yMax) / 2;
+  const zc = (zMin + zMax) / 2;
+  const sinT = Math.sin(tilt * RAD);
+  const dist = 6 * Math.max(W, H);
+  const local = (lx: number, ly: number, lz: number): Projected => {
+    const q = project3D(lx, ly, lz, tilt, yaw);
+    const s = 1 / (1 - (q.depth * sinT) / dist);
+    return { x: q.x * s, y: q.y * s, depth: q.depth };
+  };
+  let fit = 1;
+  if (tilt !== 0 || yaw !== 0) {
+    let mx = 0;
+    let my = 0;
+    for (const x of [p.xMin, p.xMax]) for (const y of [p.yMin, p.yMax]) for (const z of [zMin, zMax]) {
+      const q = local((x - xc) * kx, (y - yc) * ky, (z - zc) * kz);
+      mx = Math.max(mx, Math.abs(q.x));
+      my = Math.max(my, Math.abs(q.y));
+    }
+    // Margen creciente con el giro: continuo en 0°, de modo que la cámara no «salta» al empezar a moverse.
+    const margin = 1 - 0.04 * Math.min(1, (tilt + Math.abs(yaw)) / 10);
+    fit = Math.min(1, mx > 0 ? (margin * W) / 2 / mx : 1, my > 0 ? (margin * H) / 2 / my : 1);
+  }
+  const out = (q: Projected): Projected => ({ x: W / 2 + q.x * fit, y: H / 2 - q.y * fit, depth: q.depth });
+  return {
+    at: (x, y, z) => out(local((x - xc) * kx, (y - yc) * ky, (z - zc) * kz)),
+    atOffset: (x, y, z, dx, dy, dz) => out(local((x - xc) * kx + dx, (y - yc) * ky + dy, (z - zc) * kz + dz)),
+  };
+}
+
+// --- color de la superficie: degradado de altura a partir del color de la gráfica
+
+function hexRgb(color: string): [number, number, number] {
+  let h = HEX.test(color) ? color.slice(1) : '58C4DD';
+  if (h.length === 3) h = h.split('').map((c) => c + c).join('');
+  if (h.length < 6) h = '58C4DD';
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+function mixHex(color: string, other: [number, number, number], amount: number) {
+  const base = hexRgb(color);
+  const c = base.map((v, i) => Math.round(v + (other[i] - v) * amount));
+  return `#${c.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+/** `t` ∈ [0, 1]: de una versión oscura del color (abajo) a una clara (arriba), pasando por el color base. */
+function heightColor(color: string, t: number) {
+  return t < 0.5 ? mixHex(color, [0, 0, 0], 0.55 * (1 - 2 * t)) : mixHex(color, [255, 255, 255], 0.45 * (2 * t - 1));
+}
+
+/** Colores de una superficie de color base `color`: degradado de altura (`low` → `mid` → `high`) y color de la malla. */
+export function surfacePalette(color: string) {
+  return { low: heightColor(color, 0), mid: heightColor(color, 0.5), high: heightColor(color, 1), mesh: mixHex(color, [0, 0, 0], 0.6) };
+}
+
+/**
+ * Superficie `z = f(x, y)` como malla de cuadriláteros (`SURFACE_DIV`²) con degradado de altura, ordenados de lejos a
+ * cerca (algoritmo del pintor). Las celdas totalmente fuera de `[zMin, zMax]` se omiten; las parciales se recortan.
+ * Devuelve el grupo `data-mm-sub="plot:<id>"` o `''` si la expresión no es válida o no queda nada que dibujar.
+ */
+function surfaceSvg(plot: PlanePlot, p: PlaneGeometry, proj: PlaneProjector): string {
+  const fn = compileExpression2(plot.expression);
+  const { zMin, zMax } = zAxisOf(p);
+  const x0 = clamp(plot.xStart ?? p.xMin, p.xMin, p.xMax);
+  const x1 = clamp(plot.xEnd ?? p.xMax, p.xMin, p.xMax);
+  if (!fn || !(x1 > x0)) return '';
+  const N = SURFACE_DIV;
+  const xsA = Array.from({ length: N + 1 }, (_, i) => x0 + ((x1 - x0) * i) / N);
+  const ysA = Array.from({ length: N + 1 }, (_, j) => p.yMin + ((p.yMax - p.yMin) * j) / N);
+  const zs = xsA.map((x) => ysA.map((y) => fn(x, y)));
+  const eps = (zMax - zMin) * 1e-6;
+  const quads: { points: string; depth: number; t: number }[] = [];
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const corners = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]];
+      const zc = corners.map(([a, b]) => zs[a][b]);
+      if (zc.some((v) => !Number.isFinite(v))) continue;
+      if (zc.every((v) => v > zMax + eps) || zc.every((v) => v < zMin - eps)) continue;
+      const projected = corners.map(([a, b], k) => proj.at(xsA[a], ysA[b], clamp(zc[k], zMin, zMax)));
+      const meanZ = zc.reduce((sum, v) => sum + clamp(v, zMin, zMax), 0) / 4;
+      quads.push({
+        points: projected.map((q) => `${f(q.x)},${f(q.y)}`).join(' '),
+        depth: projected.reduce((sum, q) => sum + q.depth, 0) / 4,
+        t: (meanZ - zMin) / (zMax - zMin),
+      });
+    }
+  }
+  if (!quads.length) return '';
+  quads.sort((a, b) => a.depth - b.depth);
+  const strokeWidth = Math.max(0, plot.width) * 0.5;
+  const stroke = strokeWidth > 0 ? ` stroke="${mixHex(plot.color, [0, 0, 0], 0.6)}" stroke-opacity="0.7" stroke-width="${f(strokeWidth)}" stroke-linejoin="round"` : ' stroke="none"';
+  const polygons = quads.map((q) => `<polygon points="${q.points}" fill="${heightColor(plot.color, q.t)}" fill-opacity="0.88"${stroke}/>`);
+  return `<g data-mm-sub="plot:${plot.id}">${polygons.join('')}</g>`;
+}
+
+const svgLine = (x1: number, y1: number, x2: number, y2: number, color: string, width: number, opacity: number, cap = 'butt') =>
+  `<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}" stroke="${color}" stroke-width="${width}" stroke-opacity="${opacity}" stroke-linecap="${cap}" fill="none"/>`;
+const svgText = (x: number, y: number, anchor: string, size: number, color: string, content: string, italic = false, opacity = 1) =>
+  `<text x="${f(x)}" y="${f(y)}" text-anchor="${anchor}" font-family="${SERIF}" font-size="${f(size)}"${italic ? ' font-style="italic"' : ''} fill="${color}"${opacity < 1 ? ` fill-opacity="${f(opacity)}"` : ''} xml:space="preserve">${escapeXml(content)}</text>`;
+const phaseGroup = (phase: string, layer: string, items: string[], extra = '') =>
+  items.length ? `<g data-mm-phase="${phase}" data-mm-layer="${layer}"${extra}>${items.join('')}</g>` : '';
+
+/**
+ * Plano en 3D (`ThreeDAxes` estilo 3Blue1Brown): cuadrícula `XY` sobre `z = 0`, ejes X, Y y **Z** con marcas y
+ * números, curvas `y = f(x)` acostadas en el plano, puntos `(x, y, z)` con guías y superficies `z = f(x, y)`.
+ * Mismas fases (`data-mm-phase`) y sub-elementos (`data-mm-sub`) que el plano 2D: `Create` y los clips por gráfica
+ * y punto funcionan igual.
+ */
+function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
+  const W = p.width;
+  const H = p.height;
+  const proj = makeProjector(p, tilt, yaw);
+  const { zMin, zMax, zStep, zLabel, zColor } = zAxisOf(p);
+  // El eje Z nace con la inclinación (en 0° es un punto): su opacidad crece de 0 a 1 en los primeros 12°.
+  const zOp = planeIs3D(p, { tilt, yaw }) && tilt > 0 ? Math.min(1, tilt / 12) : 0;
+  const xStep = drawableStep(p.xMin, p.xMax, p.xStep);
+  const yStep = drawableStep(p.yMin, p.yMax, p.yStep);
+  const zStepD = drawableStep(zMin, zMax, zStep);
+  const xs = gridValues(p.xMin, p.xMax, xStep, p.subdivisions);
+  const ys = gridValues(p.yMin, p.yMax, yStep, p.subdivisions);
+  const zs = gridValues(zMin, zMax, zStepD, 1);
+  const z0 = clamp(0, zMin, zMax);
+  const ax0 = clamp(0, p.xMin, p.xMax);
+  const ay0 = clamp(0, p.yMin, p.yMax);
+  const seg = (a: Projected, b: Projected, color: string, width: number, opacity: number, cap = 'butt') =>
+    svgLine(a.x, a.y, b.x, b.y, color, width, opacity, cap);
+
+  // Cuadrícula sobre el plano z = z0.
+  const sub: string[] = [];
+  const main: string[] = [];
+  const grid = (values: typeof xs, vertical: boolean) => {
+    for (const { value, main: isMain } of values) {
+      const a = vertical ? proj.at(value, p.yMin, z0) : proj.at(p.xMin, value, z0);
+      const b = vertical ? proj.at(value, p.yMax, z0) : proj.at(p.xMax, value, z0);
+      if (isMain && p.showGrid && p.gridWidth > 0) main.push(seg(a, b, p.gridColor, p.gridWidth, p.gridOpacity));
+      else if (!isMain && p.showSubGrid && p.subGridWidth > 0) sub.push(seg(a, b, p.subGridColor, p.subGridWidth, p.subGridOpacity));
+    }
+  };
+  grid(xs, true);
+  grid(ys, false);
+
+  const axis: string[] = [];
+  const labels: string[] = [];
+  if (p.showAxes) {
+    const tipLength = Math.min(9 + 3.2 * p.axisWidth, Math.min(W, H) / 4);
+    const any = p.arrowTips !== 'none';
+    const both = p.arrowTips === 'both';
+    const drawAxis = (from: Projected, to: Projected, color: string, key: string, opacity: number) => {
+      const len = Math.hypot(to.x - from.x, to.y - from.y);
+      if (len < 1e-3 || opacity <= 0) return;
+      const ux = (to.x - from.x) / len;
+      const uy = (to.y - from.y) / len;
+      const tl = Math.min(tipLength, len / 3);
+      const inset = tl * NOTCH;
+      axis.push(svgLine(
+        from.x + (both ? ux * inset : 0), from.y + (both ? uy * inset : 0),
+        to.x - (any ? ux * inset : 0), to.y - (any ? uy * inset : 0), color, p.axisWidth, opacity));
+      const theta = Math.atan2(uy, ux);
+      const tip = (at: Projected, angle: number, id: string) =>
+        `<polygon data-mm-tip="${id}" points="${stealthTip(at.x, at.y, angle, tl, tl * 0.38)}" fill="${color}" fill-opacity="${f(opacity)}" stroke="none"/>`;
+      if (any) axis.push(tip(to, theta, key));
+      if (both) axis.push(tip(from, theta + Math.PI, `${key}0`));
+    };
+    const xEnd = proj.at(p.xMax, ay0, z0);
+    const yEnd = proj.at(ax0, p.yMax, z0);
+    const zEnd = proj.at(ax0, ay0, zMax);
+    drawAxis(proj.at(p.xMin, ay0, z0), xEnd, p.axisColor, 'x', 1);
+    drawAxis(proj.at(ax0, p.yMin, z0), yEnd, p.axisColor, 'y', 1);
+    drawAxis(proj.at(ax0, ay0, zMin), zEnd, zColor, 'z', zOp);
+
+    const half = p.showTicks ? p.tickLength / 2 : 0;
+    const crosses = (min: number, max: number) => min <= 0 && max >= 0;
+    if (p.showTicks && p.tickLength > 0) {
+      const tickWidth = Math.max(1, p.axisWidth * 0.8);
+      for (const { value, main: isMain } of xs) {
+        if (!isMain || (value === 0 && crosses(p.xMin, p.xMax))) continue;
+        axis.push(seg(proj.atOffset(value, ay0, z0, 0, -half, 0), proj.atOffset(value, ay0, z0, 0, half, 0), p.axisColor, tickWidth, 1));
+      }
+      for (const { value, main: isMain } of ys) {
+        if (!isMain || (value === 0 && crosses(p.yMin, p.yMax))) continue;
+        axis.push(seg(proj.atOffset(ax0, value, z0, -half, 0, 0), proj.atOffset(ax0, value, z0, half, 0, 0), p.axisColor, tickWidth, 1));
+      }
+      if (zOp > 0) {
+        for (const { value, main: isMain } of zs) {
+          if (!isMain || (value === 0 && crosses(zMin, zMax))) continue;
+          axis.push(seg(proj.atOffset(ax0, ay0, value, -half, 0, 0), proj.atOffset(ax0, ay0, value, half, 0, 0), zColor, tickWidth, zOp));
+        }
+      }
+    }
+    if (p.showNumbers) {
+      for (const { value, main: isMain } of xs) {
+        if (!isMain || (value === 0 && crosses(p.xMin, p.xMax))) continue;
+        const c = proj.at(value, ay0, z0);
+        labels.push(svgText(c.x, c.y + half + 5 + p.numberSize * 0.76, 'middle', p.numberSize, p.numberColor, formatPlaneNumber(value, xStep)));
+      }
+      for (const { value, main: isMain } of ys) {
+        if (!isMain || (value === 0 && crosses(p.yMin, p.yMax))) continue;
+        const c = proj.at(ax0, value, z0);
+        labels.push(svgText(c.x - half - 6, c.y + p.numberSize * 0.34, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, yStep)));
+      }
+      if (zOp > 0) {
+        for (const { value, main: isMain } of zs) {
+          if (!isMain || (value === 0 && crosses(zMin, zMax))) continue;
+          const c = proj.at(ax0, ay0, value);
+          labels.push(svgText(c.x - half - 6, c.y + p.numberSize * 0.34, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, zStepD), false, zOp));
+        }
+      }
+      if (p.showOriginZero && crosses(p.xMin, p.xMax) && crosses(p.yMin, p.yMax)) {
+        const o = proj.at(0, 0, z0);
+        labels.push(svgText(o.x - half - 6, o.y + half + 5 + p.numberSize * 0.76, 'end', p.numberSize, p.numberColor, '0'));
+      }
+    }
+    if (p.showAxisLabels) {
+      const size = p.numberSize * 1.5;
+      const margin = Math.max(tipLength * 0.38, half);
+      if (p.xLabel.trim()) labels.push(svgText(xEnd.x - 3, xEnd.y - margin - 7, 'end', size, p.axisColor, p.xLabel.trim(), true));
+      if (p.yLabel.trim()) labels.push(svgText(yEnd.x + margin + 9, yEnd.y + size * 0.85, 'start', size, p.axisColor, p.yLabel.trim(), true));
+      if (zOp > 0 && zLabel.trim()) labels.push(svgText(zEnd.x + margin + 9, zEnd.y + size * 0.4, 'start', size, zColor, zLabel.trim(), true, zOp));
+    }
+  }
+
+  // Gráficas: curvas y = f(x) acostadas en el plano z = z0 (recortadas a la caja) y superficies z = f(x, y).
+  const ky = H / (p.yMax - p.yMin);
+  const plotPaths: string[] = [];
+  const surfacePaths: string[] = [];
+  const tol = 1e-9;
+  for (const plot of p.plots ?? []) {
+    if (!plot.visible) continue;
+    if (plot.kind === 'z_of_xy') {
+      const surface = surfaceSvg(plot, p, proj);
+      if (surface) surfacePaths.push(surface);
+      continue;
+    }
+    const fn = compileExpression(plot.expression);
+    const a = clamp(plot.xStart ?? p.xMin, p.xMin, p.xMax);
+    const b = clamp(plot.xEnd ?? p.xMax, p.xMin, p.xMax);
+    if (!fn || !(b > a) || plot.width <= 0) continue;
+    let d = '';
+    let connected = false;
+    let previous: { x: number; y: number; inside: boolean } | null = null;
+    const moveTo = (x: number, y: number) => {
+      const q = proj.at(x, y, z0);
+      d += `${connected ? 'L' : 'M'}${f(q.x)} ${f(q.y)}`;
+      connected = true;
+    };
+    for (let i = 0; i <= PLOT_SAMPLES; i++) {
+      const x = a + ((b - a) * i) / PLOT_SAMPLES;
+      const y = fn(x);
+      if (!Number.isFinite(y)) { connected = false; previous = null; continue; }
+      // Salto de signo con gran desplazamiento vertical = asíntota: no se une con una línea.
+      if (previous && Math.sign(y) !== Math.sign(previous.y) && Math.abs(y - previous.y) * ky > 1.5 * H) { connected = false; previous = null; }
+      const inside = y >= p.yMin - tol && y <= p.yMax + tol;
+      if (!inside) {
+        if (previous?.inside && connected) {
+          const yb = y > p.yMax ? p.yMax : p.yMin;
+          moveTo(previous.x + ((x - previous.x) * (yb - previous.y)) / (y - previous.y), yb);
+        }
+        connected = false;
+        previous = { x, y, inside: false };
+        continue;
+      }
+      if (previous && !previous.inside) {
+        const yb = previous.y > p.yMax ? p.yMax : p.yMin;
+        connected = false;
+        moveTo(previous.x + ((x - previous.x) * (yb - previous.y)) / (y - previous.y), yb);
+      }
+      moveTo(x, y);
+      previous = { x, y, inside: true };
+    }
+    if (!d) continue;
+    const outline = plot.outlineWidth && plot.outlineWidth > 0
+      ? `<path data-mm-outline="" d="${d}" fill="none" stroke="${plot.outlineColor ?? '#000000'}" stroke-width="${f(plot.width + 2 * plot.outlineWidth)}" stroke-linejoin="round"${dashAttrs(plot.strokeDash, plot.width)}/>`
+      : '';
+    plotPaths.push(`<g data-mm-sub="plot:${plot.id}">${outline}<path d="${d}" fill="none" stroke="${plot.color}" stroke-width="${plot.width}" stroke-linejoin="round"${dashAttrs(plot.strokeDash, plot.width)}/></g>`);
+  }
+
+  // Puntos (x, y, z), de lejos a cerca. Las guías caen al plano XY, van hacia los ejes X e Y y hacia el eje Z.
+  const visiblePoints = (p.points ?? [])
+    .filter((point) => point.visible && point.x >= p.xMin - tol && point.x <= p.xMax + tol && point.y >= p.yMin - tol && point.y <= p.yMax + tol
+      && (!point.z || (point.z >= zMin - tol && point.z <= zMax + tol)))
+    .map((point) => ({ point, c: proj.at(point.x, point.y, point.z ?? 0) }))
+    .sort((u, v) => u.c.depth - v.c.depth);
+  const pointItems: string[] = [];
+  for (const { point, c } of visiblePoints) {
+    const z = point.z ?? 0;
+    const parts: string[] = [];
+    if (point.showGuideLines) {
+      const width = point.guideWidth ?? DEFAULT_GUIDE_WIDTH;
+      const style = `stroke="${point.guideColor ?? point.color}" stroke-width="${f(width)}" stroke-opacity="0.85" fill="none"${dashAttrs(point.guideDash ?? 'dashed', width)}`;
+      const base = proj.at(point.x, point.y, z0);
+      const pairs: [Projected, Projected][] = [
+        [base, proj.at(point.x, ay0, z0)],
+        [base, proj.at(ax0, point.y, z0)],
+      ];
+      if (Math.abs(z - z0) > 1e-9) pairs.unshift([c, base]), pairs.push([c, proj.at(ax0, ay0, z)]);
+      const lines = pairs.filter(([u, v]) => Math.hypot(u.x - v.x, u.y - v.y) > 1e-6)
+        .map(([u, v]) => `<line x1="${f(u.x)}" y1="${f(u.y)}" x2="${f(v.x)}" y2="${f(v.y)}" ${style}/>`);
+      if (lines.length) parts.push(`<g data-mm-sub="guide:${point.id}">${lines.join('')}</g>`);
+    }
+    const ring = point.strokeWidth && point.strokeWidth > 0
+      ? `stroke="${point.strokeColor ?? '#FFFFFF'}" stroke-width="${f(point.strokeWidth)}"`
+      : 'stroke="none"';
+    parts.push(`<circle cx="${f(c.x)}" cy="${f(c.y)}" r="${f(point.radius)}" fill="${point.color}" ${ring}/>`);
+    if (point.label) {
+      parts.push(`<text x="${f(c.x + point.radius + 4)}" y="${f(c.y - point.radius - 3)}" text-anchor="start" font-family="${SERIF}" font-size="${f(p.numberSize * 1.3)}" fill="${point.color}" xml:space="preserve">${escapeXml(point.label)}</text>`);
+    }
+    pointItems.push(`<g data-mm-sub="point:${point.id}" data-mm-pivot="${f(c.x)},${f(c.y)}">${parts.join('')}</g>`);
+  }
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
+    + phaseGroup('grid', 'subGrid', sub) + phaseGroup('grid', 'grid', main) + phaseGroup('plot', 'surfaces', surfacePaths)
+    + phaseGroup('axis', 'axes', axis) + phaseGroup('label', 'labels', labels) + phaseGroup('plot', 'plots', plotPaths) + phaseGroup('point', 'points', pointItems)
+    + '</svg>';
+}
+
+/**
+ * SVG del plano cartesiano en coordenadas del propio objeto (`0..width` × `0..height`).
+ * `view` fija la cámara (inclinación φ y rotación θ, en grados); por defecto, la propia del plano. A 0°/0° se
+ * dibuja el plano 2D de siempre (idéntico a versiones anteriores); con inclinación o giro, la escena 3D proyectada.
+ */
+export function planeSvg(plane: PlaneGeometry, view?: PlaneView): string {
+  const p = normalizePlane(plane);
+  const tilt = clampTilt(view?.tilt ?? p.tiltAngle ?? 0);
+  const yaw = clampYaw(view?.yaw ?? p.yawAngle ?? 0);
+  return tilt === 0 && yaw === 0 ? planeSvg2D(p) : planeSvg3D(p, tilt, yaw);
 }

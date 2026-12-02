@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Magnet, Minus, Music2, Pause, Play, Plus, RotateCcw, StepBack, StepForward, Trash2, Volume2 } from 'lucide-react';
 import { actions, store, useStore } from '../store';
-import { DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, sceneDuration, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, sceneDuration, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
 import { formatGlyphList } from '../engine/glyphs';
 import { audio, engine } from '../engine';
 
@@ -182,6 +182,11 @@ function clipSubject(clip: Clip, objects: Project['objects']): string {
   // «Plano · f(x) = x^2» / «Plano · Punto (2, 2)» / «Plano · Guías (2, 2)» (guías animadas aparte del punto).
   const sub = planeSubElementOf(clip);
   if (sub) return `Plano · ${planeSubLabel(objects.find((o) => o.id === clip.targetId.split('.')[0])?.plane, sub)}`;
+  if (clip.type === 'camera3d') {
+    const camera = cameraSpecOf(p);
+    const angles = [camera.tilt !== null && `inclinación ${camera.tilt}°`, camera.yaw !== null && `rotación ${camera.yaw}°`].filter(Boolean);
+    return `· ${angles.join(', ') || 'sin cambios'}${camera.returnTo2D ? ' → vista 2D' : ''}`;
+  }
   const focus = focusSpecOf(clip);
   if (focus) {
     const list = focus.targets.map((entry) => {
@@ -381,6 +386,32 @@ function ClipEditor() {
           onChange={(e) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, mode: e.target.value } })}>
           {DISAPPEAR_MODES.map((mode) => <option key={mode.id} value={mode.id}>{mode.label}</option>)}
         </select>
+      )}
+      {clip.type === 'camera3d' && (
+        <>
+          <label className="flex items-center gap-1" title="Inclinación vertical φ de la cámara: 0° = vista cenital 2D, hasta 80° = perspectiva 3D (phi de move_camera)">
+            Inclinación
+            <NumberInput className={`${input} w-14`} ariaLabel="Inclinación de destino (°)" min={PLANE_3D_LIMITS.tilt.min} max={PLANE_3D_LIMITS.tilt.max} step={5}
+              value={cameraSpecOf(clip.parameters).tilt ?? DEFAULT_CAMERA3D.targetTilt}
+              onChange={(v) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, targetTilt: Math.min(PLANE_3D_LIMITS.tilt.max, Math.max(PLANE_3D_LIMITS.tilt.min, v)) } })} />
+            °
+          </label>
+          <label className="flex items-center gap-1" title="Rotación horizontal θ alrededor del eje Z (−180° a 180°)">
+            Rotación
+            <NumberInput className={`${input} w-14`} ariaLabel="Rotación de destino (°)" min={PLANE_3D_LIMITS.yaw.min} max={PLANE_3D_LIMITS.yaw.max} step={5}
+              value={cameraSpecOf(clip.parameters).yaw ?? DEFAULT_CAMERA3D.targetYaw}
+              onChange={(v) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, targetYaw: Math.min(PLANE_3D_LIMITS.yaw.max, Math.max(PLANE_3D_LIMITS.yaw.min, v)) } })} />
+            °
+          </label>
+          <label className="flex items-center gap-1" title="Va al destino, se mantiene y regresa a la vista cenital 2D (0°, 0°) dentro del mismo clip">
+            <input type="checkbox" checked={clip.parameters.returnTo2D === true}
+              onChange={(e) => {
+                const { returnTo2D: _previous, ...rest } = clip.parameters;
+                actions.updateClip(clip.id, { parameters: e.target.checked ? { ...rest, returnTo2D: true } : rest });
+              }} />
+            Volver a 2D
+          </label>
+        </>
       )}
       {clip.type === 'colorChange' && (
         <ColorChangeFields value={clip.parameters}
@@ -830,7 +861,7 @@ function Lane({
           <div
             key={c.id}
             data-clip={c.id}
-            className={`absolute top-1 flex cursor-grab flex-col justify-center overflow-hidden rounded border px-1.5 text-[10px] leading-tight ${selectedClip === c.id ? 'border-accent bg-accent-soft' : spotlight ? 'border-amber-300/70 bg-ink-600' : c.type === 'groupTransform' ? 'border-dashed border-accent/60 bg-ink-600' : c.type === 'disappear' ? 'border-rose-400/60 bg-ink-600' : 'border-bezel bg-ink-600'}`}
+            className={`absolute top-1 flex cursor-grab flex-col justify-center overflow-hidden rounded border px-1.5 text-[10px] leading-tight ${selectedClip === c.id ? 'border-accent bg-accent-soft' : spotlight ? 'border-amber-300/70 bg-ink-600' : c.type === 'groupTransform' ? 'border-dashed border-accent/60 bg-ink-600' : c.type === 'disappear' ? 'border-rose-400/60 bg-ink-600' : c.type === 'camera3d' ? 'border-sky-400/60 bg-ink-600' : 'border-bezel bg-ink-600'}`}
             style={{ left: c.start * pps, width: Math.max(26, c.duration * pps), height: LANE_H - 8 }}
             onPointerDown={(e) => onDown(e, c.id, c.start)}
             onPointerMove={onMove}

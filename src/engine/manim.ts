@@ -1,9 +1,9 @@
 import {
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, resolveSceneBackground,
-  sceneBackgroundGeometry, sceneDuration, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type Project, type SceneObject,
+  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type Project, type SceneObject,
 } from '../types';
 import { svgWithVertices } from './vertices';
-import { dashPattern, expressionToPython, normalizePlane } from './cartesianPlane';
+import { dashPattern, expressionToPython, expressionToPython2, formatPlaneNumber, normalizePlane, surfacePalette, zAxisOf } from './cartesianPlane';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
 
@@ -156,7 +156,8 @@ function manimDash(dash: PlaneDash | undefined, width: number, pxUnit: number) {
  * `ownGuides`: puntos cuyas líneas guía tienen clip propio (`guide:<id>`); sus líneas se añaden aparte del
  * VGroup del punto para que `Create(...)` las trace en su propio momento.
  */
-function planeCode(object: Obj2D, style: NodeStyle, width: number, height: number, ownGuides: ReadonlySet<string> = new Set()) {
+function planeCode(object: Obj2D, style: NodeStyle, width: number, height: number, ownGuides: ReadonlySet<string> = new Set(), threeD = false) {
+  if (threeD) return plane3dCode(object, style, width, height, ownGuides);
   const plane = normalizePlane(object.plane);
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
@@ -249,8 +250,172 @@ function planeCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
   return commands;
 }
 
-function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>) {
-  if (object.plane) return planeCode(object, style, width, height, ownGuides);
+/**
+ * ¿El plano se exporta en 3D? Con eje Z habilitado o inclinado, con un clip `camera3d`, con superficies `z = f(x, y)`
+ * o con puntos de altura `z`; en cualquier otro caso se mantiene el `NumberPlane` 2D de siempre.
+ */
+function planeNeeds3D(object: Obj2D, clips: readonly Clip[]) {
+  const plane = object.plane;
+  return !!plane && (planeIs3D(plane) || clips.some((clip) => clip.type === 'camera3d' && clip.targetId === object.id)
+    || !!plane.plots?.some((plot) => plot.kind === 'z_of_xy' && plot.visible) || !!plane.points?.some((entry) => !!entry.z));
+}
+
+/**
+ * Plano cartesiano en 3D → `ThreeDAxes` de Manim (ejes X, Y, Z con marcas y números) con un `NumberPlane` como suelo
+ * (z = 0), curvas `y = f(x)` acostadas en el plano (`ParametricFunction`), superficies `z = f(x, y)`
+ * (`plot_surface` con degradado de altura) y puntos `Dot3D` con sus guías. El plano completo es un `VGroup`.
+ */
+function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: number, ownGuides: ReadonlySet<string>) {
+  const plane = normalizePlane(object.plane);
+  const { zMin, zMax, zStep, zLabel, zColor } = zAxisOf(plane);
+  const name = object.id;
+  const axes = `${name}_axes`;
+  const unit = FRAME_HEIGHT / height;
+  const pxUnit = object.scale * unit;
+  const color = (value: string) => quoted(cssColor(value) ?? '#ffffff');
+  const tip = Math.min(9 + 3.2 * plane.axisWidth, Math.min(plane.width, plane.height) / 4) * pxUnit;
+  const decimals = Math.max(0, Math.min(6, Math.ceil(-Math.log10(Math.min(plane.xStep, plane.yStep, zStep)) - 1e-9)));
+  // Una unidad de z mide en pantalla lo mismo que una de y (como en el editor).
+  const zLength = (zMax - zMin) * (plane.height / (plane.yMax - plane.yMin)) * pxUnit;
+  const axis = [
+    `"color": ${color(plane.axisColor)}`, `"stroke_width": ${n(plane.axisWidth)}`,
+    `"include_tip": ${plane.showAxes && plane.arrowTips !== 'none' ? 'True' : 'False'}`,
+    `"tip_shape": StealthTip`, `"tip_width": ${n(tip * 0.76)}`, `"tip_height": ${n(tip)}`,
+    `"include_ticks": ${plane.showTicks ? 'True' : 'False'}`, `"tick_size": ${n((plane.tickLength / 2) * pxUnit)}`,
+    `"font_size": ${n(Math.max(4, plane.numberSize * pxUnit * 100))}`,
+    `"decimal_number_config": {"num_decimal_places": ${decimals}, "color": ${color(plane.numberColor)}}`,
+  ];
+  const mainOpacity = plane.showGrid ? plane.gridOpacity : 0;
+  const clampTo = (value: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, value));
+  const z0 = clampTo(0, zMin, zMax);
+  const ax0 = clampTo(0, plane.xMin, plane.xMax);
+  const ay0 = clampTo(0, plane.yMin, plane.yMax);
+  const at = (x: number, y: number, z: number) => `${axes}.c2p(${n(x)}, ${n(y)}, ${n(z)})`;
+  const commands = [
+    // Suelo: cuadrícula y subcuadrícula en z = 0 (sus ejes se ocultan: los dibuja ThreeDAxes).
+    `${name}_grid = NumberPlane(`,
+    `    x_range=[${n(plane.xMin)}, ${n(plane.xMax)}, ${n(plane.xStep)}], y_range=[${n(plane.yMin)}, ${n(plane.yMax)}, ${n(plane.yStep)}],`,
+    `    x_length=${n(plane.width * pxUnit)}, y_length=${n(plane.height * pxUnit)},`,
+    `    background_line_style={"stroke_color": ${color(plane.gridColor)}, "stroke_width": ${n(plane.gridWidth)}, "stroke_opacity": ${n(mainOpacity)}},`,
+    `    faded_line_style={"stroke_color": ${color(plane.subGridColor)}, "stroke_width": ${n(plane.subGridWidth)}, "stroke_opacity": ${n(plane.showSubGrid ? plane.subGridOpacity : 0)}},`,
+    `    faded_line_ratio=${plane.showSubGrid ? plane.subdivisions : 1},`,
+    `    axis_config={"stroke_opacity": 0, "include_tip": False, "include_ticks": False},`,
+    ')',
+    `${axes} = ThreeDAxes(`,
+    `    x_range=[${n(plane.xMin)}, ${n(plane.xMax)}, ${n(plane.xStep)}], y_range=[${n(plane.yMin)}, ${n(plane.yMax)}, ${n(plane.yStep)}], z_range=[${n(zMin)}, ${n(zMax)}, ${n(zStep)}],`,
+    `    x_length=${n(plane.width * pxUnit)}, y_length=${n(plane.height * pxUnit)}, z_length=${n(zLength)},`,
+    `    axis_config={${axis.join(', ')}},`,
+    `    z_axis_config={"color": ${color(zColor)}},`,
+    ')',
+  ];
+  let hasZNumbers = false;
+  let hasLabels = false;
+  if (!plane.showAxes) commands.push(`${axes}.x_axis.set_opacity(0)`, `${axes}.y_axis.set_opacity(0)`, `${axes}.z_axis.set_opacity(0)`);
+  else {
+    if (plane.arrowTips === 'both') {
+      for (const letter of ['x', 'y', 'z']) commands.push(`${axes}.${letter}_axis.add_tip(tip_shape=StealthTip, at_start=True, tip_length=${n(tip)})`);
+    }
+    if (plane.showNumbers) {
+      commands.push(`${axes}.add_coordinates()`);
+      // Números del eje Z (add_coordinates solo numera X e Y): de pie, a la izquierda del eje.
+      const zNumbers: string[] = [];
+      const size = n(Math.max(4, plane.numberSize * pxUnit * 100));
+      for (let k = Math.ceil(zMin / zStep - 1e-9); k * zStep <= zMax + 1e-9; k++) {
+        const value = Math.round(k * zStep * 1e10) / 1e10;
+        if (value === 0 && zMin <= 0 && zMax >= 0) continue;
+        zNumbers.push(`MathTex(${quoted(formatPlaneNumber(value, zStep).replace('−', '-'))}, font_size=${size}, color=${color(plane.numberColor)}).rotate(PI / 2, axis=RIGHT).next_to(${at(ax0, ay0, value)}, LEFT, buff=${n(0.35 * plane.numberSize * pxUnit)})`);
+      }
+      if (zNumbers.length) {
+        commands.push(`${name}_znums = VGroup(${zNumbers.join(', ')})`);
+        hasZNumbers = true;
+      }
+    }
+    if (plane.showAxisLabels && (plane.xLabel.trim() || plane.yLabel.trim() || zLabel.trim())) {
+      const size = n(Math.max(4, plane.numberSize * 1.5 * pxUnit * 100));
+      const label = (text: string, tint: string) => (text.trim() ? `MathTex(${quoted(text.trim())}, font_size=${size}, color=${color(tint)})` : 'VGroup()');
+      commands.push(`${name}_labels = ${axes}.get_axis_labels(x_label=${label(plane.xLabel, plane.axisColor)}, y_label=${label(plane.yLabel, plane.axisColor)}, z_label=${label(zLabel, zColor)})`);
+      hasLabels = true;
+    }
+  }
+  // Todo cuelga de un único VGroup: hereda posición, rotación y animaciones del objeto.
+  commands.push(`${name} = VGroup(${name}_grid, ${axes})`);
+  if (hasZNumbers) commands.push(`${name}.add(${name}_znums)`);
+  if (hasLabels) commands.push(`${name}.add(${name}_labels)`);
+
+  for (const plot of plane.plots ?? []) {
+    if (!plot.visible) continue;
+    const id = `${name}_${plot.id}`;
+    const from = Math.max(plot.xStart ?? plane.xMin, plane.xMin);
+    const to = Math.min(plot.xEnd ?? plane.xMax, plane.xMax);
+    if (plot.kind === 'z_of_xy') {
+      const body = expressionToPython2(plot.expression);
+      if (!body || !(to > from)) continue;
+      // Degradado de altura: versión oscura del color abajo, color base al medio y versión clara arriba.
+      const palette = surfacePalette(plot.color);
+      commands.push(
+        `${id} = ${axes}.plot_surface(lambda x, y: ${body}, u_range=[${n(from)}, ${n(to)}], v_range=[${n(plane.yMin)}, ${n(plane.yMax)}], resolution=(24, 24),`,
+        `    colorscale=[(${quoted(palette.low)}, ${n(zMin)}), (${quoted(palette.mid)}, ${n((zMin + zMax) / 2)}), (${quoted(palette.high)}, ${n(zMax)})], colorscale_axis=2,`,
+        `    fill_opacity=0.88, stroke_width=${n(Math.max(0, plot.width) * 0.5)}, stroke_color=${quoted(palette.mesh)})`,
+        `${name}.add(${id})`,
+      );
+      continue;
+    }
+    const body = expressionToPython(plot.expression);
+    if (!body || !(to > from)) continue;
+    // y = f(x) acostada en el plano z = 0 (ThreeDAxes.plot no admite z: se traza con ParametricFunction).
+    commands.push(`${id}_fn = lambda x: ${body}`,
+      `${id} = ParametricFunction(lambda t: ${axes}.c2p(t, ${id}_fn(t), ${n(z0)}), t_range=[${n(from)}, ${n(to)}], color=${color(plot.color)}, stroke_width=${n(plot.width)})`);
+    const dash = manimDash(plot.strokeDash, plot.width, pxUnit);
+    if (dash) commands.push(`${id} = DashedVMobject(${id}, num_dashes=max(2, int(${id}.get_arc_length() / ${n(dash.period)})), dashed_ratio=${n(dash.ratio)})`);
+    if (plot.outlineWidth && plot.outlineWidth > 0) {
+      commands.push(`${id}.set_stroke(color=${color(plot.outlineColor ?? '#000000')}, width=${n(plot.width + 2 * plot.outlineWidth)}, opacity=1, background=True)`);
+    }
+    commands.push(`${name}.add(${id})`);
+  }
+  for (const dot of plane.points ?? []) {
+    const z = dot.z ?? 0;
+    if (!dot.visible || dot.x < plane.xMin || dot.x > plane.xMax || dot.y < plane.yMin || dot.y > plane.yMax
+      || (z !== 0 && (z < zMin || z > zMax))) continue;
+    const id = `${name}_${dot.id}`;
+    commands.push(`${id}_dot = Dot3D(point=${at(dot.x, dot.y, z)}, radius=${n(dot.radius * pxUnit)}, color=${color(dot.color)})`);
+    const parts = [`${id}_dot`];
+    if (dot.showGuideLines) {
+      const guideWidth = dot.guideWidth ?? DEFAULT_GUIDE_WIDTH;
+      const dash = manimDash(dot.guideDash ?? 'dashed', guideWidth, pxUnit);
+      const tint = color(dot.guideColor ?? dot.color);
+      const line = (a: string, b: string) => dash
+        ? `DashedLine(${a}, ${b}, dash_length=${n(dash.length)}, dashed_ratio=${n(dash.ratio)}, color=${tint}, stroke_width=${n(guideWidth)}, stroke_opacity=0.85)`
+        : `Line(${a}, ${b}, color=${tint}, stroke_width=${n(guideWidth)}, stroke_opacity=0.85)`;
+      // Igual que en el editor: caída al plano XY, perpendiculares a los ejes X e Y y línea hacia el eje Z.
+      // Cada línea nace en el punto, así que `Create` la traza desde él hacia el eje.
+      const base = at(dot.x, dot.y, z0);
+      const lines: string[] = [];
+      const lifted = Math.abs(z - z0) > 1e-9;
+      if (lifted) lines.push(line(at(dot.x, dot.y, z), base));
+      if (Math.abs(dot.y - ay0) > 1e-9) lines.push(line(base, at(dot.x, ay0, z0)));
+      if (Math.abs(dot.x - ax0) > 1e-9) lines.push(line(base, at(ax0, dot.y, z0)));
+      if (lifted) lines.push(line(at(dot.x, dot.y, z), at(ax0, ay0, z)));
+      commands.push(`${id}_lines = VGroup(${lines.join(', ')})`);
+      if (ownGuides.has(dot.id)) commands.push(`${name}.add(${id}_lines)`);
+      else parts.push(`${id}_lines`);
+    }
+    if (dot.label) {
+      commands.push(`${id}_label = MathTex(${quoted(dot.label)}, font_size=${n(Math.max(4, plane.numberSize * 1.3 * pxUnit * 100))}, color=${color(dot.color)}).next_to(${id}_dot, UR, buff=${n(3 * pxUnit)})`);
+      parts.push(`${id}_label`);
+    }
+    commands.push(`${id} = VGroup(${parts.join(', ')})`, `${name}.add(${id})`);
+  }
+  const opacity = style.opacity ?? 1;
+  if (opacity !== 1) commands.push(`${name}.fade(${n(1 - opacity)})`);
+  if (object.rotation) commands.push(`${name}.rotate(${n(-object.rotation)} * DEGREES, axis=OUT)`);
+  // El centro de la caja X × Y × Z va al lugar del objeto en el escenario (la cámara orbita alrededor de él).
+  const center = (a: number, b: number) => (a + b) / 2;
+  commands.push(`${name}.shift(${stagePoint(object, width, height)} - ${at(center(plane.xMin, plane.xMax), center(plane.yMin, plane.yMax), center(zMin, zMax))})`);
+  return commands;
+}
+
+function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>, threeD = false) {
+  if (object.plane) return planeCode(object, style, width, height, ownGuides, threeD);
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
   const info = object.kind === 'formula' && object.tex && !object.vector ? texInfo(object) : null;
@@ -704,6 +869,9 @@ function focusEvent(
 export function generateManim(project: Project): { script: string; notes: string[] } {
   const { w, h } = STAGE_SIZES[project.format];
   const svg = project.objects.some((object) => !object.vector && !object.plane && (object.kind === 'svg' || !object.tex));
+  // Planos en 3D (ThreeDAxes): la escena pasa a ser una ThreeDScene.
+  const threeDIds = new Set(project.objects.filter((object) => planeNeeds3D(object, project.clips)).map((object) => object.id));
+  const scene3d = threeDIds.size > 0;
   const notes = new Set<string>();
   const byId = new Map(project.objects.map((object) => [object.id, object]));
   const ends = new Map<string, number>();
@@ -723,6 +891,37 @@ export function generateManim(project: Project): { script: string; notes: string
   for (const clip of [...project.clips].sort((a, b) => a.start - b.start)) {
     const object = byId.get(clip.targetId.split('.')[0]);
     if (!object) continue;
+    if (clip.type === 'camera3d') {
+      // Cámara 3D: orientación (φ, θ) de ThreeDScene. Equivale a `self.move_camera(phi=..., theta=...)`, pero como
+      // animaciones interpolables (ApplyMethod sobre los trackers de la cámara, justo lo que usa move_camera por
+      // dentro) para que corran dentro de `play_timeline`, en paralelo al resto de la escena.
+      const spec = cameraSpecOf(clip.parameters);
+      if (!object.plane || (spec.tilt === null && spec.yaw === null && !spec.returnTo2D)) {
+        notes.add('Se omitieron clips de cámara 3D sin plano o sin ángulos de destino.');
+        continue;
+      }
+      notes.add('Cámara 3D: se exporta como animaciones de los trackers de la cámara (lo que usa self.move_camera(phi=..., theta=...) por dentro), para que corra en paralelo al resto de la línea de tiempo.');
+      const key = `${object.id}:camera`;
+      const start = Math.max(clip.start, ends.get(key) ?? 0);
+      if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+      ends.set(key, start + clip.duration);
+      const move = (tilt: number | null, yaw: number | null, time: number) => {
+        const parts = [
+          tilt !== null && `ApplyMethod(self.camera.phi_tracker.set_value, ${n(tilt)} * DEGREES, run_time=${n(time)})`,
+          yaw !== null && `ApplyMethod(self.camera.theta_tracker.set_value, ${n(-90 + yaw)} * DEGREES, run_time=${n(time)})`,
+        ].filter(Boolean);
+        return `AnimationGroup(${parts.join(', ')})`;
+      };
+      // returnTo2D: 45 % hasta el destino, 10 % quieta y 45 % de regreso a la vista cenital 2D (φ = 0°, θ = −90°).
+      const toTarget = spec.tilt !== null || spec.yaw !== null;
+      const code = spec.returnTo2D
+        ? (toTarget
+          ? `Succession(${move(spec.tilt, spec.yaw, 0.45 * clip.duration)}, Wait(${n(0.1 * clip.duration)}), ${move(0, 0, 0.45 * clip.duration)})`
+          : move(0, 0, clip.duration))
+        : move(spec.tilt, spec.yaw, clip.duration);
+      events.push({ start, time: clip.duration, id: object.id, code, entrance: false, overlay: false, reveal: [] });
+      continue;
+    }
     const sub = planeSubElementOf(clip);
     if (sub || clip.parameters.subElementId !== undefined) {
       // Clip independiente de una gráfica o punto del plano (`Create(graph)`, `GrowFromCenter(dot)`…).
@@ -852,6 +1051,11 @@ export function generateManim(project: Project): { script: string; notes: string
   }
   events.sort((a, b) => a.start - b.start);
   if (project.objects.some((object) => object.plane?.plots?.length)) notes.add('Gráficas f(x): Manim no recorta al área del plano; las funciones con dominio restringido o asíntotas pueden requerir ajustar x_range o discontinuities.');
+  if (scene3d) {
+    notes.add('Modo 3D: el plano se exporta como ThreeDAxes (con un NumberPlane como suelo) en una ThreeDScene; Manim usa su propia perspectiva y no recorta las superficies a [zMin, zMax].');
+    notes.add('Modo 3D: los objetos que no son planos se fijan al marco (add_fixed_in_frame_mobjects) y no giran con la cámara; las etiquetas de ejes y puntos giran con la escena.');
+    if (project.objects.some((object) => threeDIds.has(object.id) && object.plane?.points?.some((entry) => entry.strokeWidth))) notes.add('Modo 3D: los puntos son Dot3D (esferas) y no tienen contorno.');
+  }
   if (project.objects.some((object) => object.plane)) notes.add('Planos cartesianos: se exportan como NumberPlane; el tamaño de los números, los grosores y los guiones (DashedLine / DashedVMobject) se aproximan a las unidades de Manim.');
   if (svg) notes.add('Los SVG se incrustan. Manim interpreta sus estilos y filtros según su compatibilidad.');
   if (project.voice || project.clips.some((clip) => clip.sound)) notes.add('El audio queda fuera del script.');
@@ -867,11 +1071,21 @@ export function generateManim(project: Project): { script: string; notes: string
     const owner = clip.targetId.split('.')[0];
     ownGuides.set(owner, (ownGuides.get(owner) ?? new Set()).add(sub.id));
   }
+  // Cámara 3D inicial: la vista propia del primer plano 3D (φ = inclinación, θ = −90° + rotación; −90° = vista 2D).
+  const firstPlane = project.objects.find((object) => threeDIds.has(object.id))?.plane;
+  const initialTilt = firstPlane?.tiltAngle ?? 0;
+  const initialYaw = firstPlane?.yawAngle ?? 0;
   const body = [
     ...backgroundCode(background, w, h),
+    ...(scene3d && (initialTilt || initialYaw) ? [`self.set_camera_orientation(phi=${n(initialTilt)} * DEGREES, theta=${n(-90 + initialYaw)} * DEGREES)`, ''] : []),
     ...project.objects.flatMap((object, index) =>
-      [...objectCode(object, project.styles[object.id] ?? {}, w, h, project.styles, ownGuides.get(object.id)), `${object.id}.set_z_index(${index})`, '']),
+      [...objectCode(object, project.styles[object.id] ?? {}, w, h, project.styles, ownGuides.get(object.id), threeDIds.has(object.id)), `${object.id}.set_z_index(${index})`, '']),
   ];
+  if (scene3d) {
+    // Lo que no es un plano 3D (textos, figuras, fondo) se queda quieto en pantalla mientras la cámara se mueve.
+    const fixed = [...project.objects.filter((object) => !threeDIds.has(object.id)).map((object) => object.id), ...(background.type === 'solid' ? [] : ['scene_grid'])];
+    if (fixed.length) body.push(`self.add_fixed_in_frame_mobjects(${fixed.join(', ')})`, '');
+  }
   // Grupos guardados con etiqueta → VGroup con nombre (solo agrupan; no cambian el orden ni las animaciones).
   for (const group of project.savedGroups ?? []) {
     const members = group.objectIds.filter((id) => byId.has(id));
@@ -904,7 +1118,7 @@ export function generateManim(project: Project): { script: string; notes: string
       `config.frame_width = ${n(FRAME_HEIGHT * w / h)}`, `config.frame_height = ${FRAME_HEIGHT}`,
       `config.background_color = ${quoted(cssColor(background.bgColor) ?? '#141414')}`, '',
       ...(svg ? [SVG_HELPER] : []), ...(events.length ? [TIMELINE_HELPER] : []), ...(spotlight ? [FOCUS_HELPER] : []),
-      `class EscenaMathMotion(Scene):`,
+      `class EscenaMathMotion(${scene3d ? 'ThreeDScene' : 'Scene'}):`,
       '    def construct(self):', ...body.map((line) => line ? '        ' + line : ''), '',
     ].join('\n'),
   };
