@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips,
+  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
   pruneSavedGroups, type Obj2D, type Project,
 } from '../types';
 import { prepareSvg } from './svgImport';
@@ -124,6 +124,9 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
     (input.toTerm !== undefined && !/^t[1-9]\d*$/.test(String(input.toTerm))) ||
     (input.glyphs !== undefined && !/^[\d,\s-]*$/.test(String(input.glyphs))) ||
     (input.subElementId !== undefined && !PLANE_SUB_ID.test(String(input.subElementId))) ||
+    // Desplazamiento 3D: `dx`/`dy`/`dz` numéricos y acotados.
+    (['dx', 'dy', 'dz'] as const).some((key) => input[key] !== undefined &&
+      (typeof input[key] !== 'number' || Math.abs(input[key] as number) > SHIFT3D_LIMIT)) ||
     // Transformación de grupo: listas de ids de objeto raíz separadas por comas.
     (input.sourceObjectIds !== undefined && !objectIdList.safeParse(input.sourceObjectIds).success) ||
     (input.targetObjectIds !== undefined && !objectIdList.safeParse(input.targetObjectIds).success) ||
@@ -181,7 +184,7 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,
@@ -190,7 +193,10 @@ const project = z.object({
     { message: 'Modo de salida no válido.' })
     // Cámara 3D: solo sobre el objeto raíz (un plano cartesiano) y con ángulos dentro de sus límites.
     .refine((clip) => clip.type !== 'camera3d' || !clip.targetId.includes('.'), { message: 'La cámara 3D se aplica a un plano completo.' })
-    .refine((clip) => clip.type !== 'projectCurve3d' || !clip.targetId.includes('.'), { message: 'La proyección de curva se aplica a un plano completo.' })),
+    .refine((clip) => clip.type !== 'projectCurve3d' || !clip.targetId.includes('.'), { message: 'La proyección de curva se aplica a un plano completo.' })
+    // Desplazamiento 3D: sobre un plano completo y apuntando a `plot:<id>` o `point:<id>`.
+    .refine((clip) => clip.type !== 'shift3d' || (!clip.targetId.includes('.') && /^(plot|point):/.test(String(clip.parameters.subElementId ?? ''))),
+    { message: 'El desplazamiento 3D se aplica a una gráfica o un punto de un plano.' })),
   // Grupos guardados con etiqueta (opcional: los archivos antiguos no los tienen).
   savedGroups: z.array(z.object({
     id: z.string().regex(/^g[1-9]\d*$/),
@@ -257,6 +263,15 @@ export function parseProject(text: string): Project {
   // Un clip de cámara 3D solo tiene sentido sobre un plano cartesiano: sobre otro objeto se descarta.
   const planeIds = new Set(objects.filter((object) => object.plane).map((object) => object.id));
   p.clips = p.clips.filter((clip) => clip.type !== 'camera3d' || planeIds.has(clip.targetId));
+  // Desplazamiento 3D: solo sobre un plano cuyo sub-elemento (gráfica o punto) exista.
+  p.clips = p.clips.filter((clip) => {
+    if (clip.type !== 'shift3d') return true;
+    const spec = shift3dSpecOf(clip);
+    const plane = objects.find((object) => object.id === clip.targetId)?.plane;
+    return !!spec && !!plane && (spec.key.startsWith('plot:')
+      ? !!plane.plots?.some((plot) => `plot:${plot.id}` === spec.key)
+      : !!plane.points?.some((point) => `point:${point.id}` === spec.key));
+  });
   // Proyección de curva 3D: solo sobre un plano que tenga la curva paramétrica de origen y un plano destino válido.
   p.clips = p.clips.filter((clip) => {
     if (clip.type !== 'projectCurve3d') return true;

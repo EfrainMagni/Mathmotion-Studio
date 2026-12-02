@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear' | 'camera3d' | 'projectCurve3d';
+  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -257,6 +257,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   disappear: 'Desaparecer',
   camera3d: 'Cámara 3D (move_camera)',
   projectCurve3d: 'Proyectar Curva',
+  shift3d: 'Desplazar 3D',
 };
 
 /**
@@ -1016,6 +1017,46 @@ export function planeSubElementOf(clip: Pick<Clip, 'parameters'>): { kind: Plane
   const raw = clip.parameters.subElementId;
   const match = typeof raw === 'string' ? PLANE_SUB_ID.exec(raw) : null;
   return match ? { kind: match[1] as PlaneSubKind, id: match[2] } : null;
+}
+
+/** Límite (en unidades matemáticas de cada eje) de un desplazamiento `shift3d`. */
+export const SHIFT3D_LIMIT = 1000;
+
+/**
+ * Parámetros del clip `shift3d` (viajan dentro de `ClipParams`, con `subElementId` = `plot:<id>` o `point:<id>`):
+ * desplaza la gráfica (superficie, curva 3D, curva `y = f(x)`) o el punto en `(dx, dy, dz)`, en unidades de los
+ * ejes X, Y y Z del plano. Con `revertOnEnd` vuelve a su sitio al terminar el clip; si no, se queda desplazado.
+ */
+export function shift3dSpecOf(clip: Pick<Clip, 'parameters'>): { key: string; dx: number; dy: number; dz: number; revert: boolean } | null {
+  const sub = planeSubElementOf(clip);
+  if (!sub || sub.kind === 'guide') return null;
+  const read = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? clampNumber(v, -SHIFT3D_LIMIT, SHIFT3D_LIMIT) : 0);
+  const par = clip.parameters;
+  return { key: `${sub.kind}:${sub.id}`, dx: read(par.dx), dy: read(par.dy), dz: read(par.dz), revert: par.revertOnEnd === true };
+}
+
+/** Desplazamiento acumulado de un sub-elemento (`plot:<id>` / `point:<id>`) en unidades matemáticas del plano. */
+export interface PlaneShift { key: string; dx: number; dy: number; dz: number }
+
+/**
+ * Desplazamientos activos de los sub-elementos de un plano en el instante `t`: función pura de (clips `shift3d`, t).
+ * Cada clip interpola con `smooth` de 0 a `(dx, dy, dz)`; los clips sucesivos sobre el mismo elemento se acumulan y,
+ * con `revertOnEnd`, el clip deja de contar al terminar. Solo devuelve los elementos con desplazamiento no nulo.
+ */
+export function planeShiftsAt(clips: readonly Clip[], objectId: string, t: number): PlaneShift[] {
+  const sums = new Map<string, PlaneShift>();
+  for (const clip of clips) {
+    if (clip.type !== 'shift3d' || clip.targetId !== objectId) continue;
+    const spec = shift3dSpecOf(clip);
+    const raw = (t - clip.start) / clip.duration;
+    if (!spec || raw <= 0) continue;
+    if (raw >= 1 && spec.revert) continue;
+    const k = smoothProgress(raw);
+    const acc = sums.get(spec.key) ?? { key: spec.key, dx: 0, dy: 0, dz: 0 };
+    acc.dx += spec.dx * k; acc.dy += spec.dy * k; acc.dz += spec.dz * k;
+    sums.set(spec.key, acc);
+  }
+  return [...sums.values()].filter((s) => Math.abs(s.dx) > 1e-9 || Math.abs(s.dy) > 1e-9 || Math.abs(s.dz) > 1e-9);
 }
 
 /** Nombre legible del sub-elemento de un plano (para la línea de tiempo): `f(x) = x^2`, `Punto (2, 2)` o `Guías (2, 2)`. */

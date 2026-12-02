@@ -3,7 +3,7 @@ import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, ChevronRight,
 import { GROUP_STAGGER_MAX, actions, defaultClipParams, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
-  PROJECTION_PLANES, type ProjectionPlaneId,
+  PROJECTION_PLANES, SHIFT3D_LIMIT, type ProjectionPlaneId,
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TextAlign, type TextStyle,
@@ -767,7 +767,7 @@ function OptionalNumber({ value, placeholder, label, onCommit }: {
 }
 
 /** Crea un clip independiente para una gráfica, un punto o las líneas guía de un punto, en el instante actual del cabezal. */
-function addPlaneClip(object: Obj2D, subElementId: string, type: ClipType, duration: number, extra: Record<string, string> = {}) {
+function addPlaneClip(object: Obj2D, subElementId: string, type: ClipType, duration: number, extra: ClipParams = {}) {
   actions.addClip({
     targetId: object.id, type, start: Math.round(store.getState().ui.time * 100) / 100, duration,
     parameters: { ...extra, subElementId }, sound: null,
@@ -975,6 +975,47 @@ function PlaneExitButtons({ object, subElementId }: { object: Obj2D; subElementI
         onClick={() => addPlaneClip(object, subElementId, 'disappear', 0.8, { mode: 'fade' })}>FadeOut</button>
       <button className={`${btn} flex-1`} title="Contraer (ShrinkToCenter) este elemento en el cabezal"
         onClick={() => addPlaneClip(object, subElementId, 'disappear', 0.8, { mode: 'shrink' })}>Contraer</button>
+    </div>
+  );
+}
+
+/**
+ * Desplazamiento 3D de una superficie, curva o punto: campos compactos `ΔX`, `ΔY`, `ΔZ` (unidades de los ejes del
+ * plano) y botón que crea el clip `shift3d` en el cabezal (reversible con Ctrl+Z; viaja en `.mathmotion` y `.mp4`).
+ */
+function PlaneShiftControls({ object, subElementId }: { object: Obj2D; subElementId: string }) {
+  const [delta, setDelta] = useState({ dx: '1', dy: '0', dz: '0' });
+  const [revert, setRevert] = useState(false);
+  const parse = (text: string) => {
+    const value = Number(text.replace(',', '.'));
+    return text.trim() !== '' && Number.isFinite(value) && Math.abs(value) <= SHIFT3D_LIMIT ? value : null;
+  };
+  const values = { dx: parse(delta.dx), dy: parse(delta.dy), dz: parse(delta.dz) };
+  const valid = values.dx !== null && values.dy !== null && values.dz !== null && (values.dx !== 0 || values.dy !== 0 || values.dz !== 0);
+  const fields: { key: 'dx' | 'dy' | 'dz'; label: string }[] = [
+    { key: 'dx', label: 'ΔX' }, { key: 'dy', label: 'ΔY' }, { key: 'dz', label: 'ΔZ' },
+  ];
+  return (
+    <div className="flex flex-col gap-1" role="group" aria-label={`Desplazar 3D ${subElementId}`}>
+      <div className="grid grid-cols-3 gap-1">
+        {fields.map(({ key, label }) => (
+          <label key={key} className="flex items-center gap-1 text-[11px] text-slate-400">
+            {label}
+            <input className={`${compact} ${parse(delta[key]) === null ? 'border-red-500' : ''}`} inputMode="decimal" aria-label={`${label} de ${subElementId}`}
+              value={delta[key]} onChange={(event) => setDelta({ ...delta, [key]: event.target.value })} />
+          </label>
+        ))}
+      </div>
+      <label className="flex items-center gap-1 text-[11px] text-slate-400" title="Al terminar el clip, el elemento vuelve a su sitio">
+        <input type="checkbox" checked={revert} onChange={(event) => setRevert(event.target.checked)} /> Volver al terminar
+      </label>
+      <button className={btn} disabled={!valid}
+        title="Crea en el cabezal un clip shift3d que desliza este elemento (smooth) en Δx, Δy, Δz, en unidades de los ejes del plano"
+        onClick={() => valid && addPlaneClip(object, subElementId, 'shift3d', 1.5, {
+          dx: values.dx as number, dy: values.dy as number, dz: values.dz as number, ...(revert ? { revertOnEnd: true } : {}),
+        })}>
+        Desplazar 3D (Δx, Δy, Δz)
+      </button>
     </div>
   );
 }
@@ -1247,6 +1288,7 @@ function PlaneInspector() {
                 </button>
               </div>
             )}
+            <PlaneShiftControls object={object} subElementId={`plot:${plot.id}`} />
             <PlaneExitButtons object={object} subElementId={`plot:${plot.id}`} />
             </>)}
           </div>
@@ -1353,6 +1395,7 @@ function PlaneInspector() {
               <button className={btn} title="Cambiar Color permanente de este punto (edítalo en la línea de tiempo)"
                 onClick={() => addPlaneClip(object, `point:${point.id}`, 'colorChange', 1)}>Color</button>
             </div>
+            <PlaneShiftControls object={object} subElementId={`point:${point.id}`} />
             <PlaneExitButtons object={object} subElementId={`point:${point.id}`} />
           </div>
         );
