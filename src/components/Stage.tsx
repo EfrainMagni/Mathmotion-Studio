@@ -261,7 +261,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
   const vectorTool = useStore((s) => s.ui.vectorTool);
   const direct = useStore((s) => s.ui.pointerTool === 'direct');
   const anchorsEnabled = useStore((s) => !!s.ui.selection && !s.ui.multiSelection.length && !s.ui.vectorTool && !s.ui.termEdit &&
-    !s.ui.playing && s.ui.recording.phase === 'idle' && s.ui.pointerTool !== 'hand');
+    !s.ui.playing && s.ui.recording.phase === 'idle' && s.ui.pointerTool === 'direct');
   const anchorProject = useStore((s) => anchorsEnabled ? s.project : null);
   const treeVersion = useStore((s) => anchorsEnabled ? s.ui.treeVersion : 0);
   const time = useStore((s) => anchorsEnabled ? s.ui.time : 0);
@@ -545,6 +545,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     }
 
     if (!ui.termEdit && e.target instanceof HTMLElement && e.target.dataset.scaleHandle) {
+      e.stopPropagation();
       const handleName = e.target.dataset.scaleHandle;
       const handle = SCALE_HANDLES.find(([name]) => name === handleName);
       const ids = ui.multiSelection.length ? ui.multiSelection : ui.selection ? [ui.selection] : [];
@@ -1061,7 +1062,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
                   />
                 </>
               )}
-              {!multiSelection.length && selected && box && (
+              {!multiSelection.length && selected && box && !canScale && (
                 <div
                   className="absolute"
                   style={{
@@ -1073,6 +1074,11 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
                     outlineOffset: `${3 / k}px`,
                   }}
                 />
+              )}
+              {canScale && scaleBox && (
+                <div data-selection-box className="pointer-events-none absolute"
+                  style={{ left: scaleBox.x, top: scaleBox.y, width: scaleBox.w, height: scaleBox.h, boxSizing: 'border-box',
+                    border: `${1 / (k * viewportScale)}px solid #58C4DD` }} />
               )}
               {multiSelection.length > 0 && multiBoxes.map((b, i) => b && (
                 <div key={`m${multiSelection[i]}`} data-multi-selected={multiSelection[i]} className="absolute"
@@ -1140,11 +1146,11 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
                     width: anchorSize, height: anchorSize, borderWidth: anchorSize / 8 }} />
               ))}
               {canScale && scaleBox && SCALE_HANDLES.map(([name, hx, hy, cursor]) => {
-                const size = 9 / (k * viewportScale);
+                const size = 8 / (k * viewportScale);
                 return (
                   <span key={name} data-scale-handle={name} title="Escalar · Mayús: proporcional (esquinas) · Alt: desde el centro"
                     className="pointer-events-auto absolute border border-accent bg-white"
-                    style={{ left: scaleBox.x + (hx + 1) / 2 * scaleBox.w - size / 2, top: scaleBox.y + (hy + 1) / 2 * scaleBox.h - size / 2,
+                    style={{ zIndex: 20, pointerEvents: 'all', borderColor: '#58C4DD', left: scaleBox.x + (hx + 1) / 2 * scaleBox.w - size / 2, top: scaleBox.y + (hy + 1) / 2 * scaleBox.h - size / 2,
                       width: size, height: size, borderWidth: size / 8, cursor }} />
                 );
               })}
