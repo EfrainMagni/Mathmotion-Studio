@@ -1,4 +1,4 @@
-import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeSubElementOf, planeViewAt, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
+import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeSubElementOf, planeViewAt, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
@@ -1153,15 +1153,20 @@ export class SceneRuntime {
       const rec = this.objs.get(o.id);
       if (!rec || !o.plane) return;
       let key = '';
-      let view = { tilt: 0, yaw: 0 };
+      let view = { tilt: o.plane.tiltAngle ?? 0, yaw: o.plane.yawAngle ?? 0 };
+      const tenth = (v: number) => Math.round(v * 10) / 10;
       if (p.clips.some((c) => c.type === 'camera3d' && c.targetId === o.id)) {
-        const tenth = (v: number) => Math.round(v * 10) / 10;
         const now = planeViewAt(o.plane, p.clips, o.id, t);
         view = { tilt: tenth(now.tilt), yaw: tenth(now.yaw) };
         if (view.tilt !== tenth(o.plane.tiltAngle ?? 0) || view.yaw !== tenth(o.plane.yawAngle ?? 0)) key = `${view.tilt}|${view.yaw}`;
       }
+      // Proyección animada de curvas 3D: el SVG se regenera con cada copia en su progreso (smooth) de ese instante.
+      const projections = planeProjectionsAt(p.clips, o.id, t);
+      if (projections.length) {
+        key += `#${projections.map((q) => `${q.id}:${q.plane}:${q.guides ? 1 : 0}:${Math.round(q.k * 400)}`).join(',')}`;
+      }
       if (rec.view === key) return;
-      const markup = key ? prepareSvg(planeSvg(o.plane, view), o.id).markup : o.markup;
+      const markup = key ? prepareSvg(planeSvg(o.plane, view, projections), o.id).markup : o.markup;
       this.unmount(rec);
       const next = this.mount(o, markup, key);
       this.objs.set(o.id, next);

@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear' | 'camera3d';
+  | 'disappear' | 'camera3d' | 'projectCurve3d';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -256,6 +256,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   groupTransform: 'Transformar Grupo',
   disappear: 'Desaparecer',
   camera3d: 'Cámara 3D (move_camera)',
+  projectCurve3d: 'Proyectar Curva',
 };
 
 /**
@@ -730,7 +731,7 @@ export const PLANE_STROKE_LIMITS = {
 } as const;
 export const DEFAULT_GUIDE_WIDTH = 1.5;
 
-export type PlotKind = 'y_of_x' | 'z_of_xy';
+export type PlotKind = 'y_of_x' | 'z_of_xy' | 'parametric_3d';
 
 /** Gráfica `f(x)` dentro de un plano (estilo `plane.plot(...)` de Manim). `expression` usa `x`, `+ - * / ^`, funciones y `pi`/`e`. */
 export interface PlanePlot {
@@ -738,6 +739,7 @@ export interface PlanePlot {
   /**
    * `y_of_x` (por defecto): curva `y = f(x)` sobre el plano `z = 0` (variable `x`).
    * `z_of_xy`: superficie `z = f(x, y)` (variables `x` e `y`), dibujada como malla con degradado de altura.
+   * `parametric_3d`: curva `(x(t), y(t), z(t))` (campos `xExpr`, `yExpr`, `zExpr`, `tMin`, `tMax`).
    */
   kind?: PlotKind;
   expression: string;
@@ -746,6 +748,13 @@ export interface PlanePlot {
   /** Extremos del dominio; por defecto, los del plano. */
   xStart?: number;
   xEnd?: number;
+  /** Solo `parametric_3d`: expresiones de `x(t)`, `y(t)`, `z(t)` (variable `t`, constante `pi`). */
+  xExpr?: string;
+  yExpr?: string;
+  zExpr?: string;
+  /** Solo `parametric_3d`: intervalo del parámetro (por defecto `0` y `2π`). */
+  tMin?: number;
+  tMax?: number;
   /** Estilo del trazo (por defecto `solid`): `dashed`/`dotted` para asíntotas o curvas auxiliares. */
   strokeDash?: PlaneDash;
   /** Halo / contorno exterior bajo la curva (contraste sobre la cuadrícula). Sin efecto si `outlineWidth` es 0. */
@@ -923,6 +932,45 @@ export function planeViewAt(plane: Pick<PlaneGeometry, 'tiltAngle' | 'yawAngle'>
   return { tilt, yaw };
 }
 
+/** Valores por defecto de una curva paramétrica 3D. */
+export const PARAMETRIC_3D_DEFAULTS = { tMin: 0, tMax: 6.2832, xExpr: 'sqrt(2)*cos(t)', yExpr: 'sqrt(2)*sin(t)', zExpr: '2' } as const;
+
+/** Plano coordenado destino de una proyección de curva: `XY` (z = 0), `XZ` (y = 0) o `YZ` (x = 0). */
+export type ProjectionPlaneId = 'xy' | 'xz' | 'yz';
+export const PROJECTION_PLANES: readonly { id: ProjectionPlaneId; label: string }[] = [
+  { id: 'xy', label: 'XY' }, { id: 'xz', label: 'XZ' }, { id: 'yz', label: 'YZ' },
+];
+
+/**
+ * Parámetros del clip `projectCurve3d` (viajan dentro de `ClipParams`, sobre el plano completo): `sourcePlotId` es
+ * una curva `parametric_3d`; `targetPlane` el plano donde aterriza su copia; `showGuides` (por defecto `true`) dibuja
+ * líneas punteadas entre la curva original y su proyección.
+ */
+export function projectionSpecOf(params: ClipParams): { plotId: string; plane: ProjectionPlaneId; guides: boolean } | null {
+  const plotId = typeof params.sourcePlotId === 'string' && /^[a-z]{1,3}\d{1,6}$/.test(params.sourcePlotId) ? params.sourcePlotId : null;
+  const plane = params.targetPlane === 'xy' || params.targetPlane === 'xz' || params.targetPlane === 'yz' ? params.targetPlane : null;
+  return plotId && plane ? { plotId, plane, guides: params.showGuides !== false } : null;
+}
+
+/** Proyección en curso o terminada de una curva sobre un plano coordenado (`k`: 0 = en su sitio, 1 = sobre el plano). */
+export interface PlaneProjection { id: string; plotId: string; plane: ProjectionPlaneId; k: number; guides: boolean }
+
+/**
+ * Proyecciones activas de un plano en el instante `t`: función pura de (clips `projectCurve3d`, t). Cada clip aparece
+ * al empezar, avanza con `smooth` y deja la copia proyectada fija desde `t >= start + duration`.
+ */
+export function planeProjectionsAt(clips: readonly Clip[], objectId: string, t: number): PlaneProjection[] {
+  const out: PlaneProjection[] = [];
+  for (const clip of clips) {
+    if (clip.type !== 'projectCurve3d' || clip.targetId !== objectId) continue;
+    const spec = projectionSpecOf(clip.parameters);
+    const raw = (t - clip.start) / clip.duration;
+    if (!spec || raw <= 0) continue;
+    out.push({ id: clip.id, plotId: spec.plotId, plane: spec.plane, k: smoothProgress(raw), guides: spec.guides });
+  }
+  return out;
+}
+
 /**
  * Sub-elemento de un plano al que apunta un clip (`parameters.subElementId`): `plot:<id>`, `point:<id>` o
  * `guide:<pointId>` (las líneas guía de un punto, animables con independencia del propio punto).
@@ -942,6 +990,7 @@ export function planeSubLabel(plane: PlaneGeometry | undefined, sub: { kind: Pla
   if (sub.kind === 'plot') {
     const plot = plane?.plots?.find((entry) => entry.id === sub.id);
     if (plot?.kind === 'z_of_xy') return `z = ${plot.expression.trim() || '…'}`;
+    if (plot?.kind === 'parametric_3d') return `(${[plot.xExpr, plot.yExpr, plot.zExpr].map((e) => e?.trim() || '…').join(', ')})`;
     return plot ? `f(x) = ${plot.expression.trim() || '…'}` : 'f(x) (eliminada)';
   }
   const point = plane?.points?.find((entry) => entry.id === sub.id);

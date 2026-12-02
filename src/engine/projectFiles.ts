@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SOUND_IDS, parseFocusTargets, parseObjectIds, pruneFocusClips, pruneGroupClips,
+  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips,
   pruneSavedGroups, type Obj2D, type Project,
 } from '../types';
 import { prepareSvg } from './svgImport';
@@ -25,8 +25,11 @@ const planeItemId = z.string().regex(/^[a-z]{1,3}\d{1,6}$/);
 const planeDash = z.enum(['solid', 'dashed', 'dotted']);
 const planePlot = z.object({
   // `kind`: opcional (planos antiguos = `y_of_x`); `z_of_xy` es una superficie z = f(x, y).
-  id: planeItemId, kind: z.enum(['y_of_x', 'z_of_xy']).optional(), expression: z.string().max(200), color: hex, width: positive,
+  id: planeItemId, kind: z.enum(['y_of_x', 'z_of_xy', 'parametric_3d']).optional(), expression: z.string().max(200), color: hex, width: positive,
   xStart: number.optional(), xEnd: number.optional(),
+  // Curva paramétrica 3D (opcional: archivos antiguos no la tienen); `normalizePlane` completa los valores por defecto.
+  xExpr: z.string().max(200).optional(), yExpr: z.string().max(200).optional(), zExpr: z.string().max(200).optional(),
+  tMin: number.optional(), tMax: number.optional(),
   // Estilo de trazo y halo: opcionales (proyectos antiguos); `normalizePlane` acota los rangos al abrir.
   strokeDash: planeDash.optional(), outlineColor: hex.optional(), outlineWidth: nonnegative.optional(),
   visible: z.boolean(),
@@ -173,7 +176,7 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,
@@ -181,7 +184,8 @@ const project = z.object({
     .refine((clip) => clip.type !== 'disappear' || clip.parameters.mode === undefined || clip.parameters.mode === 'fade' || clip.parameters.mode === 'shrink',
     { message: 'Modo de salida no válido.' })
     // Cámara 3D: solo sobre el objeto raíz (un plano cartesiano) y con ángulos dentro de sus límites.
-    .refine((clip) => clip.type !== 'camera3d' || !clip.targetId.includes('.'), { message: 'La cámara 3D se aplica a un plano completo.' })),
+    .refine((clip) => clip.type !== 'camera3d' || !clip.targetId.includes('.'), { message: 'La cámara 3D se aplica a un plano completo.' })
+    .refine((clip) => clip.type !== 'projectCurve3d' || !clip.targetId.includes('.'), { message: 'La proyección de curva se aplica a un plano completo.' })),
   // Grupos guardados con etiqueta (opcional: los archivos antiguos no los tienen).
   savedGroups: z.array(z.object({
     id: z.string().regex(/^g[1-9]\d*$/),
@@ -248,6 +252,13 @@ export function parseProject(text: string): Project {
   // Un clip de cámara 3D solo tiene sentido sobre un plano cartesiano: sobre otro objeto se descarta.
   const planeIds = new Set(objects.filter((object) => object.plane).map((object) => object.id));
   p.clips = p.clips.filter((clip) => clip.type !== 'camera3d' || planeIds.has(clip.targetId));
+  // Proyección de curva 3D: solo sobre un plano que tenga la curva paramétrica de origen y un plano destino válido.
+  p.clips = p.clips.filter((clip) => {
+    if (clip.type !== 'projectCurve3d') return true;
+    const spec = projectionSpecOf(clip.parameters);
+    const owner = objects.find((object) => object.id === clip.targetId);
+    return !!spec && !!owner?.plane?.plots?.some((plot) => plot.id === spec.plotId && plot.kind === 'parametric_3d');
+  });
   // Transformaciones de grupo: ambas listas deben existir y referirse a objetos del archivo; los objetos 3D
   // descartados se quitan de las listas (y el clip desaparece si un grupo queda vacío).
   if (p.clips.some((clip) => clip.type === 'groupTransform' && (
