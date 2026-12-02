@@ -138,7 +138,7 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
     (input.strokeColor !== undefined && !paint.safeParse(input.strokeColor).success) ||
     (input.strokeWidth !== undefined && (typeof input.strokeWidth !== 'number' ||
       input.strokeWidth < INDICATE_STROKE_LIMITS.min || input.strokeWidth > INDICATE_STROKE_LIMITS.max)) ||
-    // Cámara 3D: inclinación objetivo (0–80°), rotación objetivo (−180–180°) y regreso a la vista 2D.
+    // Cámara 3D: inclinación objetivo (0–90°), rotación objetivo (−180–180°) y regreso a la vista 2D.
     (input.targetTilt !== undefined && (typeof input.targetTilt !== 'number' ||
       input.targetTilt < PLANE_3D_LIMITS.tilt.min || input.targetTilt > PLANE_3D_LIMITS.tilt.max)) ||
     (input.targetYaw !== undefined && (typeof input.targetYaw !== 'number' ||

@@ -636,6 +636,15 @@ export function project3D(x: number, y: number, z: number, tiltDeg: number, yawD
   };
 }
 
+/**
+ * Mezcla 0→1 hacia las vistas de perfil: nula hasta 70° de inclinación (las vistas 3D habituales no cambian) y 1 a 90°.
+ * Controla la cuadrícula vertical, el desvanecido de los ejes de canto y la perspectiva.
+ */
+export function sideBlend(tilt: number): number {
+  const u = Math.min(1, Math.max(0, (tilt - 70) / 20));
+  return u * u * (3 - 2 * u);
+}
+
 /** Proyector de un plano: de unidades de datos `(x, y, z)` a px del SVG (`0..width` × `0..height`). */
 export interface PlaneProjector {
   at(x: number, y: number, z: number): Projected;
@@ -657,7 +666,8 @@ export function makeProjector(p: PlaneGeometry, tilt: number, yaw: number): Plan
   const xc = (p.xMin + p.xMax) / 2;
   const yc = (p.yMin + p.yMax) / 2;
   const zc = (zMin + zMax) / 2;
-  const sinT = Math.sin(tilt * RAD);
+  // La perspectiva se anula al llegar a la vista de perfil (90°): `XZ` / `YZ` son ortogonales puras.
+  const sinT = Math.sin(tilt * RAD) * (1 - sideBlend(tilt));
   const dist = 6 * Math.max(W, H);
   const local = (lx: number, ly: number, lz: number): Projected => {
     const q = project3D(lx, ly, lz, tilt, yaw);
@@ -779,19 +789,50 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
   const seg = (a: Projected, b: Projected, color: string, width: number, opacity: number, cap = 'butt') =>
     svgLine(a.x, a.y, b.x, b.y, color, width, opacity, cap);
 
+  // Vistas de perfil (tilt → 90°): el plano XY se pliega a una línea, así que su cuadrícula se desvanece y aparece la del
+  // plano vertical activo (XZ si la cámara mira de frente, YZ si mira de lado; mezcla continua entre ambos).
+  const side = sideBlend(tilt);
+  const cy = Math.cos(yaw * RAD);
+  const sy = Math.sin(yaw * RAD);
+  const cp = Math.cos(tilt * RAD);
+  const wXZ = side * cy * cy;
+  const wYZ = side * sy * sy;
+  // Ejes de canto: un eje que se proyecta casi a un punto (Y en XZ, X en YZ) pierde ejes, marcas y números.
+  const edgeFade = (len: number) => 1 - side * (1 - Math.min(1, Math.max(0, (len - 0.1) / 0.3)));
+  const opX = edgeFade(Math.hypot(cy, cp * sy));
+  const opY = edgeFade(Math.hypot(sy, cp * cy));
+  const activeXZ = wXZ >= wYZ;
+
   // Cuadrícula sobre el plano z = z0.
   const sub: string[] = [];
   const main: string[] = [];
+  const gridLine = (a: Projected, b: Projected, isMain: boolean, k: number) => {
+    if (k <= 0.01) return;
+    if (isMain && p.showGrid && p.gridWidth > 0) main.push(seg(a, b, p.gridColor, p.gridWidth, p.gridOpacity * k));
+    else if (!isMain && p.showSubGrid && p.subGridWidth > 0) sub.push(seg(a, b, p.subGridColor, p.subGridWidth, p.subGridOpacity * k));
+  };
   const grid = (values: typeof xs, vertical: boolean) => {
     for (const { value, main: isMain } of values) {
       const a = vertical ? proj.at(value, p.yMin, z0) : proj.at(p.xMin, value, z0);
       const b = vertical ? proj.at(value, p.yMax, z0) : proj.at(p.xMax, value, z0);
-      if (isMain && p.showGrid && p.gridWidth > 0) main.push(seg(a, b, p.gridColor, p.gridWidth, p.gridOpacity));
-      else if (!isMain && p.showSubGrid && p.subGridWidth > 0) sub.push(seg(a, b, p.subGridColor, p.subGridWidth, p.subGridOpacity));
+      gridLine(a, b, isMain, 1 - side);
     }
   };
   grid(xs, true);
   grid(ys, false);
+  // Cuadrícula del plano vertical (XZ en y = ay0, YZ en x = ax0).
+  const zsGrid = gridValues(zMin, zMax, zStepD, p.subdivisions);
+  const verticalGrid = (isXZ: boolean, k: number) => {
+    if (k <= 0.01) return;
+    const hs = isXZ ? xs : ys;
+    const hMin = isXZ ? p.xMin : p.yMin;
+    const hMax = isXZ ? p.xMax : p.yMax;
+    const at = (h: number, z: number) => (isXZ ? proj.at(h, ay0, z) : proj.at(ax0, h, z));
+    for (const { value, main: isMain } of hs) gridLine(at(value, zMin), at(value, zMax), isMain, k);
+    for (const { value, main: isMain } of zsGrid) gridLine(at(hMin, value), at(hMax, value), isMain, k);
+  };
+  verticalGrid(true, wXZ);
+  verticalGrid(false, wYZ);
 
   const axis: string[] = [];
   const labels: string[] = [];
@@ -818,39 +859,48 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
     const xEnd = proj.at(p.xMax, ay0, z0);
     const yEnd = proj.at(ax0, p.yMax, z0);
     const zEnd = proj.at(ax0, ay0, zMax);
-    drawAxis(proj.at(p.xMin, ay0, z0), xEnd, p.axisColor, 'x', 1);
-    drawAxis(proj.at(ax0, p.yMin, z0), yEnd, p.axisColor, 'y', 1);
+    drawAxis(proj.at(p.xMin, ay0, z0), xEnd, p.axisColor, 'x', opX);
+    drawAxis(proj.at(ax0, p.yMin, z0), yEnd, p.axisColor, 'y', opY);
     drawAxis(proj.at(ax0, ay0, zMin), zEnd, zColor, 'z', zOp);
 
     const half = p.showTicks ? p.tickLength / 2 : 0;
     const crosses = (min: number, max: number) => min <= 0 && max >= 0;
     if (p.showTicks && p.tickLength > 0) {
       const tickWidth = Math.max(1, p.axisWidth * 0.8);
+      // En perfil las marcas de X e Y pasan de la dirección Y / X de escena a la vertical Z (siguen siendo perpendiculares al eje).
       for (const { value, main: isMain } of xs) {
-        if (!isMain || (value === 0 && crosses(p.xMin, p.xMax))) continue;
-        axis.push(seg(proj.atOffset(value, ay0, z0, 0, -half, 0), proj.atOffset(value, ay0, z0, 0, half, 0), p.axisColor, tickWidth, 1));
+        if (!isMain || opX <= 0.01 || (value === 0 && crosses(p.xMin, p.xMax))) continue;
+        axis.push(seg(proj.atOffset(value, ay0, z0, 0, -half * (1 - side), -half * side), proj.atOffset(value, ay0, z0, 0, half * (1 - side), half * side), p.axisColor, tickWidth, opX));
       }
       for (const { value, main: isMain } of ys) {
-        if (!isMain || (value === 0 && crosses(p.yMin, p.yMax))) continue;
-        axis.push(seg(proj.atOffset(ax0, value, z0, -half, 0, 0), proj.atOffset(ax0, value, z0, half, 0, 0), p.axisColor, tickWidth, 1));
+        if (!isMain || opY <= 0.01 || (value === 0 && crosses(p.yMin, p.yMax))) continue;
+        axis.push(seg(proj.atOffset(ax0, value, z0, -half * (1 - side), 0, -half * side), proj.atOffset(ax0, value, z0, half * (1 - side), 0, half * side), p.axisColor, tickWidth, opY));
       }
       if (zOp > 0) {
+        // Marcas de Z siempre horizontales en pantalla: en YZ se orientan según la dirección Y de la escena.
+        const zdx = (1 - side) + side * cy;
+        const zdy = side * sy;
         for (const { value, main: isMain } of zs) {
           if (!isMain || (value === 0 && crosses(zMin, zMax))) continue;
-          axis.push(seg(proj.atOffset(ax0, ay0, value, -half, 0, 0), proj.atOffset(ax0, ay0, value, half, 0, 0), zColor, tickWidth, zOp));
+          axis.push(seg(proj.atOffset(ax0, ay0, value, -half * zdx, -half * zdy, 0), proj.atOffset(ax0, ay0, value, half * zdx, half * zdy, 0), zColor, tickWidth, zOp));
         }
       }
     }
     if (p.showNumbers) {
       for (const { value, main: isMain } of xs) {
-        if (!isMain || (value === 0 && crosses(p.xMin, p.xMax))) continue;
+        if (!isMain || opX <= 0.01 || (value === 0 && crosses(p.xMin, p.xMax))) continue;
         const c = proj.at(value, ay0, z0);
-        labels.push(svgText(c.x, c.y + half + 5 + p.numberSize * 0.76, 'middle', p.numberSize, p.numberColor, formatPlaneNumber(value, xStep)));
+        labels.push(svgText(c.x, c.y + half + 5 + p.numberSize * 0.76, 'middle', p.numberSize, p.numberColor, formatPlaneNumber(value, xStep), false, opX));
       }
       for (const { value, main: isMain } of ys) {
-        if (!isMain || (value === 0 && crosses(p.yMin, p.yMax))) continue;
+        if (!isMain || opY <= 0.01 || (value === 0 && crosses(p.yMin, p.yMax))) continue;
         const c = proj.at(ax0, value, z0);
-        labels.push(svgText(c.x - half - 6, c.y + p.numberSize * 0.34, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, yStep)));
+        // En YZ el eje Y es horizontal: sus números van debajo del eje, como los de X.
+        if (side > 0.5 && !activeXZ) {
+          labels.push(svgText(c.x, c.y + half + 5 + p.numberSize * 0.76, 'middle', p.numberSize, p.numberColor, formatPlaneNumber(value, yStep), false, opY));
+        } else {
+          labels.push(svgText(c.x - half - 6, c.y + p.numberSize * 0.34, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, yStep)));
+        }
       }
       if (zOp > 0) {
         for (const { value, main: isMain } of zs) {
@@ -859,7 +909,10 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
           labels.push(svgText(c.x - half - 6, c.y + p.numberSize * 0.34, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, zStepD), false, zOp));
         }
       }
-      if (p.showOriginZero && crosses(p.xMin, p.xMax) && crosses(p.yMin, p.yMax)) {
+      const originCrosses = side > 0.5
+        ? (activeXZ ? crosses(p.xMin, p.xMax) : crosses(p.yMin, p.yMax)) && crosses(zMin, zMax)
+        : crosses(p.xMin, p.xMax) && crosses(p.yMin, p.yMax);
+      if (p.showOriginZero && originCrosses) {
         const o = proj.at(0, 0, z0);
         labels.push(svgText(o.x - half - 6, o.y + half + 5 + p.numberSize * 0.76, 'end', p.numberSize, p.numberColor, '0'));
       }
@@ -867,8 +920,8 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
     if (p.showAxisLabels) {
       const size = p.numberSize * 1.5;
       const margin = Math.max(tipLength * 0.38, half);
-      if (p.xLabel.trim()) labels.push(svgText(xEnd.x - 3, xEnd.y - margin - 7, 'end', size, p.axisColor, p.xLabel.trim(), true));
-      if (p.yLabel.trim()) labels.push(svgText(yEnd.x + margin + 9, yEnd.y + size * 0.85, 'start', size, p.axisColor, p.yLabel.trim(), true));
+      if (p.xLabel.trim() && opX > 0.01) labels.push(svgText(xEnd.x - 3, xEnd.y - margin - 7, 'end', size, p.axisColor, p.xLabel.trim(), true, opX));
+      if (p.yLabel.trim() && opY > 0.01) labels.push(svgText(yEnd.x + margin + 9, yEnd.y + size * 0.85, 'start', size, p.axisColor, p.yLabel.trim(), true, opY));
       if (zOp > 0 && zLabel.trim()) labels.push(svgText(zEnd.x + margin + 9, zEnd.y + size * 0.4, 'start', size, zColor, zLabel.trim(), true, zOp));
     }
   }

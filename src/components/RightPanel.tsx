@@ -3,7 +3,7 @@ import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, Copy, Italic,
 import { GROUP_STAGGER_MAX, actions, defaultClipParams, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
-  ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
+  ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type TextAlign, type TextStyle,
 } from '../types';
@@ -815,6 +815,15 @@ function PlaneInspector() {
       <div className={PLANE_HEADING}>Modo 3D y Eje Z</div>
       <Toggle label="Habilitar Eje Z / 3D" checked={p.enable3D === true}
         onChange={(enable3D) => set({ enable3D: enable3D || undefined })} />
+      <div className="grid grid-cols-4 gap-1" role="group" aria-label="Vistas rápidas">
+        {PLANE_VIEW_PRESETS.map((view) => (
+          <button key={view.id} className={btn} aria-label={view.label}
+            title={`${view.label}: inclinación ${view.tilt}°, rotación ${view.yaw}°`}
+            onClick={() => set({ ...(view.enable3D ? { enable3D: true } : {}), tiltAngle: view.tilt, yawAngle: view.yaw })}>
+            {view.label}
+          </button>
+        ))}
+      </div>
       {show3D && (
         <div className="space-y-1" role="group" aria-label="Cámara y eje Z">
           {angle('Inclinación (°)', 'tiltAngle', PLANE_3D_LIMITS.tilt)}
@@ -843,6 +852,18 @@ function PlaneInspector() {
         })}>
         + Animar Inclinación 3D
       </button>
+      <div className="grid grid-cols-4 gap-1" role="group" aria-label="Animar a vista rápida">
+        {PLANE_VIEW_PRESETS.map((view) => (
+          <button key={view.id} className={btn} aria-label={`Animar a ${view.label}`}
+            title={`Crea un clip camera3d en el cabezal hacia ${view.label} (inclinación ${view.tilt}°, rotación ${view.yaw}°)`}
+            onClick={() => actions.addClip({
+              targetId: object.id, type: 'camera3d', start: Math.round(store.getState().ui.time * 100) / 100, duration: 2,
+              parameters: { targetTilt: view.tilt, targetYaw: view.yaw }, sound: null,
+            })}>
+            Animar → {view.short}
+          </button>
+        ))}
+      </div>
 
       <div className={PLANE_HEADING}>Ejes y flechas</div>
       <div className="flex items-center justify-between gap-2">
