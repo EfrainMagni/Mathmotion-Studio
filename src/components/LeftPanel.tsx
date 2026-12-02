@@ -572,7 +572,7 @@ function AudioSection() {
 /** Plano cartesiano: ejes cruzados con puntas de flecha sobre una retícula sutil. */
 function CartesianPlaneIcon() {
   return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" aria-hidden="true">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" aria-hidden="true">
       <path d="M5.5 3.5v17M18.5 3.5v17M3.5 5.5h17M3.5 18.5h17" strokeWidth="1" opacity="0.35" />
       <path d="M2.5 12h16.2M12 21.5V5.3" strokeWidth="1.8" />
       <path d="M22 12l-3.6-2 1 2-1 2zM12 2l-2 3.6 2-1 2 1z" fill="currentColor" stroke="none" />
@@ -591,6 +591,19 @@ const DRAW_TOOLS = [
   { id: 'text', label: VECTOR_LABEL.text, shortcut: 'T', icon: Type },
 ] as const satisfies readonly { id: VectorTool | 'select' | 'direct'; label: string; shortcut: string; icon: typeof Square }[];
 
+type DrawTool = typeof DRAW_TOOLS[number]['id'];
+type ToolGroupId = 'shapes' | 'strokes';
+
+/** Familias de herramientas agrupadas en un solo botón (triángulo inferior derecho estilo Illustrator). */
+const TOOL_GROUPS: { id: ToolGroupId; label: string; tools: readonly DrawTool[] }[] = [
+  { id: 'shapes', label: 'Formas', tools: ['rectangle', 'ellipse', 'polygon'] },
+  { id: 'strokes', label: 'Trazos', tools: ['line', 'pen'] },
+];
+const toolOf = (id: DrawTool) => DRAW_TOOLS.find((tool) => tool.id === id) ?? DRAW_TOOLS[0];
+const groupOf = (id: string | null) => (id ? TOOL_GROUPS.find((group) => (group.tools as readonly string[]).includes(id)) : undefined);
+const toolTitle = ({ id, label, shortcut }: { id: string; label: string; shortcut: string }) =>
+  id === 'line' || id === 'pen' ? `${label} (${shortcut})` : `${label} · ${shortcut}`;
+
 const MODULES = [
   { id: 'layers', label: 'Capas / Objetos', shortcut: '2', icon: Layers, content: ObjectsSection },
   { id: 'svg', label: 'Importar SVG', shortcut: '3', icon: FileUp, content: SvgSection },
@@ -608,16 +621,31 @@ export function LeftPanel({ visible }: { visible: boolean }) {
   const disabled = useStore((s) => s.ui.playing || s.ui.recording.phase !== 'idle');
   const [drawing, setDrawing] = useState(true);
   const [open, setOpen] = useState<Flyout | null>(null);
+  // Herramienta visible de cada familia (la última usada) y submenú abierto (posición fija junto al botón).
+  const [groupTool, setGroupTool] = useState<Record<ToolGroupId, DrawTool>>({ shapes: 'rectangle', strokes: 'line' });
+  const [groupMenu, setGroupMenu] = useState<{ id: ToolGroupId; left: number; top: number } | null>(null);
   const rail = useRef<HTMLElement>(null);
   const textInput = useRef<HTMLInputElement>(null);
 
-  function selectTool(tool: typeof DRAW_TOOLS[number]['id']) {
+  function selectTool(tool: DrawTool) {
+    const family = groupOf(tool);
+    if (family) setGroupTool((current) => (current[family.id] === tool ? current : { ...current, [family.id]: tool }));
     if (tool === 'select' || tool === 'direct') {
       store.setUi({ vectorTool: null, pointerTool: tool });
     } else {
       store.setUi({ vectorTool: tool, pointerTool: 'select' });
     }
     setOpen((current) => tool === 'text' ? 'text' : current === 'text' ? null : current);
+  }
+
+  function toggleGroupMenu(id: ToolGroupId, anchor: HTMLElement | null, forceOpen = false) {
+    if (!anchor) return;
+    if (!forceOpen && groupMenu?.id === id) {
+      setGroupMenu(null);
+      return;
+    }
+    const box = anchor.getBoundingClientRect();
+    setGroupMenu({ id, left: box.right + 4, top: box.top });
   }
 
   function insertPlane() {
@@ -633,6 +661,35 @@ export function LeftPanel({ visible }: { visible: boolean }) {
   useEffect(() => {
     if (open === 'text' && visible) textInput.current?.focus();
   }, [open, visible]);
+
+  // Si otra parte de la interfaz activa una herramienta de una familia, el botón de la familia la muestra.
+  useEffect(() => {
+    const family = groupOf(active);
+    if (family && active) setGroupTool((current) => (current[family.id] === active ? current : { ...current, [family.id]: active as DrawTool }));
+  }, [active]);
+
+  useEffect(() => {
+    if (!groupMenu) return;
+    const id = groupMenu.id;
+    const close = () => setGroupMenu(null);
+    const onPointer = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest('[data-tool-menu], [data-tool-group]')) return;
+      close();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      close();
+      rail.current?.querySelector<HTMLButtonElement>(`[data-tool-group="${id}"] .studio-tool-corner`)?.focus();
+    };
+    document.addEventListener('pointerdown', onPointer);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', close);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', close);
+    };
+  }, [groupMenu]);
 
   useEffect(() => {
     if (active !== 'text') setOpen((current) => current === 'text' ? null : current);
@@ -679,23 +736,68 @@ export function LeftPanel({ visible }: { visible: boolean }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [disabled, open, visible]);
 
+  const moduleButton = ({ id, label, shortcut, icon: Icon }: typeof MODULES[number]) => (
+    <button key={id} type="button" className="studio-rail-button" aria-label={label}
+      title={`${label} · Alt+${shortcut}`} aria-keyshortcuts={`Alt+${shortcut}`}
+      aria-expanded={open === id} aria-controls={`left-flyout-${id}`}
+      onClick={() => setOpen(open === id ? null : id)}>
+      <Icon size={15} aria-hidden="true" />
+    </button>
+  );
+  const toolButton = (id: DrawTool) => {
+    const tool = toolOf(id);
+    const Icon = tool.icon;
+    return (
+      <button key={id} type="button" className="studio-rail-button" aria-label={tool.label}
+        title={toolTitle(tool)} aria-keyshortcuts={tool.shortcut} disabled={disabled}
+        aria-pressed={id === 'select' || id === 'direct' ? !active && pointer === id : active === id}
+        onClick={() => selectTool(id)}>
+        <Icon size={15} aria-hidden="true" />
+      </button>
+    );
+  };
+  const groupButton = (group: typeof TOOL_GROUPS[number]) => {
+    // Con una herramienta de la familia activa, el botón la muestra; si no, la última usada.
+    const shown = active && (group.tools as readonly string[]).includes(active) ? (active as DrawTool) : groupTool[group.id];
+    const tool = toolOf(shown);
+    const Icon = tool.icon;
+    return (
+      <div key={group.id} className="studio-tool-group" data-tool-group={group.id}>
+        <button type="button" className="studio-rail-button" aria-label={tool.label}
+          title={`${toolTitle(tool)} · clic derecho: ${group.label}`} aria-keyshortcuts={tool.shortcut} disabled={disabled}
+          aria-pressed={active === shown} onClick={() => selectTool(shown)}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            if (!disabled) toggleGroupMenu(group.id, event.currentTarget.parentElement, true);
+          }}>
+          <Icon size={15} aria-hidden="true" />
+        </button>
+        <button type="button" className="studio-tool-corner" aria-label={`Más herramientas: ${group.label}`}
+          title={`${group.label}: ver todas las herramientas`} aria-haspopup="true" aria-expanded={groupMenu?.id === group.id}
+          disabled={disabled} onClick={(event) => toggleGroupMenu(group.id, event.currentTarget.parentElement)}>
+          <svg width="5" height="5" viewBox="0 0 5 5" aria-hidden="true"><path d="M5 0v5H0z" fill="currentColor" /></svg>
+        </button>
+      </div>
+    );
+  };
+  const menuGroup = groupMenu && !disabled ? TOOL_GROUPS.find((group) => group.id === groupMenu.id) : undefined;
+  const latexModule = MODULES.find((module) => module.id === 'latex');
+  const bottomModules = MODULES.filter((module) => module.id !== 'latex');
+
   return (
     <aside ref={rail} className="studio-left" aria-label="Herramientas y módulos">
       <div className="studio-left-rail scroll-thin">
         <button type="button" className="studio-rail-button" aria-label="Herramientas vectoriales"
           title="Herramientas vectoriales · Alt+1" aria-keyshortcuts="Alt+1"
           aria-expanded={drawing} aria-controls="left-drawing-tools" onClick={() => setDrawing(!drawing)}>
-          <Shapes size={20} aria-hidden="true" />
+          <Shapes size={15} aria-hidden="true" />
         </button>
         <div id="left-drawing-tools" className="studio-drawing" role="group" aria-label="Dibujo vectorial" hidden={!drawing}>
-          {DRAW_TOOLS.map(({ id, label, shortcut, icon: Icon }) => (
-            <button key={id} type="button" className="studio-rail-button" aria-label={label}
-              title={id === 'line' || id === 'pen' ? `${label} (${shortcut})` : `${label} · ${shortcut}`} aria-keyshortcuts={shortcut} disabled={disabled}
-              aria-pressed={id === 'select' || id === 'direct' ? !active && pointer === id : active === id}
-              onClick={() => selectTool(id)}>
-              <Icon size={20} aria-hidden="true" />
-            </button>
-          ))}
+          {toolButton('select')}
+          {toolButton('direct')}
+          {TOOL_GROUPS.map(groupButton)}
+          {toolButton('text')}
+          {latexModule && moduleButton(latexModule)}
           <button type="button" className="studio-rail-button" aria-label="Plano cartesiano"
             title="Plano cartesiano (G)" aria-keyshortcuts="G" disabled={disabled} onClick={insertPlane}>
             <CartesianPlaneIcon />
@@ -704,7 +806,7 @@ export function LeftPanel({ visible }: { visible: boolean }) {
             <button type="button" className="studio-rail-button" disabled={disabled}
               aria-label="Opciones de polígono" title="Opciones de polígono"
               onClick={() => store.setUi({ polygonRequest: 'options' })}>
-              <Settings2 size={20} aria-hidden="true" />
+              <Settings2 size={15} aria-hidden="true" />
             </button>
           )}
           {active === 'text' && (
@@ -712,21 +814,31 @@ export function LeftPanel({ visible }: { visible: boolean }) {
               aria-label="Opciones de texto" title="Opciones de texto"
               aria-expanded={open === 'text'} aria-controls="left-flyout-text"
               onClick={() => setOpen(open === 'text' ? null : 'text')}>
-              <Settings2 size={20} aria-hidden="true" />
+              <Settings2 size={15} aria-hidden="true" />
             </button>
           )}
         </div>
         <div className="studio-rail-modules">
-          {MODULES.map(({ id, label, shortcut, icon: Icon }) => (
-            <button key={id} type="button" className="studio-rail-button" aria-label={label}
-              title={`${label} · Alt+${shortcut}`} aria-keyshortcuts={`Alt+${shortcut}`}
-              aria-expanded={open === id} aria-controls={`left-flyout-${id}`}
-              onClick={() => setOpen(open === id ? null : id)}>
-              <Icon size={20} aria-hidden="true" />
-            </button>
-          ))}
+          {bottomModules.map(moduleButton)}
         </div>
       </div>
+      {menuGroup && groupMenu && (
+        <div data-tool-menu="" role="group" aria-label={`Herramientas de ${menuGroup.label}`} className="studio-tool-menu"
+          style={{ left: groupMenu.left, top: groupMenu.top }}>
+          {menuGroup.tools.map((id) => {
+            const tool = toolOf(id);
+            const Icon = tool.icon;
+            return (
+              <button key={id} type="button" className="studio-tool-menu-item" aria-label={`Elegir ${tool.label}`}
+                aria-pressed={active === id} onClick={() => { selectTool(id); setGroupMenu(null); }}>
+                <Icon size={14} aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{tool.label}</span>
+                <kbd aria-hidden="true">{tool.shortcut}</kbd>
+              </button>
+            );
+          })}
+        </div>
+      )}
       {MODULES.map(({ id, label, content: Content }) => (
         <section key={id} id={`left-flyout-${id}`} aria-label={label} className="studio-left-flyout scroll-thin" hidden={open !== id}>
           <div className="studio-flyout-heading">
