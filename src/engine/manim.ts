@@ -1,9 +1,9 @@
 import {
-  DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, resolveSceneBackground,
-  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type Project, type SceneObject,
+  DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground,
+  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type PlanePlot, type Project, type SceneObject,
 } from '../types';
 import { svgWithVertices } from './vertices';
-import { dashPattern, expressionToPython, expressionToPython2, formatPlaneNumber, normalizePlane, surfacePalette, zAxisOf } from './cartesianPlane';
+import { dashPattern, expressionToPython, expressionToPython2, formatPlaneNumber, normalizePlane, parametricToPython, surfacePalette, zAxisOf } from './cartesianPlane';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
 
@@ -156,8 +156,8 @@ function manimDash(dash: PlaneDash | undefined, width: number, pxUnit: number) {
  * `ownGuides`: puntos cuyas líneas guía tienen clip propio (`guide:<id>`); sus líneas se añaden aparte del
  * VGroup del punto para que `Create(...)` las trace en su propio momento.
  */
-function planeCode(object: Obj2D, style: NodeStyle, width: number, height: number, ownGuides: ReadonlySet<string> = new Set(), threeD = false) {
-  if (threeD) return plane3dCode(object, style, width, height, ownGuides);
+function planeCode(object: Obj2D, style: NodeStyle, width: number, height: number, ownGuides: ReadonlySet<string> = new Set(), threeD = false, clips: readonly Clip[] = []) {
+  if (threeD) return plane3dCode(object, style, width, height, ownGuides, clips);
   const plane = normalizePlane(object.plane);
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
@@ -256,8 +256,8 @@ function planeCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
  */
 function planeNeeds3D(object: Obj2D, clips: readonly Clip[]) {
   const plane = object.plane;
-  return !!plane && (planeIs3D(plane) || clips.some((clip) => clip.type === 'camera3d' && clip.targetId === object.id)
-    || !!plane.plots?.some((plot) => plot.kind === 'z_of_xy' && plot.visible) || !!plane.points?.some((entry) => !!entry.z));
+  return !!plane && (planeIs3D(plane) || clips.some((clip) => (clip.type === 'camera3d' || clip.type === 'projectCurve3d') && clip.targetId === object.id)
+    || !!plane.plots?.some((plot) => (plot.kind === 'z_of_xy' || plot.kind === 'parametric_3d') && plot.visible) || !!plane.points?.some((entry) => !!entry.z));
 }
 
 /**
@@ -265,7 +265,10 @@ function planeNeeds3D(object: Obj2D, clips: readonly Clip[]) {
  * (z = 0), curvas `y = f(x)` acostadas en el plano (`ParametricFunction`), superficies `z = f(x, y)`
  * (`plot_surface` con degradado de altura) y puntos `Dot3D` con sus guías. El plano completo es un `VGroup`.
  */
-function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: number, ownGuides: ReadonlySet<string>) {
+/** Nombre Python de la copia proyectada creada por un clip `projectCurve3d`. */
+const projectionVar = (objectId: string, clipId: string) => `${objectId}_proj_${clipId}`;
+
+function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: number, ownGuides: ReadonlySet<string>, clips: readonly Clip[] = []) {
   const plane = normalizePlane(object.plane);
   const { zMin, zMax, zStep, zLabel, zColor } = zAxisOf(plane);
   const name = object.id;
@@ -342,9 +345,29 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
   if (hasZNumbers) commands.push(`${name}.add(${name}_znums)`);
   if (hasLabels) commands.push(`${name}.add(${name}_labels)`);
 
+  /** Curva `(x(t), y(t), z(t))` como `ParametricFunction`; con `landing`, su sombra ortogonal sobre `xy` / `xz` / `yz`. */
+  const curve3d = (id: string, plot: PlanePlot, body: { x: string; y: string; z: string }, landing?: 'xy' | 'xz' | 'yz') => {
+    const X = landing === 'yz' ? n(ax0) : `${id}_x(t)`;
+    const Y = landing === 'xz' ? n(ay0) : `${id}_y(t)`;
+    const Z = landing === 'xy' ? n(z0) : `${id}_z(t)`;
+    const lines = [`${id}_x = lambda t: ${body.x}`, `${id}_y = lambda t: ${body.y}`, `${id}_z = lambda t: ${body.z}`,
+      `${id} = ParametricFunction(lambda t: ${axes}.c2p(${X}, ${Y}, ${Z}), t_range=[${n(plot.tMin ?? 0)}, ${n(plot.tMax ?? 6.2832)}], color=${color(plot.color)}, stroke_width=${n(plot.width)})`];
+    const dash = manimDash(plot.strokeDash, plot.width, pxUnit);
+    if (dash) lines.push(`${id} = DashedVMobject(${id}, num_dashes=max(2, int(${id}.get_arc_length() / ${n(dash.period)})), dashed_ratio=${n(dash.ratio)})`);
+    if (plot.outlineWidth && plot.outlineWidth > 0) {
+      lines.push(`${id}.set_stroke(color=${color(plot.outlineColor ?? '#000000')}, width=${n(plot.width + 2 * plot.outlineWidth)}, opacity=1, background=True)`);
+    }
+    return lines;
+  };
   for (const plot of plane.plots ?? []) {
     if (!plot.visible) continue;
     const id = `${name}_${plot.id}`;
+    if (plot.kind === 'parametric_3d') {
+      const body = parametricToPython(plot);
+      if (!body || !((plot.tMax ?? 6.2832) > (plot.tMin ?? 0))) continue;
+      commands.push(...curve3d(id, plot, body), `${name}.add(${id})`);
+      continue;
+    }
     const from = Math.max(plot.xStart ?? plane.xMin, plane.xMin);
     const to = Math.min(plot.xEnd ?? plane.xMax, plane.xMax);
     if (plot.kind === 'z_of_xy') {
@@ -371,6 +394,16 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
       commands.push(`${id}.set_stroke(color=${color(plot.outlineColor ?? '#000000')}, width=${n(plot.width + 2 * plot.outlineWidth)}, opacity=1, background=True)`);
     }
     commands.push(`${name}.add(${id})`);
+  }
+  // Copias proyectadas (clip `projectCurve3d`): nacen ocultas dentro del plano y `TransformFromCopy` las trae desde la curva.
+  for (const clip of clips) {
+    if (clip.type !== 'projectCurve3d' || clip.targetId !== object.id) continue;
+    const spec = projectionSpecOf(clip.parameters);
+    const plot = plane.plots?.find((entry) => entry.id === spec?.plotId && entry.kind === 'parametric_3d' && entry.visible);
+    const body = plot ? parametricToPython(plot) : null;
+    if (!spec || !plot || !body) continue;
+    const id = projectionVar(name, clip.id);
+    commands.push(...curve3d(id, plot, body, spec.plane), `${name}.add(${id})`);
   }
   for (const dot of plane.points ?? []) {
     const z = dot.z ?? 0;
@@ -414,8 +447,8 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
   return commands;
 }
 
-function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>, threeD = false) {
-  if (object.plane) return planeCode(object, style, width, height, ownGuides, threeD);
+function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>, threeD = false, clips: readonly Clip[] = []) {
+  if (object.plane) return planeCode(object, style, width, height, ownGuides, threeD, clips);
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
   const info = object.kind === 'formula' && object.tex && !object.vector ? texInfo(object) : null;
@@ -922,6 +955,22 @@ export function generateManim(project: Project): { script: string; notes: string
       events.push({ start, time: clip.duration, id: object.id, code, entrance: false, overlay: false, reveal: [] });
       continue;
     }
+    if (clip.type === 'projectCurve3d') {
+      // Proyección de una curva 3D: TransformFromCopy(curva, copia_proyectada); la copia queda sobre el plano destino.
+      const spec = projectionSpecOf(clip.parameters);
+      const plot = object.plane?.plots?.find((entry) => entry.id === spec?.plotId && entry.kind === 'parametric_3d' && entry.visible);
+      if (!spec || !plot || !parametricToPython(plot) || !threeDIds.has(object.id)) {
+        notes.add('Se omitieron proyecciones de curva 3D sin curva paramétrica válida.');
+        continue;
+      }
+      notes.add('Proyección de curva 3D: se exporta como TransformFromCopy hacia la copia proyectada (las líneas guía punteadas no se exportan).');
+      const target = projectionVar(object.id, clip.id);
+      const start = Math.max(clip.start, ends.get(target) ?? 0);
+      if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+      ends.set(target, start + clip.duration);
+      events.push({ start, time: clip.duration, id: target, code: `TransformFromCopy(${object.id}_${plot.id}, ${target}, run_time=${n(clip.duration)}, rate_func=smooth)`, entrance: false, overlay: false, reveal: [target] });
+      continue;
+    }
     const sub = planeSubElementOf(clip);
     if (sub || clip.parameters.subElementId !== undefined) {
       // Clip independiente de una gráfica o punto del plano (`Create(graph)`, `GrowFromCenter(dot)`…).
@@ -1079,7 +1128,7 @@ export function generateManim(project: Project): { script: string; notes: string
     ...backgroundCode(background, w, h),
     ...(scene3d && (initialTilt || initialYaw) ? [`self.set_camera_orientation(phi=${n(initialTilt)} * DEGREES, theta=${n(-90 + initialYaw)} * DEGREES)`, ''] : []),
     ...project.objects.flatMap((object, index) =>
-      [...objectCode(object, project.styles[object.id] ?? {}, w, h, project.styles, ownGuides.get(object.id), threeDIds.has(object.id)), `${object.id}.set_z_index(${index})`, '']),
+      [...objectCode(object, project.styles[object.id] ?? {}, w, h, project.styles, ownGuides.get(object.id), threeDIds.has(object.id), project.clips), `${object.id}.set_z_index(${index})`, '']),
   ];
   if (scene3d) {
     // Lo que no es un plano 3D (textos, figuras, fondo) se queda quieto en pantalla mientras la cámara se mueve.

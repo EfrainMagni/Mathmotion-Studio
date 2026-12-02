@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Magnet, Minus, Music2, Pause, Play, Plus, RotateCcw, StepBack, StepForward, Trash2, Volume2 } from 'lucide-react';
 import { actions, store, useStore } from '../store';
-import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, sceneDuration, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
 import { formatGlyphList } from '../engine/glyphs';
 import { audio, engine } from '../engine';
 
@@ -182,6 +182,10 @@ function clipSubject(clip: Clip, objects: Project['objects']): string {
   // «Plano · f(x) = x^2» / «Plano · Punto (2, 2)» / «Plano · Guías (2, 2)» (guías animadas aparte del punto).
   const sub = planeSubElementOf(clip);
   if (sub) return `Plano · ${planeSubLabel(objects.find((o) => o.id === clip.targetId.split('.')[0])?.plane, sub)}`;
+  if (clip.type === 'projectCurve3d') {
+    const spec = projectionSpecOf(p);
+    return spec ? `→ ${spec.plane.toUpperCase()} · ${spec.plotId}` : '→ (sin curva)';
+  }
   if (clip.type === 'camera3d') {
     const camera = cameraSpecOf(p);
     const angles = [camera.tilt !== null && `inclinación ${camera.tilt}°`, camera.yaw !== null && `rotación ${camera.yaw}°`].filter(Boolean);
@@ -386,6 +390,20 @@ function ClipEditor() {
           onChange={(e) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, mode: e.target.value } })}>
           {DISAPPEAR_MODES.map((mode) => <option key={mode.id} value={mode.id}>{mode.label}</option>)}
         </select>
+      )}
+      {clip.type === 'projectCurve3d' && (
+        <>
+          <select className={`${input} w-16`} aria-label="Plano destino de la proyección" title="Plano coordenado donde aterriza la curva proyectada"
+            value={projectionSpecOf(clip.parameters)?.plane ?? 'xy'}
+            onChange={(e) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, targetPlane: e.target.value } })}>
+            {PROJECTION_PLANES.map((plane) => <option key={plane.id} value={plane.id}>{plane.label}</option>)}
+          </select>
+          <label className="flex items-center gap-1" title="Líneas punteadas entre la curva original y su proyección">
+            <input type="checkbox" checked={clip.parameters.showGuides !== false}
+              onChange={(e) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, showGuides: e.target.checked } })} />
+            Guías
+          </label>
+        </>
       )}
       {clip.type === 'camera3d' && (
         <>

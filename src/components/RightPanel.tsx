@@ -3,6 +3,7 @@ import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, Copy, Italic,
 import { GROUP_STAGGER_MAX, actions, defaultClipParams, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
+  PROJECTION_PLANES, type ProjectionPlaneId,
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type TextAlign, type TextStyle,
@@ -10,7 +11,7 @@ import {
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
-import { compileExpression, compileExpression2, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
+import { CURVE3D_EXAMPLES, compileExpression, compileExpression2, compileParametric, newCurve3d, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
 import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
 import { Field, NumberInput, Section, btn, btnPrimary, input } from './ui';
 
@@ -765,6 +766,8 @@ function PlaneInspector() {
   });
   // Un arrastre de deslizador (inclinación / rotación) = una sola entrada de historial (Ctrl+Z).
   const dragGroup = useRef<symbol>(Symbol('plane-3d'));
+  // Plano destino elegido para proyectar cada curva 3D (por id de gráfica).
+  const [projectionTarget, setProjectionTarget] = useState<Record<string, ProjectionPlaneId>>({});
   if (!object?.plane) return null;
   const p = object.plane;
   const set = (patch: Partial<PlaneGeometry>) => actions.editPlane(object, patch);
@@ -864,6 +867,21 @@ function PlaneInspector() {
           </button>
         ))}
       </div>
+      <button className={btn} disabled={(p.plots?.length ?? 0) >= 50}
+        title="Curva paramétrica (x(t), y(t), z(t)), p. ej. la intersección de un cilindro y un plano: se puede proyectar animada sobre XY, XZ o YZ"
+        onClick={() => set({ plots: [...(p.plots ?? []), newCurve3d(p)], enable3D: true })}>
+        + Curva 3D (x(t), y(t), z(t))
+      </button>
+      <select className={compact} aria-label="Ejemplos rápidos de curvas 3D" value="" disabled={(p.plots?.length ?? 0) >= 50}
+        onChange={(event) => {
+          const example = CURVE3D_EXAMPLES.find((entry) => entry.id === event.target.value);
+          if (!example) return;
+          const { id: _id, label: _label, ...fields } = example;
+          set({ plots: [...(p.plots ?? []), { ...newCurve3d(p), ...fields }], enable3D: true });
+        }}>
+        <option value="">Ejemplos rápidos de curva 3D…</option>
+        {CURVE3D_EXAMPLES.map((example) => <option key={example.id} value={example.id}>{example.label}</option>)}
+      </select>
 
       <div className={PLANE_HEADING}>Ejes y flechas</div>
       <div className="flex items-center justify-between gap-2">
@@ -941,39 +959,73 @@ function PlaneInspector() {
         const patch = (change: Partial<PlanePlot>) =>
           set({ plots: (p.plots ?? []).map((entry) => (entry.id === plot.id ? { ...entry, ...change } : entry)) });
         const surface = plot.kind === 'z_of_xy';
-        const valid = surface ? !!compileExpression2(plot.expression) : !!compileExpression(plot.expression);
+        const curve = plot.kind === 'parametric_3d';
+        const valid = curve
+          ? !!compileParametric(plot.xExpr ?? '') && !!compileParametric(plot.yExpr ?? '') && !!compileParametric(plot.zExpr ?? '')
+          : surface ? !!compileExpression2(plot.expression) : !!compileExpression(plot.expression);
+        const target = projectionTarget[plot.id] ?? 'xy';
         return (
           <div key={plot.id} className="space-y-1 rounded border border-bezel p-1">
             <div className="flex items-center gap-1">
               <input type="checkbox" aria-label={`Mostrar ${plot.id}`} checked={plot.visible} onChange={(event) => patch({ visible: event.target.checked })} />
               <span className="shrink-0 font-mono text-[10px] text-slate-500">{plot.id}</span>
-              <CommitInput label={`Expresión de ${plot.id}`} value={plot.expression} placeholder={surface ? 'sin(x)*cos(y)' : '2*x + 1'}
-                invalid={!valid} onCommit={(expression) => patch({ expression })} />
+              {curve
+                ? <span className="min-w-0 flex-1 truncate text-[10px] text-slate-400">Curva 3D (x(t), y(t), z(t))</span>
+                : <CommitInput label={`Expresión de ${plot.id}`} value={plot.expression} placeholder={surface ? 'sin(x)*cos(y)' : '2*x + 1'}
+                  invalid={!valid} onCommit={(expression) => patch({ expression })} />}
               <input type="color" className={colorInput} aria-label={`Color de ${plot.id}`} value={plot.color}
                 onChange={(event) => patch({ color: event.target.value })} />
               <button className="shrink-0 text-slate-400 hover:text-rose-300" title="Eliminar función" aria-label={`Eliminar ${plot.id}`}
                 onClick={() => {
                   set({ plots: (p.plots ?? []).filter((entry) => entry.id !== plot.id) });
                   removePlaneClips(object, `plot:${plot.id}`);
+                  for (const clip of store.getState().project.clips) {
+                    if (clip.type === 'projectCurve3d' && clip.targetId === object.id && clip.parameters.sourcePlotId === plot.id) actions.removeClip(clip.id);
+                  }
                 }}>
                 <Trash2 size={12} />
               </button>
             </div>
             {!valid && (
               <p className="text-[10px] text-rose-300">
-                Expresión no válida (usa {surface ? 'x, y' : 'x'}, + - * / ^, sin, cos, tan, sqrt, abs, ln, log, exp, pi, e).
+                Expresión no válida (usa {curve ? 't' : surface ? 'x, y' : 'x'}, + - * / ^, sin, cos, tan, sqrt, abs, ln, log, exp, pi, e).
               </p>
+            )}
+            {curve && (
+              <div className="grid grid-cols-3 gap-1">
+                {([['x(t)', 'xExpr'], ['y(t)', 'yExpr'], ['z(t)', 'zExpr']] as const).map(([label, key]) => (
+                  <Mini key={key} label={label}>
+                    <CommitInput label={`${label} de ${plot.id}`} value={plot[key] ?? ''} placeholder="sqrt(2)*cos(t)"
+                      invalid={!compileParametric(plot[key] ?? '')} onCommit={(text) => patch({ [key]: text })} />
+                  </Mini>
+                ))}
+              </div>
             )}
             <div className="grid grid-cols-3 gap-1">
               <Mini label={surface ? 'Grosor malla' : 'Grosor'}>
                 <NumberInput className={compact} ariaLabel={`Grosor de ${plot.id}`} value={plot.width} min={0.5} step={0.5} onChange={(width) => patch({ width })} />
               </Mini>
-              <Mini label="x desde">
-                <OptionalNumber label={`x inicial de ${plot.id}`} placeholder={String(p.xMin)} value={plot.xStart} onCommit={(xStart) => patch({ xStart })} />
-              </Mini>
-              <Mini label="x hasta">
-                <OptionalNumber label={`x final de ${plot.id}`} placeholder={String(p.xMax)} value={plot.xEnd} onCommit={(xEnd) => patch({ xEnd })} />
-              </Mini>
+              {curve ? (
+                <>
+                  <Mini label="t mín">
+                    <NumberInput className={compact} ariaLabel={`t mínimo de ${plot.id}`} value={plot.tMin ?? 0} step={0.5}
+                      onChange={(tMin) => patch({ tMin, tMax: (plot.tMax ?? 6.2832) > tMin ? plot.tMax : tMin + 1 })} />
+                  </Mini>
+                  <Mini label="t máx">
+                    <NumberInput className={compact} ariaLabel={`t máximo de ${plot.id}`} value={plot.tMax ?? 6.2832} step={0.5}
+                      onChange={(tMax) => patch({ tMax: tMax > (plot.tMin ?? 0) ? tMax : (plot.tMin ?? 0) + 0.001 })} />
+                  </Mini>
+                </>
+              ) : (
+                <>
+                  <Mini label="x desde">
+                    <OptionalNumber label={`x inicial de ${plot.id}`} placeholder={String(p.xMin)} value={plot.xStart} onCommit={(xStart) => patch({ xStart })} />
+                  </Mini>
+                  <Mini label="x hasta">
+                    <OptionalNumber label={`x final de ${plot.id}`} placeholder={String(p.xMax)} value={plot.xEnd} onCommit={(xEnd) => patch({ xEnd })} />
+                  </Mini>
+                </>
+              )}
             </div>
             {!surface && <div className="grid grid-cols-[1fr_auto_3.5rem] items-end gap-1">
               <Mini label="Estilo de trazo">
@@ -999,6 +1051,22 @@ function PlaneInspector() {
               <button className={`${btn} flex-1`} title="Cambiar Color permanente de esta gráfica (edítalo en la línea de tiempo)"
                 onClick={() => addPlaneClip(object, `plot:${plot.id}`, 'colorChange', 1)}>Color</button>
             </div>
+            {curve && (
+              <div className="grid grid-cols-[auto_1fr] gap-1" role="group" aria-label={`Proyectar ${plot.id}`}>
+                <select className={compact} aria-label={`Plano de proyección de ${plot.id}`} value={target}
+                  onChange={(event) => setProjectionTarget({ ...projectionTarget, [plot.id]: event.target.value as ProjectionPlaneId })}>
+                  {PROJECTION_PLANES.map((plane) => <option key={plane.id} value={plane.id}>{plane.label}</option>)}
+                </select>
+                <button className={btn} disabled={!valid}
+                  title="Crea en el cabezal la copia proyectada y su clip de traslado (smooth) hacia el plano elegido; la curva original queda en su altura 3D"
+                  onClick={() => actions.addClip({
+                    targetId: object.id, type: 'projectCurve3d', start: Math.round(store.getState().ui.time * 100) / 100, duration: 2.5,
+                    parameters: { sourcePlotId: plot.id, targetPlane: target, showGuides: true }, sound: null,
+                  })}>
+                  Proyectar al Plano {target.toUpperCase()}
+                </button>
+              </div>
+            )}
             <PlaneExitButtons object={object} subElementId={`plot:${plot.id}`} />
           </div>
         );

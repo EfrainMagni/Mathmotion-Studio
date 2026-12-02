@@ -1,6 +1,6 @@
 import {
-  DEFAULT_GUIDE_WIDTH, DEFAULT_PLANE, PLANE_3D_DEFAULTS, PLANE_STROKE_LIMITS, clampTilt, clampYaw, planeIs3D,
-  type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type PlaneView,
+  DEFAULT_GUIDE_WIDTH, DEFAULT_PLANE, PARAMETRIC_3D_DEFAULTS, PLANE_3D_DEFAULTS, PLANE_STROKE_LIMITS, clampTilt, clampYaw, planeIs3D,
+  type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type PlaneProjection, type PlaneView,
 } from '../types';
 
 /** Límite de líneas por dirección (cuadrícula principal + subcuadrícula): protege el DOM de rangos absurdos. */
@@ -136,8 +136,9 @@ function normalizePlots(input: unknown): PlanePlot[] {
     const id = uniqueId(item.id, 'f', taken);
     taken.add(id);
     out.push({
-      id, kind: item.kind === 'z_of_xy' ? 'z_of_xy' : undefined,
+      id, kind: item.kind === 'z_of_xy' || item.kind === 'parametric_3d' ? item.kind : undefined,
       expression: typeof item.expression === 'string' ? item.expression.slice(0, 200) : '',
+      ...(item.kind === 'parametric_3d' ? parametricFields(item) : {}),
       color: hexOr(item.color, PLOT_COLORS[0]), width: clamp(finite(item.width, 3), 0.5, 40),
       xStart: optionalNumber(item.xStart), xEnd: optionalNumber(item.xEnd),
       strokeDash: dashOf(item.strokeDash) === 'solid' ? undefined : dashOf(item.strokeDash),
@@ -148,6 +149,17 @@ function normalizePlots(input: unknown): PlanePlot[] {
     });
   }
   return out;
+}
+
+/** Campos de una curva `parametric_3d`: expresiones (por defecto la circunferencia `z = 2`) e intervalo `[tMin, tMax]` con `tMax > tMin`. */
+function parametricFields(item: Record<string, unknown>): Pick<PlanePlot, 'xExpr' | 'yExpr' | 'zExpr' | 'tMin' | 'tMax'> {
+  const text = (value: unknown, fallback: string) => (typeof value === 'string' ? value.slice(0, 200) : fallback);
+  const tMin = finite(item.tMin, PARAMETRIC_3D_DEFAULTS.tMin);
+  const tMax = finite(item.tMax, PARAMETRIC_3D_DEFAULTS.tMax);
+  return {
+    xExpr: text(item.xExpr, PARAMETRIC_3D_DEFAULTS.xExpr), yExpr: text(item.yExpr, PARAMETRIC_3D_DEFAULTS.yExpr), zExpr: text(item.zExpr, PARAMETRIC_3D_DEFAULTS.zExpr),
+    tMin, tMax: tMax > tMin ? tMax : tMin + 1,
+  };
 }
 
 function normalizePoints(input: unknown): PlanePoint[] {
@@ -192,6 +204,23 @@ export function newSurface(plane: PlaneGeometry): PlanePlot {
   return { id: nextId(plots, 'f'), kind: 'z_of_xy', expression: 'sin(x)*cos(y)', color: '#58C4DD', width: 1, visible: true };
 }
 
+/** Curva paramétrica 3D nueva: circunferencia de radio √2 a la altura `z = 2` (intersección de un cilindro y un plano). */
+export function newCurve3d(plane: PlaneGeometry): PlanePlot {
+  const plots = plane.plots ?? [];
+  return {
+    id: nextId(plots, 'f'), kind: 'parametric_3d', expression: '', color: '#FFFF00', width: 3, visible: true,
+    xExpr: PARAMETRIC_3D_DEFAULTS.xExpr, yExpr: PARAMETRIC_3D_DEFAULTS.yExpr, zExpr: PARAMETRIC_3D_DEFAULTS.zExpr,
+    tMin: PARAMETRIC_3D_DEFAULTS.tMin, tMax: PARAMETRIC_3D_DEFAULTS.tMax,
+  };
+}
+
+/** Ejemplos rápidos de curvas 3D para el inspector. */
+export const CURVE3D_EXAMPLES: readonly { id: string; label: string; xExpr: string; yExpr: string; zExpr: string; tMin: number; tMax: number }[] = [
+  { id: 'circle', label: 'Circunferencia intersección z=2', xExpr: 'sqrt(2)*cos(t)', yExpr: 'sqrt(2)*sin(t)', zExpr: '2', tMin: 0, tMax: 6.2832 },
+  { id: 'helix', label: 'Hélice 3D', xExpr: 'cos(t)', yExpr: 'sin(t)', zExpr: 't/4', tMin: 0, tMax: 18.8496 },
+  { id: 'parabola', label: 'Corte parabólico', xExpr: 't', yExpr: '1', zExpr: 't^2', tMin: -2, tMax: 2 },
+];
+
 /** Punto nuevo en el origen (o en el centro del rango si el origen queda fuera). */
 export function newPoint(plane: PlaneGeometry): PlanePoint {
   const p = normalizePlane(plane);
@@ -209,6 +238,7 @@ type Ast =
   | { t: 'const'; name: 'pi' | 'e' }
   | { t: 'x' }
   | { t: 'y' }
+  | { t: 'param' }
   | { t: 'neg'; a: Ast }
   | { t: 'bin'; op: '+' | '-' | '*' | '/' | '^'; a: Ast; b: Ast }
   | { t: 'fn'; name: FnName; a: Ast };
@@ -221,7 +251,7 @@ const FUNCTIONS: Record<FnName, (value: number) => number> = {
 const PYTHON_FN: Record<FnName, string> = {
   sin: 'np.sin', cos: 'np.cos', tan: 'np.tan', sqrt: 'np.sqrt', abs: 'np.abs', ln: 'np.log', log: 'np.log10', exp: 'np.exp',
 };
-const KNOWN_NAMES = ['sqrt', 'sin', 'cos', 'tan', 'abs', 'exp', 'log', 'ln', 'pi', '\u03c0', 'e', 'x', 'y'];
+const KNOWN_NAMES = ['sqrt', 'sin', 'cos', 'tan', 'abs', 'exp', 'log', 'ln', 'pi', '\u03c0', 'e', 'x', 'y', 't'];
 const MAX_EXPRESSION = 200;
 const MAX_DEPTH = 60;
 
@@ -260,10 +290,10 @@ function tokenize(source: string): Token[] | null {
 }
 
 /**
- * Analiza `expression` (variable `x`; con `withY`, también `y`); `null` si no es válida. Admite multiplicación
- * implícita (`2x`, `3(x+1)`, `x sin(x)`, `xy`). Sin `withY`, una `y` no es válida (como en `y = f(x)`).
+ * Analiza `expression` (modo `x`: variable `x`; `xy`: también `y`; `t`: solo el parámetro `t`); `null` si no es válida.
+ * Admite multiplicación implícita (`2x`, `3(x+1)`, `x sin(x)`, `xy`). Fuera del modo `xy`, una `y` no es válida.
  */
-function parseExpression(expression: string, withY = false): Ast | null {
+function parseExpression(expression: string, mode: 'x' | 'xy' | 't' = 'x'): Ast | null {
   if (!expression.trim() || expression.length > MAX_EXPRESSION) return null;
   const tokens = tokenize(expression);
   if (!tokens?.length) return null;
@@ -317,8 +347,9 @@ function parseExpression(expression: string, withY = false): Ast | null {
       return inner;
     }
     if (token.k === 'id') {
-      if (token.v === 'x') return { t: 'x' };
-      if (token.v === 'y' && withY) return { t: 'y' };
+      if (token.v === 'x' && mode !== 't') return { t: 'x' };
+      if (token.v === 'y' && mode === 'xy') return { t: 'y' };
+      if (token.v === 't' && mode === 't') return { t: 'param' };
       if (token.v === 'pi' || token.v === 'e') return { t: 'const', name: token.v };
       if (token.v in FUNCTIONS) {
         if (!isOp(tokens[pos++], '(')) fail();
@@ -344,6 +375,7 @@ function evaluate(ast: Ast, x: number, y = 0): number {
     case 'const': return ast.name === 'pi' ? Math.PI : Math.E;
     case 'x': return x;
     case 'y': return y;
+    case 'param': return x;
     case 'neg': return -evaluate(ast.a, x, y);
     case 'fn': return FUNCTIONS[ast.name](evaluate(ast.a, x, y));
     case 'bin': {
@@ -362,7 +394,7 @@ export function compileExpression(expression: string): ((x: number) => number) |
 
 /** Función JavaScript de `(x, y)` para una superficie `z = f(x, y)`, o `null` si no es válida. Sin `eval`. */
 export function compileExpression2(expression: string): ((x: number, y: number) => number) | null {
-  const ast = parseExpression(expression, true);
+  const ast = parseExpression(expression, 'xy');
   return ast ? (x, y) => evaluate(ast, x, y) : null;
 }
 
@@ -372,6 +404,7 @@ function toPython(ast: Ast): string {
     case 'const': return ast.name === 'pi' ? 'np.pi' : 'np.e';
     case 'x': return 'x';
     case 'y': return 'y';
+    case 'param': return 't';
     case 'neg': return `(-${toPython(ast.a)})`;
     case 'fn': return `${PYTHON_FN[ast.name]}(${toPython(ast.a)})`;
     case 'bin': return `(${toPython(ast.a)} ${ast.op === '^' ? '**' : ast.op} ${toPython(ast.b)})`;
@@ -384,9 +417,24 @@ export function expressionToPython(expression: string): string | null {
   return ast ? toPython(ast) : null;
 }
 
+/** Función JavaScript de `t` para una expresión paramétrica (variable `t`, constantes `pi` y `e`), o `null`. Sin `eval`. */
+export function compileParametric(expression: string): ((t: number) => number) | null {
+  const ast = parseExpression(expression, 't');
+  return ast ? (t) => evaluate(ast, t) : null;
+}
+
+/** Cuerpos NumPy (variable `t`) de `x(t)`, `y(t)` y `z(t)` de una curva `parametric_3d`, o `null` si alguna no es válida. */
+export function parametricToPython(plot: Pick<PlanePlot, 'xExpr' | 'yExpr' | 'zExpr'>): { x: string; y: string; z: string } | null {
+  const [x, y, z] = [plot.xExpr, plot.yExpr, plot.zExpr].map((source) => {
+    const ast = parseExpression(source ?? '', 't');
+    return ast ? toPython(ast) : null;
+  });
+  return x && y && z ? { x, y, z } : null;
+}
+
 /** Cuerpo de `lambda x, y: ...` (NumPy) de una superficie `z = f(x, y)`, o `null` si no es válida. */
 export function expressionToPython2(expression: string): string | null {
-  const ast = parseExpression(expression, true);
+  const ast = parseExpression(expression, 'xy');
   return ast ? toPython(ast) : null;
 }
 
@@ -443,7 +491,7 @@ function stealthTip(x: number, y: number, theta: number, length: number, halfWid
  * Capas: subcuadrícula → cuadrícula → ejes (con ticks y puntas) → números y etiquetas.
  * Cada grupo lleva `data-mm-phase` (`grid` | `axis` | `label`) para el reveal escalonado de `Create`.
  */
-function planeSvg2D(p: PlaneGeometry): string {
+function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = []): string {
   const W = p.width;
   const H = p.height;
   const sx = (x: number) => ((x - p.xMin) * W) / (p.xMax - p.xMin);
@@ -537,6 +585,12 @@ function planeSvg2D(p: PlaneGeometry): string {
       if (surface) surfacePaths.push(surface);
       continue;
     }
+    if (plot.kind === 'parametric_3d') {
+      // Curva (x(t), y(t), z(t)) vista desde arriba (cenital): su sombra sobre el plano XY.
+      const curve = plot.visible ? curve3dGroup(plot, makeProjector(p, 0, 0)) : '';
+      if (curve) plotPaths.push(curve);
+      continue;
+    }
     const fn = plot.visible ? compileExpression(plot.expression) : null;
     const a = clamp(plot.xStart ?? p.xMin, p.xMin, p.xMax);
     const b = clamp(plot.xEnd ?? p.xMax, p.xMin, p.xMax);
@@ -597,11 +651,12 @@ function planeSvg2D(p: PlaneGeometry): string {
 
   const group = (phase: string, layer: string, items: string[], extra = '') =>
     items.length ? `<g data-mm-phase="${phase}" data-mm-layer="${layer}"${extra}>${items.join('')}</g>` : '';
+  const projected = projectionsSvg(p, makeProjector(p, 0, 0), projections);
   const clip = plotPaths.length ? `<defs><clipPath id="plane-clip" clipPathUnits="userSpaceOnUse"><rect x="0" y="0" width="${f(W)}" height="${f(H)}"/></clipPath></defs>` : '';
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
     + clip + group('grid', 'subGrid', sub) + group('grid', 'grid', main) + group('plot', 'surfaces', surfacePaths)
     + group('axis', 'axes', axis) + group('label', 'labels', labels)
-    + group('plot', 'plots', plotPaths, ' clip-path="url(#plane-clip)"') + group('point', 'points', pointItems)
+    + group('plot', 'plots', plotPaths, ' clip-path="url(#plane-clip)"') + group('plot', 'projections', projected) + group('point', 'points', pointItems)
     + '</svg>';
 }
 
@@ -768,6 +823,95 @@ function surfaceSvg(plot: PlanePlot, p: PlaneGeometry, proj: PlaneProjector): st
   return `<g data-mm-sub="plot:${plot.id}">${polygons.join('')}</g>`;
 }
 
+// ------------------------------------------------------------------ curvas paramétricas 3D y su proyección
+
+/** Puntos de muestreo de una curva paramétrica 3D en `[tMin, tMax]`. */
+const CURVE3D_SAMPLES = 160;
+interface Vec3 { x: number; y: number; z: number }
+
+/** Vértices `(x(t), y(t), z(t))` de una curva `parametric_3d` (unidades de datos), o `null` si una expresión no es válida. */
+export function curve3dSamples(plot: Pick<PlanePlot, 'xExpr' | 'yExpr' | 'zExpr' | 'tMin' | 'tMax'>): Vec3[] | null {
+  const fx = compileParametric(plot.xExpr ?? '');
+  const fy = compileParametric(plot.yExpr ?? '');
+  const fz = compileParametric(plot.zExpr ?? '');
+  const tMin = plot.tMin ?? PARAMETRIC_3D_DEFAULTS.tMin;
+  const tMax = plot.tMax ?? PARAMETRIC_3D_DEFAULTS.tMax;
+  if (!fx || !fy || !fz || !(tMax > tMin)) return null;
+  return Array.from({ length: CURVE3D_SAMPLES }, (_, i) => {
+    const t = tMin + ((tMax - tMin) * i) / (CURVE3D_SAMPLES - 1);
+    return { x: fx(t), y: fy(t), z: fz(t) };
+  });
+}
+
+/** Trazo `d` por los puntos proyectados; los vértices no finitos cortan la curva. */
+function curvePath(points: readonly (Projected | null)[]): string {
+  let d = '';
+  let connected = false;
+  for (const q of points) {
+    if (!q || !Number.isFinite(q.x) || !Number.isFinite(q.y)) { connected = false; continue; }
+    d += `${connected ? 'L' : 'M'}${f(q.x)} ${f(q.y)}`;
+    connected = true;
+  }
+  return d;
+}
+
+/** Halo (opcional) + trazo de una curva con el color, grosor y estilo de la gráfica. */
+function curveStroke(plot: PlanePlot, d: string): string {
+  const outline = plot.outlineWidth && plot.outlineWidth > 0
+    ? `<path data-mm-outline="" d="${d}" fill="none" stroke="${plot.outlineColor ?? '#000000'}" stroke-width="${f(plot.width + 2 * plot.outlineWidth)}" stroke-linejoin="round"${dashAttrs(plot.strokeDash, plot.width)}/>`
+    : '';
+  return `${outline}<path d="${d}" fill="none" stroke="${plot.color}" stroke-width="${plot.width}" stroke-linejoin="round"${dashAttrs(plot.strokeDash, plot.width)}/>`;
+}
+
+/** Curva `parametric_3d` proyectada con `project3D` (vía el proyector del plano) en su grupo animable `plot:<id>`. */
+function curve3dGroup(plot: PlanePlot, proj: PlaneProjector): string {
+  const samples = curve3dSamples(plot);
+  if (!samples || plot.width <= 0) return '';
+  const d = curvePath(samples.map((s) => (Number.isFinite(s.x + s.y + s.z) ? proj.at(s.x, s.y, s.z) : null)));
+  return d ? `<g data-mm-sub="plot:${plot.id}">${curveStroke(plot, d)}</g>` : '';
+}
+
+/** Cada cuántos vértices se dibuja una línea guía entre la curva original y su proyección. */
+const PROJECTION_GUIDE_EVERY = 8;
+
+/**
+ * Copias proyectadas de curvas 3D: cada vértice `(x, y, z)` viaja en línea recta hacia su sombra ortogonal sobre `XY`
+ * (`z = z0`), `XZ` (`y = ay0`) o `YZ` (`x = ax0`) con el progreso `k` (0 → 1); con `k = 1` la copia queda sobre el plano.
+ */
+function projectionsSvg(p: PlaneGeometry, proj: PlaneProjector, projections: readonly PlaneProjection[]): string[] {
+  const { zMin, zMax } = zAxisOf(p);
+  const z0 = clamp(0, zMin, zMax);
+  const ax0 = clamp(0, p.xMin, p.xMax);
+  const ay0 = clamp(0, p.yMin, p.yMax);
+  const out: string[] = [];
+  for (const projection of projections) {
+    const plot = p.plots?.find((entry) => entry.id === projection.plotId);
+    if (!plot || plot.kind !== 'parametric_3d' || !plot.visible || plot.width <= 0) continue;
+    const samples = curve3dSamples(plot);
+    if (!samples) continue;
+    const { k, plane } = projection;
+    const moved = samples.map((s): Vec3 => {
+      const land = plane === 'xy' ? { x: s.x, y: s.y, z: z0 } : plane === 'xz' ? { x: s.x, y: ay0, z: s.z } : { x: ax0, y: s.y, z: s.z };
+      return { x: s.x + (land.x - s.x) * k, y: s.y + (land.y - s.y) * k, z: s.z + (land.z - s.z) * k };
+    });
+    const at = (s: Vec3) => (Number.isFinite(s.x + s.y + s.z) ? proj.at(s.x, s.y, s.z) : null);
+    const d = curvePath(moved.map(at));
+    if (!d) continue;
+    const guides: string[] = [];
+    if (projection.guides) {
+      for (let i = 0; i < samples.length; i += PROJECTION_GUIDE_EVERY) {
+        const a = at(samples[i]);
+        const b = at(moved[i]);
+        if (a && b && Math.hypot(a.x - b.x, a.y - b.y) > 1e-6) {
+          guides.push(`<line x1="${f(a.x)}" y1="${f(a.y)}" x2="${f(b.x)}" y2="${f(b.y)}" stroke="${plot.color}" stroke-width="1" stroke-opacity="0.5" fill="none"${dashAttrs('dotted', 1)}/>`);
+        }
+      }
+    }
+    out.push(`<g data-mm-projection="${projection.id}">${guides.join('')}${curveStroke(plot, d)}</g>`);
+  }
+  return out;
+}
+
 const svgLine = (x1: number, y1: number, x2: number, y2: number, color: string, width: number, opacity: number, cap = 'butt') =>
   `<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}" stroke="${color}" stroke-width="${width}" stroke-opacity="${opacity}" stroke-linecap="${cap}" fill="none"/>`;
 const svgText = (x: number, y: number, anchor: string, size: number, color: string, content: string, italic = false, opacity = 1) =>
@@ -781,7 +925,7 @@ const phaseGroup = (phase: string, layer: string, items: string[], extra = '') =
  * Mismas fases (`data-mm-phase`) y sub-elementos (`data-mm-sub`) que el plano 2D: `Create` y los clips por gráfica
  * y punto funcionan igual.
  */
-function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
+function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: readonly PlaneProjection[] = []): string {
   const W = p.width;
   const H = p.height;
   const proj = makeProjector(p, tilt, yaw);
@@ -949,6 +1093,11 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
       if (surface) surfacePaths.push(surface);
       continue;
     }
+    if (plot.kind === 'parametric_3d') {
+      const curve = curve3dGroup(plot, proj);
+      if (curve) plotPaths.push(curve);
+      continue;
+    }
     const fn = compileExpression(plot.expression);
     const a = clamp(plot.xStart ?? p.xMin, p.xMin, p.xMax);
     const b = clamp(plot.xEnd ?? p.xMax, p.xMin, p.xMax);
@@ -1027,7 +1176,8 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
     + phaseGroup('grid', 'subGrid', sub) + phaseGroup('grid', 'grid', main) + phaseGroup('plot', 'surfaces', surfacePaths)
-    + phaseGroup('axis', 'axes', axis) + phaseGroup('label', 'labels', labels) + phaseGroup('plot', 'plots', plotPaths) + phaseGroup('point', 'points', pointItems)
+    + phaseGroup('axis', 'axes', axis) + phaseGroup('label', 'labels', labels) + phaseGroup('plot', 'plots', plotPaths)
+    + phaseGroup('plot', 'projections', projectionsSvg(p, proj, projections)) + phaseGroup('point', 'points', pointItems)
     + '</svg>';
 }
 
@@ -1036,9 +1186,9 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
  * `view` fija la cámara (inclinación φ y rotación θ, en grados); por defecto, la propia del plano. A 0°/0° se
  * dibuja el plano 2D de siempre (idéntico a versiones anteriores); con inclinación o giro, la escena 3D proyectada.
  */
-export function planeSvg(plane: PlaneGeometry, view?: PlaneView): string {
+export function planeSvg(plane: PlaneGeometry, view?: PlaneView, projections: readonly PlaneProjection[] = []): string {
   const p = normalizePlane(plane);
   const tilt = clampTilt(view?.tilt ?? p.tiltAngle ?? 0);
   const yaw = clampYaw(view?.yaw ?? p.yawAngle ?? 0);
-  return tilt === 0 && yaw === 0 ? planeSvg2D(p) : planeSvg3D(p, tilt, yaw);
+  return tilt === 0 && yaw === 0 ? planeSvg2D(p, projections) : planeSvg3D(p, tilt, yaw, projections);
 }
