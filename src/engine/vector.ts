@@ -317,6 +317,20 @@ export function translateNodes(nodes: PathNode[], dx: number, dy: number): PathN
   return nodes.map((node) => ({ ...node, x: node.x + dx, y: node.y + dy, in: t(node.in), out: t(node.out) }));
 }
 
+/**
+ * Escala la geometría local de un vector (vértices, extremos de línea, nodos y manejadores Bézier) por `sx`/`sy`
+ * respecto del origen de su caja. El grosor de trazo no se toca, de modo que sigue limpio y uniforme, y los
+ * vértices siguen siendo editables con Selección Directa. Quien lo llame debe escalar `bw`/`bh` con los mismos factores.
+ */
+export function scaleVector(vector: VectorGeometry, sx: number, sy: number): VectorGeometry {
+  const p = (v: Vertex): Vertex => ({ x: v.x * sx, y: v.y * sy });
+  const scaled: VectorGeometry = { ...vector };
+  if (vector.vertices) scaled.vertices = vector.vertices.map(p);
+  if (vector.endpoints) scaled.endpoints = [p(vector.endpoints[0]), p(vector.endpoints[1])];
+  if (vector.nodes) scaled.nodes = vector.nodes.map((node) => ({ ...node, x: node.x * sx, y: node.y * sy, in: node.in && p(node.in), out: node.out && p(node.out) }));
+  return scaled;
+}
+
 /** Caja de nodos y manejadores (los manejadores contienen siempre la curva cúbica). */
 export function nodesBounds(nodes: PathNode[]) {
   const all = nodes.flatMap((node) => [node, node.in, node.out].filter((v): v is Vertex => !!v));

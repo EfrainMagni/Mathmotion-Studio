@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
-import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, ChevronRight, Copy, Italic, PenTool, Radio, RotateCw, Sparkles, MoveRight, Maximize, Minimize2, EyeOff, Trash2, Shapes, X, Bookmark, Pencil, Plus } from 'lucide-react';
-import { GROUP_STAGGER_MAX, actions, defaultClipParams, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
+import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, ChevronRight, Copy, Italic, PenTool, Radio, RotateCw, Sparkles, MoveRight, Maximize, Minimize2, EyeOff, Trash2, Shapes, X, Bookmark, Pencil, Plus, Link, Unlink } from 'lucide-react';
+import { GROUP_STAGGER_MAX, MIN_SCALED_SIZE, actions, defaultClipParams, isScalable, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
   PROJECTION_PLANES, SHIFT3D_LIMIT, type ProjectionPlaneId,
@@ -581,6 +581,38 @@ function AlignBar() {
   );
 }
 
+/**
+ * Ancho y alto (px del escenario: caja × escala) de vectores y planos, con candado para vincular la proporción.
+ * Cambia la geometría respecto del centro, igual que los tiradores del lienzo, sin tocar el grosor del trazo.
+ */
+function SizeFields({ obj }: { obj: Obj2D }) {
+  const [linked, setLinked] = useState(true);
+  const width = obj.bw * obj.scale;
+  const height = obj.bh * obj.scale;
+  const apply = (fx: number, fy: number) => actions.scaleObjects([obj], { x: obj.x, y: obj.y }, fx, fy);
+  const setWidth = (v: number) => {
+    if (!(v > 0) || !(width > 0)) return;
+    const f = v / width;
+    apply(f, linked ? f : 1);
+  };
+  const setHeight = (v: number) => {
+    if (!(v > 0) || !(height > 0)) return;
+    const f = v / height;
+    apply(linked ? f : 1, f);
+  };
+  const round = (v: number) => Math.round(v * 10) / 10;
+  return (
+    <Field label="Tamaño (px)">
+      <NumberInput className={`${input} w-16`} value={round(width)} min={MIN_SCALED_SIZE} step={1} onChange={setWidth} ariaLabel="Ancho" />
+      <button type="button" className={`${btn} px-1.5`} onClick={() => setLinked((v) => !v)} aria-pressed={linked}
+        aria-label={linked ? 'Desvincular proporción' : 'Vincular proporción'} title={linked ? 'Proporción vinculada' : 'Proporción libre'}>
+        {linked ? <Link size={12} /> : <Unlink size={12} />}
+      </button>
+      <NumberInput className={`${input} w-16`} value={round(height)} min={MIN_SCALED_SIZE} step={1} onChange={setHeight} ariaLabel="Alto" />
+    </Field>
+  );
+}
+
 function Inspector() {
   const selection = useStore((s) => s.ui.selection);
   const project = useStore((s) => s.project);
@@ -667,6 +699,8 @@ function Inspector() {
             onChange={(e) => setScale(parseFloat(e.target.value))} />
           <NumberInput className={`${input} w-20`} value={scale} min={SCALE_MIN} max={SCALE_MAX} step={SCALE_STEP} onChange={setScale} ariaLabel="Escala" />
         </Field>
+
+        {info.isRoot && multiCount <= 1 && isScalable(obj) && <SizeFields obj={obj} />}
 
         {info.isRoot && (
           <Field label="Rotación (°)">
