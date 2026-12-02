@@ -34,6 +34,8 @@ Elige una herramienta en **Dibujo vectorial** y arrastra sobre el lienzo. Manté
 
 Usa V (Selección), A (Selección Directa), P (Pluma), \\ (Línea, también con AltGr), G (plano cartesiano), Ctrl+Z para deshacer, Ctrl+Y o Ctrl+Mayús+Z para rehacer, Ctrl+D para duplicar y Supr para eliminar. Las herramientas de dibujo responden aunque el panel izquierdo esté oculto. Espacio reproduce o pausa (mantenerlo no la alterna en cada repetición). Las flechas mueven la selección 1 píxel lógico o 10 con Mayús. Sin un objeto seleccionado, izquierda y derecha recorren fotogramas. En macOS también funciona ⌘ para los atajos con Ctrl.
 
+El botón **Tabla** (panel de dibujo) inserta una tabla matemática estilo Manim (`MathTable`): texto o LaTeX por celda, filas y columnas editables en el Inspector (también pegando desde Excel/CSV), animación `Create` (rejilla + celdas en cascada), guardado en `.mathmotion`, vídeo `.mp4` y exportación a Python Manim.
+
 **Exportar código Manim (.py)** muestra el script, permite copiarlo y descarga `escena.py`. Ejecútalo con Manim Community. Las fórmulas requieren una instalación de LaTeX.
 
 ```bash

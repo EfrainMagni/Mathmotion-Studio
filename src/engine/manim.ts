@@ -3,6 +3,7 @@ import {
   sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type PlanePlot, type Project, type SceneObject,
 } from '../types';
 import { svgWithVertices } from './vertices';
+import { cellTex } from './mathTable';
 import { dashPattern, expressionToPython, expressionToPython2, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, zAxisOf } from './cartesianPlane';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
@@ -469,8 +470,91 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
   return commands;
 }
 
+/** Opacidad (0–1) de un `rgba(...)`; 1 para cualquier otro color. */
+function cssAlpha(value: string | undefined) {
+  const match = value?.match(/^rgba\(.*,\s*([\d.]+)\s*\)$/i);
+  const alpha = match ? parseFloat(match[1]) : 1;
+  return Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : 1;
+}
+
+const TEXT_ESCAPES: Record<string, string> = {
+  '\\': '\\textbackslash{}', '{': '\\{', '}': '\\}', '$': '\\$', '&': '\\&', '#': '\\#', '%': '\\%', '_': '\\_', '^': '\\^{}', '~': '\\~{}',
+};
+
+/** Contenido de una celda como cadena TeX (texto plano → `\text{…}`; vacía → `\phantom{0}`). */
+function cellTexCode(cell: NonNullable<Obj2D['tableData']>['cells'][number][number]) {
+  const tex = cellTex(cell);
+  if (tex) return tex;
+  const text = cell.value.trim();
+  if (!text) return '\\phantom{0}';
+  return `\\text{${text.replace(/[\\{}$&#%_^~]/g, (char) => TEXT_ESCAPES[char])}}`;
+}
+
+/**
+ * Tabla matemática → `MathTable` de Manim: encabezados como `col_labels` / `row_labels`, colores y grosor de líneas,
+ * fondos con `add_highlighted_cell`. Las líneas internas «horizontales» y «clásica» ocultan las que sobran.
+ */
+function tableCode(object: Obj2D, style: NodeStyle, width: number, height: number) {
+  const t = object.tableData!;
+  const name = object.id;
+  const unit = FRAME_HEIGHT / height;
+  const px = object.scale * unit;
+  const fontSize = n(Math.max(4, t.fontSize * px * 100));
+  const hr = t.hasHeaderRow && t.rows > 1;
+  const hc = t.hasHeaderCol && t.cols > 1;
+  const r0 = hr ? 1 : 0;
+  const c0 = hc ? 1 : 0;
+  const text = cssColor(t.textColor) ?? '#F8FAFC';
+  const headerText = cssColor(t.headerTextColor) ?? text;
+  const tex = (r: number, c: number) => quoted(cellTexCode(t.cells[r][c]));
+  const label = (r: number, c: number) => `MathTex(${tex(r, c)}, color=${quoted(headerText)}, font_size=${fontSize})`;
+  const data = Array.from({ length: t.rows - r0 }, (_, i) => `[${Array.from({ length: t.cols - c0 }, (_, j) => tex(i + r0, j + c0)).join(', ')}]`);
+  const args = [
+    `[${data.join(', ')}]`,
+    hc ? `row_labels=[${Array.from({ length: t.rows - r0 }, (_, i) => label(i + r0, 0)).join(', ')}]` : '',
+    hr ? `col_labels=[${Array.from({ length: t.cols - c0 }, (_, j) => label(0, j + c0)).join(', ')}]` : '',
+    hr && hc ? `top_left_entry=${label(0, 0)}` : '',
+    `include_outer_lines=${t.outerBorder ? 'True' : 'False'}`,
+    `h_buff=${n(2 * t.cellPaddingX * px)}`, `v_buff=${n(2 * t.cellPaddingY * px)}`,
+    `line_config={"stroke_width": ${n(t.gridWidth)}, "stroke_color": ${quoted(cssColor(t.gridColor) ?? '#E2E8F0')}}`,
+    `element_to_mobject_config={"color": ${quoted(text)}, "font_size": ${fontSize}}`,
+  ].filter(Boolean);
+  const commands = [`${name} = MathTable(\n    ${args.join(',\n    ')},\n)`];
+  // Colores propios de celda (posiciones de Manim: base 1, con encabezados incluidos).
+  t.cells.forEach((row, r) => row.forEach((cell, c) => {
+    const color = cssColor(cell.textColor);
+    if (color) commands.push(`${name}.get_entries((${r + 1}, ${c + 1})).set_color(${quoted(color)})`);
+  }));
+  const highlight = (r: number, c: number, color: string | undefined, opacity: number) => {
+    if (color && opacity > 0) commands.push(`${name}.add_highlighted_cell((${r + 1}, ${c + 1}), color=${quoted(color)}, fill_opacity=${n(opacity)})`);
+  };
+  const headerBg = cssColor(t.headerBgColor);
+  const headerAlpha = cssAlpha(t.headerBgColor);
+  if (t.stripedRows) {
+    for (let r = r0; r < t.rows; r++) if ((r - r0) % 2 === 1) for (let c = 0; c < t.cols; c++) highlight(r, c, cssColor(t.gridColor), 0.07);
+  }
+  if (hr) for (let c = 0; c < t.cols; c++) highlight(0, c, headerBg, headerAlpha);
+  if (hc) for (let r = r0; r < t.rows; r++) highlight(r, 0, headerBg, headerAlpha);
+  t.cells.forEach((row, r) => row.forEach((cell, c) => highlight(r, c, cssColor(cell.bgColor), cssAlpha(cell.bgColor))));
+  if (t.innerLines !== 'all') {
+    // Con `include_outer_lines` el primer y el último trazo de cada grupo son los del marco.
+    const inner = (group: string) => `list(${name}.${group}())${t.outerBorder ? '[1:-1]' : ''}`;
+    const keep = (group: string, index: number | null) =>
+      `for _i, _line in enumerate(${inner(group)}): _line.set_stroke(opacity=${index === null ? '0' : `1 if _i == ${index} else 0`})`;
+    commands.push(keep('get_vertical_lines', t.innerLines === 'minimal' ? 0 : null));
+    if (t.innerLines === 'minimal') commands.push(keep('get_horizontal_lines', hr ? 0 : null));
+  }
+  const opacity = style.opacity ?? 1;
+  if (opacity !== 1) commands.push(`${name}.fade(${n(1 - opacity)})`);
+  commands.push(`if ${name}.width > 0: ${name}.scale_to_fit_width(${n(object.bw * px)})`);
+  if (object.rotation) commands.push(`${name}.rotate(${n(-object.rotation)} * DEGREES, axis=OUT)`);
+  commands.push(`${name}.move_to(${stagePoint(object, width, height)})`);
+  return commands;
+}
+
 function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>, threeD = false, clips: readonly Clip[] = []) {
   if (object.plane) return planeCode(object, style, width, height, ownGuides, threeD, clips);
+  if (object.tableData) return tableCode(object, style, width, height);
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
   const info = object.kind === 'formula' && object.tex && !object.vector ? texInfo(object) : null;
@@ -628,6 +712,7 @@ function animation(clip: Clip, object: SceneObject, width: number, height: numbe
       const write = (object.kind === 'formula' || object.vector?.tool === 'text');
       const lag = write && typeof params.lagRatio === 'number' && params.lagRatio >= 0 ? `, lag_ratio=${n(params.lagRatio)}` : '';
       if (object.plane) return `Create(${id}, lag_ratio=0.02, ${duration})`;
+      if (object.tableData) return `Create(${id}, lag_ratio=0.05, ${duration})`;
       return `${write ? 'Write' : 'Create'}(${id}${lag}, ${duration})`;
     }
     case 'appear': {
@@ -923,7 +1008,7 @@ function focusEvent(
 
 export function generateManim(project: Project): { script: string; notes: string[] } {
   const { w, h } = STAGE_SIZES[project.format];
-  const svg = project.objects.some((object) => !object.vector && !object.plane && (object.kind === 'svg' || !object.tex));
+  const svg = project.objects.some((object) => !object.vector && !object.plane && !object.tableData && (object.kind === 'svg' || !object.tex));
   // Planos en 3D (ThreeDAxes): la escena pasa a ser una ThreeDScene.
   const threeDIds = new Set(project.objects.filter((object) => planeNeeds3D(object, project.clips)).map((object) => object.id));
   const scene3d = threeDIds.size > 0;
@@ -1127,6 +1212,7 @@ export function generateManim(project: Project): { script: string; notes: string
     notes.add('Modo 3D: los objetos que no son planos se fijan al marco (add_fixed_in_frame_mobjects) y no giran con la cámara; las etiquetas de ejes y puntos giran con la escena.');
     if (project.objects.some((object) => threeDIds.has(object.id) && object.plane?.points?.some((entry) => entry.strokeWidth))) notes.add('Modo 3D: los puntos son Dot3D (esferas) y no tienen contorno.');
   }
+  if (project.objects.some((object) => object.tableData)) notes.add('Tablas: se exportan como MathTable (celdas en MathTex; el texto plano se envuelve en \\text{}). Los rellenos de encabezado, filas alternas y celdas usan add_highlighted_cell, y los tamaños y espaciados se aproximan a las unidades de Manim.');
   if (project.objects.some((object) => object.plane)) notes.add('Planos cartesianos: se exportan como NumberPlane; el tamaño de los números, los grosores y los guiones (DashedLine / DashedVMobject) se aproximan a las unidades de Manim.');
   if (svg) notes.add('Los SVG se incrustan. Manim interpreta sus estilos y filtros según su compatibilidad.');
   if (project.voice || project.clips.some((clip) => clip.sound)) notes.add('El audio queda fuera del script.');

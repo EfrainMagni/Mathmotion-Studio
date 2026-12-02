@@ -1092,6 +1092,51 @@ export const DEFAULT_PLANE: PlaneGeometry = {
   showNumbers: true, numberColor: '#E5E7EB', numberSize: 13, showOriginZero: false,
 };
 
+/** Celda de una tabla matemática (`MathTable`): texto plano o LaTeX. */
+export interface TableCell {
+  /** Texto de la celda (p. ej. `x`, `f(x)`, `\\frac{1}{2}`). */
+  value: string;
+  /** Si es `true` la celda se compone con MathJax; si no, es texto plano (`$…$` también activa LaTeX). */
+  isLatex: boolean;
+  textColor?: string;
+  bgColor?: string;
+  align?: 'left' | 'center' | 'right';
+}
+
+export type TableInnerLines = 'all' | 'horizontal' | 'minimal';
+
+/** Datos de un objeto `table` (tabla matemática estilo Manim / 3Blue1Brown). */
+export interface TableData {
+  rows: number;
+  cols: number;
+  cells: TableCell[][];
+  hasHeaderRow: boolean;
+  hasHeaderCol: boolean;
+  headerBgColor: string;
+  headerTextColor: string;
+  /** Color de texto de las celdas sin `textColor` propio. */
+  textColor: string;
+  stripedRows: boolean;
+  gridColor: string;
+  gridWidth: number;
+  outerBorder: boolean;
+  innerLines: TableInnerLines;
+  cellPaddingX: number;
+  cellPaddingY: number;
+  fontSize: number;
+  fontFamily: string;
+  cornerRadius: number;
+  /** Estiramiento de columnas / filas respecto de su tamaño natural (lo ajusta el escalado con los tiradores). */
+  stretchX: number;
+  stretchY: number;
+}
+
+export const TABLE_LIMITS = {
+  rows: { min: 1, max: 15 }, cols: { min: 1, max: 12 },
+  gridWidth: { min: 0, max: 12 }, padX: { min: 0, max: 200 }, padY: { min: 0, max: 200 },
+  fontSize: { min: 6, max: 200 }, cornerRadius: { min: 0, max: 60 }, stretch: { min: 0.2, max: 20 },
+} as const;
+
 /** Propiedades propias de un glifo de fórmula (clave: índice del glifo). */
 export interface GlyphStyle {
   color?: string;
@@ -1124,6 +1169,8 @@ export interface Obj2D {
   vector?: VectorGeometry;
   /** Plano cartesiano nativo (`cartesianPlane`): su SVG se genera siempre a partir de esta geometría. */
   plane?: PlaneGeometry;
+  /** Tabla matemática nativa (`MathTable`): su SVG se genera siempre a partir de estos datos. */
+  tableData?: TableData;
   /** SVG original o generado por MathJax, para reconstruir el objeto al abrir un archivo. */
   sourceSvg: string;
   /** Solo fórmulas: estilo por glifo (índice → propiedades). */
