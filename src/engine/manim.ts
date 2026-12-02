@@ -3,7 +3,7 @@ import {
   sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type PlanePlot, type Project, type SceneObject,
 } from '../types';
 import { svgWithVertices } from './vertices';
-import { dashPattern, expressionToPython, expressionToPython2, formatPlaneNumber, normalizePlane, parametricToPython, surfacePalette, zAxisOf } from './cartesianPlane';
+import { dashPattern, expressionToPython, expressionToPython2, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, zAxisOf } from './cartesianPlane';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
 
@@ -372,13 +372,19 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
     const to = Math.min(plot.xEnd ?? plane.xMax, plane.xMax);
     if (plot.kind === 'z_of_xy') {
       const body = expressionToPython2(plot.expression);
-      if (!body || !(to > from)) continue;
-      // Degradado de altura: versión oscura del color abajo, color base al medio y versión clara arriba.
-      const palette = surfacePalette(plot.color);
+      const r = resolveSurface(plot, plane);
+      if (!body || !(r.x1 > r.x0) || !(r.y1 > r.y0)) continue;
+      // Color: degradado de altura (`colorscale`), color sólido o tablero (`checkerboard_colors`).
+      const palette = surfacePalette(plot.color, plot.colorB);
+      const paint = r.colorMode === 'checkerboard'
+        ? `checkerboard_colors=[${color(plot.color)}, ${color(r.colorB)}],`
+        : r.colorMode === 'solid'
+          ? `checkerboard_colors=False, fill_color=${color(plot.color)},`
+          : `colorscale=[(${quoted(palette.low)}, ${n(zMin)}), (${quoted(palette.mid)}, ${n((zMin + zMax) / 2)}), (${quoted(palette.high)}, ${n(zMax)})], colorscale_axis=2,`;
       commands.push(
-        `${id} = ${axes}.plot_surface(lambda x, y: ${body}, u_range=[${n(from)}, ${n(to)}], v_range=[${n(plane.yMin)}, ${n(plane.yMax)}], resolution=(24, 24),`,
-        `    colorscale=[(${quoted(palette.low)}, ${n(zMin)}), (${quoted(palette.mid)}, ${n((zMin + zMax) / 2)}), (${quoted(palette.high)}, ${n(zMax)})], colorscale_axis=2,`,
-        `    fill_opacity=0.88, stroke_width=${n(Math.max(0, plot.width) * 0.5)}, stroke_color=${quoted(palette.mesh)})`,
+        `${id} = ${axes}.plot_surface(lambda x, y: ${body}, u_range=[${n(r.x0)}, ${n(r.x1)}], v_range=[${n(r.y0)}, ${n(r.y1)}], resolution=(${r.resolution}, ${r.resolution}),`,
+        `    ${paint}`,
+        `    fill_opacity=${n(r.opacity)}, stroke_width=${r.meshVisible ? n(r.meshWidth) : '0'}, stroke_color=${color(r.meshColor)}, stroke_opacity=${n(r.meshOpacity)})`,
         `${name}.add(${id})`,
       );
       continue;

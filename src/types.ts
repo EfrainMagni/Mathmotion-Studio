@@ -761,8 +761,35 @@ export interface PlanePlot {
   outlineColor?: string;
   /** Grosor extra del halo en px a cada lado de la curva (0 = sin halo). */
   outlineWidth?: number;
+  /**
+   * Solo `z_of_xy` (todos opcionales; los valores por defecto están en `SURFACE_DEFAULTS` y se acotan a `SURFACE_LIMITS`).
+   * `surfaceOpacity`: opacidad del relleno de las celdas. `meshVisible`/`meshColor`/`meshWidth`/`meshOpacity`: líneas de la malla.
+   * `resolution`: divisiones de la malla por eje. `colorMode`: degradado por altura, color sólido o tablero (`checkerboard_colors`).
+   * `colorB`: color secundario (extremo alto del degradado o segundo color del tablero).
+   * `xRange`/`yRange`: dominio propio de la superficie; sin definir se usa el rango general del plano.
+   */
+  surfaceOpacity?: number;
+  meshVisible?: boolean;
+  meshColor?: string;
+  meshWidth?: number;
+  meshOpacity?: number;
+  resolution?: number;
+  colorMode?: SurfaceColorMode;
+  colorB?: string;
+  xRange?: [number, number];
+  yRange?: [number, number];
   visible: boolean;
 }
+
+export type SurfaceColorMode = 'height-gradient' | 'solid' | 'checkerboard';
+export const SURFACE_COLOR_MODES: readonly SurfaceColorMode[] = ['height-gradient', 'solid', 'checkerboard'];
+export const SURFACE_DEFAULTS = {
+  surfaceOpacity: 0.65, meshVisible: true, meshColor: '#FFFFFF', meshWidth: 0.6, meshOpacity: 0.35, resolution: 18,
+  colorMode: 'height-gradient' as SurfaceColorMode,
+} as const;
+export const SURFACE_LIMITS = {
+  surfaceOpacity: { min: 0, max: 1 }, meshWidth: { min: 0.2, max: 3 }, meshOpacity: { min: 0, max: 1 }, resolution: { min: 6, max: 36 },
+} as const;
 
 /** Punto coordenado `(x, y)` dentro de un plano (estilo `Dot(plane.c2p(x, y))`). */
 export interface PlanePoint {

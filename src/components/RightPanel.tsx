@@ -4,14 +4,14 @@ import { GROUP_STAGGER_MAX, actions, defaultClipParams, selectedObjectIds, store
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
   PROJECTION_PLANES, type ProjectionPlaneId,
-  ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
+  ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
-  type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type TextAlign, type TextStyle,
+  type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TextAlign, type TextStyle,
 } from '../types';
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
-import { CURVE3D_EXAMPLES, compileExpression, compileExpression2, compileParametric, newCurve3d, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
+import { CURVE3D_EXAMPLES, resolveSurface, compileExpression, compileExpression2, compileParametric, newCurve3d, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
 import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
 import { Field, NumberInput, btn, btnPrimary, input } from './ui';
 
@@ -781,6 +781,112 @@ function removePlaneClips(object: Obj2D, subElementId: string) {
   }
 }
 
+const SURFACE_MODE_LABEL: Record<SurfaceColorMode, string> = {
+  'height-gradient': 'Degradado altura', solid: 'Color sólido', checkerboard: 'Tablero Manim',
+};
+
+/**
+ * Controles compactos de una superficie `z = f(x, y)`: apariencia, malla (wireframe) y dominio propio. Cada cambio pasa por
+ * `actions.editPlane` (reversible con Ctrl+Z); un arrastre de deslizador es una sola entrada de historial.
+ */
+function SurfaceControls({ plot, plane, patch }: {
+  plot: PlanePlot; plane: PlaneGeometry; patch: (change: Partial<PlanePlot>, group?: symbol) => void;
+}) {
+  const r = resolveSurface(plot, plane);
+  const drag = useRef<symbol | undefined>(undefined);
+  const eps = 0.001;
+  const slider = (label: string, value: number, min: number, max: number, step: number, apply: (v: number) => Partial<PlanePlot>, percent = false) => {
+    const shown = percent ? Math.round(value * 100) : value;
+    const [lo, hi] = percent ? [min * 100, max * 100] : [min, max];
+    const commit = (v: number) => apply(percent ? v / 100 : v);
+    return (
+      <Mini label={label}>
+        <div className="flex items-center gap-1">
+          <input type="range" className="min-w-0 flex-1 accent-accent" aria-label={`${label} de ${plot.id} (control deslizante)`}
+            min={lo} max={hi} step={percent ? 1 : step} value={shown}
+            onPointerDown={() => { drag.current = Symbol('surface-slider'); }} onPointerUp={() => { drag.current = undefined; }}
+            onChange={(event) => patch(commit(Number(event.target.value)), drag.current)} />
+          <NumberInput className={`${compact} w-12`} ariaLabel={`${label} de ${plot.id}`} value={shown} min={lo} max={hi}
+            step={percent ? 5 : step} onChange={(v) => patch(commit(Math.min(hi, Math.max(lo, v))))} />
+        </div>
+      </Mini>
+    );
+  };
+  // El dominio propio sustituye al antiguo xStart/xEnd de la superficie.
+  const setRange = (key: 'xRange' | 'yRange', range: [number, number]) =>
+    patch(key === 'xRange' ? { xRange: range, xStart: undefined, xEnd: undefined } : { yRange: range });
+  const domain = (label: string, key: 'xRange' | 'yRange', lo: number, hi: number) => (
+    <>
+      <Mini label={`${label} mín`}>
+        <NumberInput className={compact} ariaLabel={`${label} mínimo de ${plot.id}`} value={lo} step={0.5} max={hi - eps}
+          onChange={(v) => setRange(key, [v, hi])} />
+      </Mini>
+      <Mini label={`${label} máx`}>
+        <NumberInput className={compact} ariaLabel={`${label} máximo de ${plot.id}`} value={hi} step={0.5} min={lo + eps}
+          onChange={(v) => setRange(key, [lo, v])} />
+      </Mini>
+    </>
+  );
+  const customDomain = !!plot.xRange || !!plot.yRange || plot.xStart !== undefined || plot.xEnd !== undefined;
+  return (
+    <div className="space-y-1" role="group" aria-label={`Superficie ${plot.id}`}>
+      <div className={PLANE_HEADING}>Apariencia</div>
+      <div className="grid grid-cols-[1fr_auto_auto] items-end gap-1">
+        <Mini label="Modo de color">
+          <select className={compact} aria-label={`Modo de color de ${plot.id}`} value={r.colorMode}
+            onChange={(event) => patch({ colorMode: event.target.value as SurfaceColorMode })}>
+            {(Object.keys(SURFACE_MODE_LABEL) as SurfaceColorMode[]).map((mode) => <option key={mode} value={mode}>{SURFACE_MODE_LABEL[mode]}</option>)}
+          </select>
+        </Mini>
+        <Mini label="Color">
+          <input type="color" className={colorInput} aria-label={`Color principal de ${plot.id}`} value={plot.color}
+            onChange={(event) => patch({ color: event.target.value })} />
+        </Mini>
+        {r.colorMode !== 'solid' && (
+          <Mini label="Color 2">
+            <input type="color" className={colorInput} aria-label={`Color secundario de ${plot.id}`} value={r.colorB}
+              title={r.colorMode === 'checkerboard' ? 'Segundo color del tablero' : 'Color de la parte alta del degradado'}
+              onChange={(event) => patch({ colorB: event.target.value })} />
+          </Mini>
+        )}
+      </div>
+      {slider('Opacidad de superficie', r.opacity, SURFACE_LIMITS.surfaceOpacity.min, SURFACE_LIMITS.surfaceOpacity.max, 0.05, (v) => ({ surfaceOpacity: v }), true)}
+
+      <div className={PLANE_HEADING}>Malla (Wireframe)</div>
+      <Toggle label="Mostrar malla" checked={r.meshVisible} onChange={(meshVisible) => patch({ meshVisible })} />
+      {r.meshVisible && (
+        <>
+          <div className="grid grid-cols-[auto_1fr] items-end gap-1">
+            <Mini label="Color">
+              <input type="color" className={colorInput} aria-label={`Color de malla de ${plot.id}`} value={r.meshColor}
+                onChange={(event) => patch({ meshColor: event.target.value })} />
+            </Mini>
+            <Mini label="Grosor (px)">
+              <NumberInput className={compact} ariaLabel={`Grosor de malla de ${plot.id}`} value={r.meshWidth}
+                min={SURFACE_LIMITS.meshWidth.min} max={SURFACE_LIMITS.meshWidth.max} step={0.1}
+                onChange={(v) => patch({ meshWidth: Math.min(SURFACE_LIMITS.meshWidth.max, Math.max(SURFACE_LIMITS.meshWidth.min, v)) })} />
+            </Mini>
+          </div>
+          {slider('Opacidad de malla', r.meshOpacity, SURFACE_LIMITS.meshOpacity.min, SURFACE_LIMITS.meshOpacity.max, 0.05, (v) => ({ meshOpacity: v }), true)}
+        </>
+      )}
+      {slider('Resolución', r.resolution, SURFACE_LIMITS.resolution.min, SURFACE_LIMITS.resolution.max, 1, (v) => ({ resolution: Math.round(v) }))}
+
+      <div className={PLANE_HEADING}>Dominio propio (opcional)</div>
+      <div className="grid grid-cols-2 gap-1">
+        {domain('X', 'xRange', r.x0, r.x1)}
+        {domain('Y', 'yRange', r.y0, r.y1)}
+      </div>
+      {customDomain && (
+        <button className="text-[11px] text-accent-light underline" title="Vuelve al rango general del plano"
+          onClick={() => patch({ xRange: undefined, yRange: undefined, xStart: undefined, xEnd: undefined })}>
+          usar rango del plano
+        </button>
+      )}
+    </div>
+  );
+}
+
 const PLANE_HEADING = 'pt-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500';
 
 /** Selector compacto de estilo de trazo (continua / discontinua / punteada). */
@@ -936,8 +1042,8 @@ function PlaneInspector() {
       <Section title="2. Funciones y Curvas (y=f(x) / 3D)">
       <div className={PLANE_HEADING}>Funciones f(x) y superficies z = f(x, y)</div>
       {(p.plots ?? []).map((plot) => {
-        const patch = (change: Partial<PlanePlot>) =>
-          set({ plots: (p.plots ?? []).map((entry) => (entry.id === plot.id ? { ...entry, ...change } : entry)) });
+        const patch = (change: Partial<PlanePlot>, group?: symbol) =>
+          actions.editPlane(object, { plots: (p.plots ?? []).map((entry) => (entry.id === plot.id ? { ...entry, ...change } : entry)) }, group);
         const surface = plot.kind === 'z_of_xy';
         const curve = plot.kind === 'parametric_3d';
         const valid = curve
@@ -981,8 +1087,9 @@ function PlaneInspector() {
                 ))}
               </div>
             )}
+            {surface ? <SurfaceControls plot={plot} plane={p} patch={patch} /> : (
             <div className="grid grid-cols-3 gap-1">
-              <Mini label={surface ? 'Grosor malla' : 'Grosor'}>
+              <Mini label="Grosor">
                 <NumberInput className={compact} ariaLabel={`Grosor de ${plot.id}`} value={plot.width} min={0.5} step={0.5} onChange={(width) => patch({ width })} />
               </Mini>
               {curve ? (
@@ -1007,6 +1114,7 @@ function PlaneInspector() {
                 </>
               )}
             </div>
+            )}
             {!surface && <div className="grid grid-cols-[1fr_auto_3.5rem] items-end gap-1">
               <Mini label="Estilo de trazo">
                 <DashSelect label={`Estilo de trazo de ${plot.id}`} value={plot.strokeDash ?? 'solid'}
