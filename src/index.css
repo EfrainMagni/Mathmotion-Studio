@@ -22,8 +22,8 @@ body {
 .studio-left {
   position: relative;
   z-index: 30;
-  width: 44px;
-  flex: 0 0 44px;
+  width: 36px;
+  flex: 0 0 36px;
   min-height: 0;
   background: #1e1e1e;
   border-right: 1px solid #323232;
@@ -34,8 +34,8 @@ body {
   height: 100%;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
-  padding: 6px 0;
+  gap: 2px;
+  padding: 4px 0;
   overflow-y: auto;
   scrollbar-width: none;
 }
@@ -46,12 +46,14 @@ body {
 .studio-rail-modules {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  align-items: center;
+  gap: 2px;
 }
 
+/* Capas, SVG y Audio quedan anclados abajo; el resto de herramientas arriba. */
 .studio-rail-modules {
-  margin-top: 2px;
-  padding-top: 6px;
+  margin-top: auto;
+  padding-top: 4px;
   border-top: 1px solid #323232;
 }
 
@@ -66,6 +68,52 @@ body {
   color: #d4d4d4;
 }
 
+/* Familia de herramientas: botón de la herramienta activa + triángulo inferior derecho (submenú). */
+.studio-tool-group { position: relative; display: grid; width: 28px; height: 28px; flex: 0 0 28px; }
+.studio-tool-corner {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: grid;
+  width: 11px;
+  height: 11px;
+  place-items: end;
+  padding: 0 1px 1px 0;
+  border-radius: 2px;
+  color: #a2a2a2;
+}
+.studio-tool-corner:hover, .studio-tool-corner[aria-expanded="true"] { background: #323232; color: #c2dcff; }
+.studio-tool-corner:focus-visible { outline: 1px solid #89b6f5; }
+.studio-tool-corner:disabled { opacity: .4; }
+
+.studio-tool-menu {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  min-width: 190px;
+  flex-direction: column;
+  gap: 1px;
+  padding: 3px;
+  border: 1px solid #323232;
+  border-radius: 5px;
+  background: #1e1e1e;
+  box-shadow: 8px 8px 20px rgb(0 0 0 / 40%);
+}
+.studio-tool-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: #d4d4d4;
+  text-align: left;
+}
+.studio-tool-menu-item:hover { background: #323232; }
+.studio-tool-menu-item:focus-visible { outline: 1px solid #89b6f5; }
+.studio-tool-menu-item[aria-pressed="true"] { border-color: #486181; background: #29384b; color: #c2dcff; }
+.studio-tool-menu-item kbd { font: inherit; font-size: 10px; color: #a2a2a2; }
+
 .studio-rail-button:hover { background: #323232; }
 .studio-rail-button:focus-visible { outline: 1px solid #89b6f5; }
 .studio-rail-button:is([aria-expanded="true"], [aria-pressed="true"]) {
@@ -79,7 +127,7 @@ body {
   position: absolute;
   top: 4px;
   left: 100%;
-  width: min(240px, calc(100vw - 44px));
+  width: min(240px, calc(100vw - 36px));
   max-height: calc(100% - 8px);
   overflow: auto;
   border: 1px solid #323232;

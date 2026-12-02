@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
-import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, Copy, Italic, PenTool, Radio, RotateCw, Sparkles, MoveRight, Maximize, Minimize2, EyeOff, Trash2, Shapes, X, Bookmark, Pencil, Plus } from 'lucide-react';
+import { createContext, useContext, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, ChevronRight, Copy, Italic, PenTool, Radio, RotateCw, Sparkles, MoveRight, Maximize, Minimize2, EyeOff, Trash2, Shapes, X, Bookmark, Pencil, Plus } from 'lucide-react';
 import { GROUP_STAGGER_MAX, actions, defaultClipParams, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
@@ -13,7 +13,43 @@ import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, pa
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
 import { CURVE3D_EXAMPLES, compileExpression, compileExpression2, compileParametric, newCurve3d, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
 import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
-import { Field, NumberInput, Section, btn, btnPrimary, input } from './ui';
+import { Field, NumberInput, btn, btnPrimary, input } from './ui';
+
+// ------------------------------------------------------------------ acordeones del Inspector
+
+/** Cambia con cada selección nueva: todas las secciones vuelven a su estado inicial (plegadas). */
+const AccordionReset = createContext('');
+
+/**
+ * Acordeón del Inspector. Arranca plegado y se pliega de nuevo al seleccionar otro objeto, salvo que la sección sea
+ * esencial para el contexto actual (`defaultOpen`). `nested` lo dibuja como subsección con borde propio.
+ */
+function Section({ title, icon, children, defaultOpen = false, nested = false }: {
+  title: string;
+  icon?: ReactNode;
+  children: ReactNode;
+  defaultOpen?: boolean;
+  nested?: boolean;
+}) {
+  const resetKey = useContext(AccordionReset);
+  const [state, setState] = useState({ key: resetKey, open: defaultOpen });
+  const open = state.key === resetKey ? state.open : defaultOpen;
+  return (
+    <section className={nested ? 'rounded border border-bezel' : 'border-b border-bezel'}>
+      <button
+        type="button"
+        className={`flex min-h-6 w-full items-center gap-1 text-left text-[11px] font-semibold text-slate-300 hover:bg-white/5 ${nested ? 'px-1.5' : 'px-2'}`}
+        onClick={() => setState({ key: resetKey, open: !open })}
+        aria-expanded={open}
+      >
+        <ChevronRight size={12} aria-hidden="true" className={`shrink-0 text-slate-500 transition-transform ${open ? 'rotate-90' : ''}`} />
+        {icon}
+        <span className="min-w-0 truncate">{title}</span>
+      </button>
+      {open && <div className={`space-y-1.5 pb-2 ${nested ? 'px-1.5' : 'px-2'}`}>{children}</div>}
+    </section>
+  );
+}
 
 function toHex(css: string | undefined): string | null {
   if (!css) return null;
@@ -324,8 +360,10 @@ function Switch({ label, checked, onChange }: { label: string; checked: boolean;
  * Bloques independientes «Relleno» y «Trazo / Contorno» (estilo Illustrator). Cada uno se activa por separado:
  * p. ej. relleno azul semitransparente con borde blanco o amarillo, como en Manim (`set_fill` + `set_stroke`).
  */
-function PaintBlocks({ selection, style, fill, stroke, strokeWidth, linear }: {
+function PaintBlocks({ selection, style, fill, stroke, strokeWidth, linear, part }: {
   selection: string; style: NodeStyle; fill: string | undefined; stroke: string | undefined; strokeWidth: number; linear: boolean;
+  /** Cada bloque vive en su propio acordeón del Inspector. */
+  part: 'fill' | 'stroke';
 }) {
   // Últimos colores usados, para que reactivar relleno/trazo recupere el color anterior.
   const lastFill = useRef<string | null>(null);
@@ -356,7 +394,7 @@ function PaintBlocks({ selection, style, fill, stroke, strokeWidth, linear }: {
 
   return (
     <>
-      {!linear && (
+      {part === 'fill' && !linear && (
         <div className={BLOCK} aria-label="Relleno">
           <div className={BLOCK_HEAD}>
             <span>Relleno</span>
@@ -386,8 +424,9 @@ function PaintBlocks({ selection, style, fill, stroke, strokeWidth, linear }: {
           )}
         </div>
       )}
-      {linear && <GradientControls selection={selection} gradient={style.fillGradient} solidHex={strokeHex} />}
+      {part === 'fill' && linear && <GradientControls selection={selection} gradient={style.fillGradient} solidHex={strokeHex} />}
 
+      {part === 'stroke' && (
       <div className={BLOCK} aria-label="Trazo / Contorno">
         <div className={BLOCK_HEAD}>
           <span>Trazo / Contorno</span>
@@ -459,6 +498,7 @@ function PaintBlocks({ selection, style, fill, stroke, strokeWidth, linear }: {
           </>
         )}
       </div>
+      )}
     </>
   );
 }
@@ -548,20 +588,12 @@ function Inspector() {
   const multiCount = useStore((s) => s.ui.multiSelection.length);
 
   if (!selection) {
-    return (
-      <Section title="Inspector">
-        <p className="text-xs text-slate-500">Selecciona un objeto en el lienzo o en el árbol.</p>
-      </Section>
-    );
+    return <p className="px-2 py-1.5 text-xs text-slate-500">Selecciona un objeto en el lienzo o en el árbol.</p>;
   }
   const info = engine.runtime?.getNodeInfo(selection) ?? null;
   const obj = project.objects.find((o) => o.id === (info?.objId ?? selection));
   if (!info || !obj) {
-    return (
-      <Section title="Inspector">
-        <p className="text-xs text-slate-500">El elemento seleccionado ya no existe.</p>
-      </Section>
-    );
+    return <p className="px-2 py-1.5 text-xs text-slate-500">El elemento seleccionado ya no existe.</p>;
   }
   const style = project.styles[selection] ?? {};
   const paint = engine.runtime?.getPaint(selection) ?? null;
@@ -570,100 +602,114 @@ function Inspector() {
   const strokeWidth = style.strokeWidth ?? paint?.strokeWidth ?? 0;
   const scale = info.isRoot ? obj.scale : style.scale ?? 1;
   const setScale = (v: number) => (info.isRoot ? actions.updateObject(obj.id, { scale: v }) : actions.setStyle(selection, { scale: v }));
+  const linear = info.isRoot && isLinearVector(obj.vector);
 
   return (
-    <Section title="Inspector">
-      <div className="flex items-start gap-1.5 rounded bg-ink-900 p-1.5 text-xs">
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-semibold text-slate-100" title={info.name}>{info.name}</div>
-          <div className="font-mono text-[10px] text-slate-500">
-            {selection} · {info.tag}
+    <>
+      {/* Lo esencial del objeto seleccionado siempre visible; el resto, en acordeones plegados. */}
+      <div className="space-y-1.5 border-b border-bezel px-2 py-1.5">
+        <div className="flex items-start gap-1.5 rounded bg-ink-900 p-1.5 text-xs">
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-semibold text-slate-100" title={info.name}>{info.name}</div>
+            <div className="font-mono text-[10px] text-slate-500">
+              {selection} · {info.tag}
+            </div>
           </div>
-        </div>
-        <button type="button" className={`${btn} shrink-0 gap-1 px-1.5 text-[11px]`} onClick={() => actions.duplicateSelection()}
-          title={multiCount > 1 ? `Duplicar ${multiCount} objetos (Ctrl+D)` : 'Duplicar (Ctrl+D)'} aria-label="Duplicar (Ctrl+D)">
-          <Copy size={12} /> Duplicar
-        </button>
-      </div>
-      {multiCount > 1 && (
-        <p className="rounded border border-accent/40 bg-accent-soft px-1.5 py-1 text-[11px] text-accent-light" aria-live="polite">
-          {multiCount} objetos seleccionados · arrástralos o usa las flechas para moverlos juntos. El inspector muestra el último.
-        </p>
-      )}
-
-      <AlignBar />
-
-      {obj.plane ? null : paint ? (
-        <PaintBlocks selection={selection} style={style} fill={fill} stroke={stroke} strokeWidth={strokeWidth}
-          linear={info.isRoot && isLinearVector(obj.vector)} />
-      ) : (
-        <p className="text-[11px] text-slate-500">Este elemento no tiene geometría con relleno ni trazo.</p>
-      )}
-
-      <Field label="Opacidad (%)">
-        <NumberInput className={`${input} w-20`} value={(style.opacity ?? 1) * 100} min={0} max={100} step={5}
-          onChange={(value) => actions.setStyle(selection, { opacity: value / 100 })} />
-      </Field>
-
-      {isPathTool(obj.vector?.tool) && <PathNodeFields object={obj} />}
-      {obj.vector?.tool === 'arc' && <ArcFields object={obj} />}
-      {isLinearVector(obj.vector) && <LineTipFields object={obj} />}
-      {obj.vector?.tool === 'text' && (
-        <Field label="Contenido del texto">
-          <input className={input} value={obj.vector.text ?? ''} maxLength={250}
-            onChange={(event) => actions.editVector(obj, { text: event.target.value })} />
-        </Field>
-      )}
-      {obj.vector?.tool === 'text' && <TextTypography obj={obj} />}
-
-      <Field label="Escala">
-        <input type="range" className="min-w-0 flex-1 accent-sky-400" aria-label="Escala (control deslizante)"
-          min={SCALE_MIN} max={SCALE_MAX} step={SCALE_STEP} value={Math.min(SCALE_MAX, Math.max(SCALE_MIN, scale))}
-          onChange={(e) => setScale(parseFloat(e.target.value))} />
-        <NumberInput className={`${input} w-20`} value={scale} min={SCALE_MIN} max={SCALE_MAX} step={SCALE_STEP} onChange={setScale} ariaLabel="Escala" />
-      </Field>
-
-      {info.isRoot && (
-        <Field label="Rotación (°)">
-          <NumberInput className={`${input} w-20`} value={obj.rotation} step={5} onChange={(v) => actions.updateObject(obj.id, { rotation: v })} />
-        </Field>
-      )}
-
-      {info.isRoot && (
-        <div className="flex gap-2">
-          <button
-            className={btn}
-            onClick={() => {
-              const { w, h } = STAGE_SIZES[store.getState().project.format];
-              actions.updateObject(obj.id, {
-                x: w / 2,
-                y: h / 2,
-                rotation: 0,
-                scale: obj.kind === 'formula' ? Math.min((w * 0.7) / obj.bw, (h * 0.35) / obj.bh) : Math.min(w / obj.bw, h / obj.bh),
-              });
-            }}
-            title="Centra el objeto y lo encaja completo en el lienzo"
-          >
-            <Maximize size={13} /> Ajustar al lienzo
+          <button type="button" className={`${btn} shrink-0 gap-1 px-1.5 text-[11px]`} onClick={() => actions.duplicateSelection()}
+            title={multiCount > 1 ? `Duplicar ${multiCount} objetos (Ctrl+D)` : 'Duplicar (Ctrl+D)'} aria-label="Duplicar (Ctrl+D)">
+            <Copy size={12} /> Duplicar
           </button>
         </div>
-      )}
-
-      <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Orden">
-        <button className={btn} onClick={() => actions.orderObject(obj.id, true)}>Traer al frente</button>
-        <button className={btn} onClick={() => actions.orderObject(obj.id, false)}>Enviar atrás</button>
-        <button className={btn} onClick={() => actions.duplicateSelection()} title="Ctrl+D">Duplicar objeto</button>
+        {multiCount > 1 && (
+          <p className="rounded border border-accent/40 bg-accent-soft px-1.5 py-1 text-[11px] text-accent-light" aria-live="polite">
+            {multiCount} objetos seleccionados · arrástralos o usa las flechas para moverlos juntos. El inspector muestra el último.
+          </p>
+        )}
+        <AlignBar />
       </div>
 
-      {!info.isRoot && (
-        <button
-          className={btn}
-          onClick={() => actions.setStyle(selection, { fill: undefined, fillGradient: undefined, fillOpacity: undefined, stroke: undefined, strokeWidth: undefined, lineStyle: undefined, dashGap: undefined, lineCap: undefined, lineJoin: undefined, opacity: undefined, scale: undefined, tx: undefined, ty: undefined })}
-        >
-          Restablecer estilo y posición
-        </button>
+      <Section title="Estilo">
+        {!obj.plane && !paint && <p className="text-[11px] text-slate-500">Este elemento no tiene geometría con relleno ni trazo.</p>}
+        <Field label="Opacidad (%)">
+          <NumberInput className={`${input} w-20`} value={(style.opacity ?? 1) * 100} min={0} max={100} step={5}
+            onChange={(value) => actions.setStyle(selection, { opacity: value / 100 })} />
+        </Field>
+        {isPathTool(obj.vector?.tool) && <PathNodeFields object={obj} />}
+        {obj.vector?.tool === 'arc' && <ArcFields object={obj} />}
+        {isLinearVector(obj.vector) && <LineTipFields object={obj} />}
+      </Section>
+
+      {!obj.plane && paint && (
+        <Section title="Relleno">
+          <PaintBlocks part="fill" selection={selection} style={style} fill={fill} stroke={stroke} strokeWidth={strokeWidth} linear={linear} />
+        </Section>
       )}
-    </Section>
+      {!obj.plane && paint && (
+        <Section title="Trazo / Contorno">
+          <PaintBlocks part="stroke" selection={selection} style={style} fill={fill} stroke={stroke} strokeWidth={strokeWidth} linear={linear} />
+        </Section>
+      )}
+
+      {obj.vector?.tool === 'text' && (
+        <Section title="Tipografía / LaTeX">
+          <Field label="Contenido del texto">
+            <input className={input} value={obj.vector.text ?? ''} maxLength={250}
+              onChange={(event) => actions.editVector(obj, { text: event.target.value })} />
+          </Field>
+          <TextTypography obj={obj} />
+        </Section>
+      )}
+
+      <Section title="Transformación">
+        <Field label="Escala">
+          <input type="range" className="min-w-0 flex-1 accent-sky-400" aria-label="Escala (control deslizante)"
+            min={SCALE_MIN} max={SCALE_MAX} step={SCALE_STEP} value={Math.min(SCALE_MAX, Math.max(SCALE_MIN, scale))}
+            onChange={(e) => setScale(parseFloat(e.target.value))} />
+          <NumberInput className={`${input} w-20`} value={scale} min={SCALE_MIN} max={SCALE_MAX} step={SCALE_STEP} onChange={setScale} ariaLabel="Escala" />
+        </Field>
+
+        {info.isRoot && (
+          <Field label="Rotación (°)">
+            <NumberInput className={`${input} w-20`} value={obj.rotation} step={5} onChange={(v) => actions.updateObject(obj.id, { rotation: v })} />
+          </Field>
+        )}
+
+        {info.isRoot && (
+          <div className="flex gap-2">
+            <button
+              className={btn}
+              onClick={() => {
+                const { w, h } = STAGE_SIZES[store.getState().project.format];
+                actions.updateObject(obj.id, {
+                  x: w / 2,
+                  y: h / 2,
+                  rotation: 0,
+                  scale: obj.kind === 'formula' ? Math.min((w * 0.7) / obj.bw, (h * 0.35) / obj.bh) : Math.min(w / obj.bw, h / obj.bh),
+                });
+              }}
+              title="Centra el objeto y lo encaja completo en el lienzo"
+            >
+              <Maximize size={13} /> Ajustar al lienzo
+            </button>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Orden">
+          <button className={btn} onClick={() => actions.orderObject(obj.id, true)}>Traer al frente</button>
+          <button className={btn} onClick={() => actions.orderObject(obj.id, false)}>Enviar atrás</button>
+          <button className={btn} onClick={() => actions.duplicateSelection()} title="Ctrl+D">Duplicar objeto</button>
+        </div>
+
+        {!info.isRoot && (
+          <button
+            className={btn}
+            onClick={() => actions.setStyle(selection, { fill: undefined, fillGradient: undefined, fillOpacity: undefined, stroke: undefined, strokeWidth: undefined, lineStyle: undefined, dashGap: undefined, lineCap: undefined, lineJoin: undefined, opacity: undefined, scale: undefined, tx: undefined, ty: undefined })}
+          >
+            Restablecer estilo y posición
+          </button>
+        )}
+      </Section>
+    </>
   );
 }
 
@@ -801,7 +847,8 @@ function PlaneInspector() {
   );
   const eps = 0.001;
   return (
-    <Section title="Plano cartesiano">
+    <>
+      <Section title="1. Ejes y Rangos 2D">
       <div className={PLANE_HEADING}>Intervalos</div>
       <div className="grid grid-cols-3 gap-1">
         {n('X mín', 'xMin', { max: p.xMax - eps })}
@@ -814,74 +861,6 @@ function PlaneInspector() {
         {n('Ancho', 'width', { min: 20, step: 10 })}
         {n('Alto', 'height', { min: 20, step: 10 })}
       </div>
-
-      <div className={PLANE_HEADING}>Modo 3D y Eje Z</div>
-      <Toggle label="Habilitar Eje Z / 3D" checked={p.enable3D === true}
-        onChange={(enable3D) => set({ enable3D: enable3D || undefined })} />
-      <div className="grid grid-cols-4 gap-1" role="group" aria-label="Vistas rápidas">
-        {PLANE_VIEW_PRESETS.map((view) => (
-          <button key={view.id} className={btn} aria-label={view.label}
-            title={`${view.label}: inclinación ${view.tilt}°, rotación ${view.yaw}°`}
-            onClick={() => set({ ...(view.enable3D ? { enable3D: true } : {}), tiltAngle: view.tilt, yawAngle: view.yaw })}>
-            {view.label}
-          </button>
-        ))}
-      </div>
-      {show3D && (
-        <div className="space-y-1" role="group" aria-label="Cámara y eje Z">
-          {angle('Inclinación (°)', 'tiltAngle', PLANE_3D_LIMITS.tilt)}
-          {angle('Rotación (°)', 'yawAngle', PLANE_3D_LIMITS.yaw)}
-          <div className="grid grid-cols-3 gap-1">
-            {zNumber('Z mín', 'zMin', { max: (p.zMax ?? PLANE_3D_DEFAULTS.zMax) - eps })}
-            {zNumber('Z máx', 'zMax', { min: (p.zMin ?? PLANE_3D_DEFAULTS.zMin) + eps })}
-            {zNumber('Paso Z', 'zStep', { min: eps, step: 0.25 })}
-          </div>
-          <div className="grid grid-cols-[1fr_auto] items-end gap-1">
-            <Mini label="Etiqueta Z">
-              <CommitInput label="Etiqueta del eje Z" value={p.zLabel ?? PLANE_3D_DEFAULTS.zLabel} placeholder="z"
-                onCommit={(zLabel) => set({ zLabel })} />
-            </Mini>
-            <Mini label="Color Z">
-              <input type="color" className={colorInput} aria-label="Color del eje Z" value={p.zColor ?? PLANE_3D_DEFAULTS.zColor}
-                onChange={(event) => set({ zColor: event.target.value })} />
-            </Mini>
-          </div>
-        </div>
-      )}
-      <button className={btn} title="Crea un clip de cámara 3D en el cabezal: inclina y rota la cámara (smooth) para revelar el eje Z; edítalo en la línea de tiempo"
-        onClick={() => actions.addClip({
-          targetId: object.id, type: 'camera3d', start: Math.round(store.getState().ui.time * 100) / 100, duration: 2,
-          parameters: { targetTilt: DEFAULT_CAMERA3D.targetTilt, targetYaw: DEFAULT_CAMERA3D.targetYaw }, sound: null,
-        })}>
-        + Animar Inclinación 3D
-      </button>
-      <div className="grid grid-cols-4 gap-1" role="group" aria-label="Animar a vista rápida">
-        {PLANE_VIEW_PRESETS.map((view) => (
-          <button key={view.id} className={btn} aria-label={`Animar a ${view.label}`}
-            title={`Crea un clip camera3d en el cabezal hacia ${view.label} (inclinación ${view.tilt}°, rotación ${view.yaw}°)`}
-            onClick={() => actions.addClip({
-              targetId: object.id, type: 'camera3d', start: Math.round(store.getState().ui.time * 100) / 100, duration: 2,
-              parameters: { targetTilt: view.tilt, targetYaw: view.yaw }, sound: null,
-            })}>
-            Animar → {view.short}
-          </button>
-        ))}
-      </div>
-      <button className={btn} disabled={(p.plots?.length ?? 0) >= 50}
-        title="Curva paramétrica (x(t), y(t), z(t)), p. ej. la intersección de un cilindro y un plano: se puede proyectar animada sobre XY, XZ o YZ"
-        onClick={() => set({ plots: [...(p.plots ?? []), newCurve3d(p)], enable3D: true })}>
-        + Curva 3D (x(t), y(t), z(t))
-      </button>
-      <select className={compact} aria-label="Ejemplos rápidos de curvas 3D" value="" disabled={(p.plots?.length ?? 0) >= 50}
-        onChange={(event) => {
-          const example = CURVE3D_EXAMPLES.find((entry) => entry.id === event.target.value);
-          if (!example) return;
-          const { id: _id, label: _label, ...fields } = example;
-          set({ plots: [...(p.plots ?? []), { ...newCurve3d(p), ...fields }], enable3D: true });
-        }}>
-        <option value="">Ejemplos rápidos de curva 3D…</option>
-        {CURVE3D_EXAMPLES.map((example) => <option key={example.id} value={example.id}>{example.label}</option>)}
-      </select>
 
       <div className={PLANE_HEADING}>Ejes y flechas</div>
       <div className="flex items-center justify-between gap-2">
@@ -953,7 +932,8 @@ function PlaneInspector() {
             onChange={(event) => set({ numberColor: event.target.value })} />
         </Mini>
       </div>
-
+      </Section>
+      <Section title="2. Funciones y Curvas (y=f(x) / 3D)">
       <div className={PLANE_HEADING}>Funciones f(x) y superficies z = f(x, y)</div>
       {(p.plots ?? []).map((plot) => {
         const patch = (change: Partial<PlanePlot>) =>
@@ -1080,6 +1060,23 @@ function PlaneInspector() {
         + Superficie z = f(x, y)
       </button>
 
+      <button className={btn} disabled={(p.plots?.length ?? 0) >= 50}
+        title="Curva paramétrica (x(t), y(t), z(t)), p. ej. la intersección de un cilindro y un plano: se puede proyectar animada sobre XY, XZ o YZ"
+        onClick={() => set({ plots: [...(p.plots ?? []), newCurve3d(p)], enable3D: true })}>
+        + Curva 3D (x(t), y(t), z(t))
+      </button>
+      <select className={compact} aria-label="Ejemplos rápidos de curvas 3D" value="" disabled={(p.plots?.length ?? 0) >= 50}
+        onChange={(event) => {
+          const example = CURVE3D_EXAMPLES.find((entry) => entry.id === event.target.value);
+          if (!example) return;
+          const { id: _id, label: _label, ...fields } = example;
+          set({ plots: [...(p.plots ?? []), { ...newCurve3d(p), ...fields }], enable3D: true });
+        }}>
+        <option value="">Ejemplos rápidos de curva 3D…</option>
+        {CURVE3D_EXAMPLES.map((example) => <option key={example.id} value={example.id}>{example.label}</option>)}
+      </select>
+      </Section>
+      <Section title="3. Puntos y Líneas Guía (x, y, z)">
       <div className={PLANE_HEADING}>{showZ ? 'Puntos (x, y, z)' : 'Puntos (x, y)'}</div>
       {(p.points ?? []).map((point) => {
         const patch = (change: Partial<PlanePoint>) =>
@@ -1162,7 +1159,62 @@ function PlaneInspector() {
       <button className={btn} disabled={(p.points?.length ?? 0) >= 200} onClick={() => set({ points: [...(p.points ?? []), newPoint(p)] })}>
         {showZ ? '+ Punto (x, y, z)' : '+ Punto (x, y)'}
       </button>
-    </Section>
+      </Section>
+      <Section title="4. Cámara 3D, Eje Z y Vistas (XY / XZ / YZ)">
+      <div className={PLANE_HEADING}>Modo 3D y Eje Z</div>
+      <Toggle label="Habilitar Eje Z / 3D" checked={p.enable3D === true}
+        onChange={(enable3D) => set({ enable3D: enable3D || undefined })} />
+      <div className="grid grid-cols-4 gap-1" role="group" aria-label="Vistas rápidas">
+        {PLANE_VIEW_PRESETS.map((view) => (
+          <button key={view.id} className={btn} aria-label={view.label}
+            title={`${view.label}: inclinación ${view.tilt}°, rotación ${view.yaw}°`}
+            onClick={() => set({ ...(view.enable3D ? { enable3D: true } : {}), tiltAngle: view.tilt, yawAngle: view.yaw })}>
+            {view.label}
+          </button>
+        ))}
+      </div>
+      {show3D && (
+        <div className="space-y-1" role="group" aria-label="Cámara y eje Z">
+          {angle('Inclinación (°)', 'tiltAngle', PLANE_3D_LIMITS.tilt)}
+          {angle('Rotación (°)', 'yawAngle', PLANE_3D_LIMITS.yaw)}
+          <div className="grid grid-cols-3 gap-1">
+            {zNumber('Z mín', 'zMin', { max: (p.zMax ?? PLANE_3D_DEFAULTS.zMax) - eps })}
+            {zNumber('Z máx', 'zMax', { min: (p.zMin ?? PLANE_3D_DEFAULTS.zMin) + eps })}
+            {zNumber('Paso Z', 'zStep', { min: eps, step: 0.25 })}
+          </div>
+          <div className="grid grid-cols-[1fr_auto] items-end gap-1">
+            <Mini label="Etiqueta Z">
+              <CommitInput label="Etiqueta del eje Z" value={p.zLabel ?? PLANE_3D_DEFAULTS.zLabel} placeholder="z"
+                onCommit={(zLabel) => set({ zLabel })} />
+            </Mini>
+            <Mini label="Color Z">
+              <input type="color" className={colorInput} aria-label="Color del eje Z" value={p.zColor ?? PLANE_3D_DEFAULTS.zColor}
+                onChange={(event) => set({ zColor: event.target.value })} />
+            </Mini>
+          </div>
+        </div>
+      )}
+      <button className={btn} title="Crea un clip de cámara 3D en el cabezal: inclina y rota la cámara (smooth) para revelar el eje Z; edítalo en la línea de tiempo"
+        onClick={() => actions.addClip({
+          targetId: object.id, type: 'camera3d', start: Math.round(store.getState().ui.time * 100) / 100, duration: 2,
+          parameters: { targetTilt: DEFAULT_CAMERA3D.targetTilt, targetYaw: DEFAULT_CAMERA3D.targetYaw }, sound: null,
+        })}>
+        + Animar Inclinación 3D
+      </button>
+      <div className="grid grid-cols-4 gap-1" role="group" aria-label="Animar a vista rápida">
+        {PLANE_VIEW_PRESETS.map((view) => (
+          <button key={view.id} className={btn} aria-label={`Animar a ${view.label}`}
+            title={`Crea un clip camera3d en el cabezal hacia ${view.label} (inclinación ${view.tilt}°, rotación ${view.yaw}°)`}
+            onClick={() => actions.addClip({
+              targetId: object.id, type: 'camera3d', start: Math.round(store.getState().ui.time * 100) / 100, duration: 2,
+              parameters: { targetTilt: view.tilt, targetYaw: view.yaw }, sound: null,
+            })}>
+            Animar → {view.short}
+          </button>
+        ))}
+      </div>
+      </Section>
+    </>
   );
 }
 
@@ -1208,7 +1260,8 @@ function Animations() {
   const button = `${btn} w-full justify-start`;
 
   return (
-    <Section title="Animaciones del Objeto">
+    <>
+      <div className="space-y-1.5 border-b border-bezel px-2 py-1.5">
       <p className="text-[11px] leading-snug text-slate-500">
         Para cualquier objeto (figura, trazado, texto, plano o ecuación completa). Cada botón crea un clip en el cabezal ({start.toFixed(2)} s).
       </p>
@@ -1223,9 +1276,9 @@ function Animations() {
           ))}
         </select>
       </Field>
+      </div>
 
-      <div className="space-y-1.5 rounded border border-bezel p-2" role="group" aria-label="Entrada">
-        <div className={GROUP_HEADING}>Entrada</div>
+      <Section title="Entrada">
         <button className={button} disabled={!enabled} title={reason ?? 'Create / Write: dibuja el contorno (o escribe el texto) y rellena al final'} onClick={() => add('draw')}>
           <PenTool size={14} /> Create / Write
         </button>
@@ -1245,10 +1298,9 @@ function Animations() {
           onClick={() => add('appear', { mode: 'pop' })}>
           <Maximize size={14} /> Brotar (Pop)
         </button>
-      </div>
+      </Section>
 
-      <div className="space-y-1.5 rounded border border-bezel p-2" role="group" aria-label="Énfasis y color">
-        <div className={GROUP_HEADING}>Énfasis y Color</div>
+      <Section title="Énfasis y Color">
         <div className="flex items-center gap-1.5">
           <button className={`${btn} flex-1 justify-start`} disabled={!enabled} title={reason ?? 'Indicate: pulso de escala, relleno y/o contorno que vuelve al estado original'}
             onClick={() => add('indicate', { ...indicateParams, scale: factor })}>
@@ -1263,21 +1315,6 @@ function Animations() {
           <Palette size={14} /> Cambiar Color
         </button>
         <ColorChangeFields compact value={colorParams} onChange={(patch) => setColorParams((current) => patchParams(current, patch))} />
-      </div>
-
-      <div className="space-y-1.5 rounded border border-bezel p-2" role="group" aria-label="Salida">
-        <div className={GROUP_HEADING}>Salida / Desaparecer</div>
-        <button className={button} disabled={!enabled} title={reason ?? 'FadeOut: la opacidad baja de 1 a 0 y el objeto queda oculto hasta una nueva entrada'}
-          onClick={() => add('disappear', { mode: 'fade' })}>
-          <EyeOff size={14} /> Desvanecer (FadeOut)
-        </button>
-        <button className={button} disabled={!enabled} title={reason ?? 'ShrinkToCenter: se contrae hacia su centro mientras se desvanece'}
-          onClick={() => add('disappear', { mode: 'shrink' })}>
-          <Minimize2 size={14} /> Contraer (ShrinkToCenter)
-        </button>
-      </div>
-
-      <div className="space-y-1.5 rounded border border-bezel p-2" role="group" aria-label="Otros efectos">
         <div className={GROUP_HEADING}>Otros efectos</div>
         <div className="grid grid-cols-2 gap-1.5">
           <button className={`${btn} justify-start`} disabled={!enabled} title={reason} onClick={() => add('radar')}>
@@ -1304,8 +1341,19 @@ function Animations() {
             ariaLabel={rotMode === 'angle' ? 'Ángulo' : 'Velocidad'}
           />
         </div>
-      </div>
-    </Section>
+      </Section>
+
+      <Section title="Salida">
+        <button className={button} disabled={!enabled} title={reason ?? 'FadeOut: la opacidad baja de 1 a 0 y el objeto queda oculto hasta una nueva entrada'}
+          onClick={() => add('disappear', { mode: 'fade' })}>
+          <EyeOff size={14} /> Desvanecer (FadeOut)
+        </button>
+        <button className={button} disabled={!enabled} title={reason ?? 'ShrinkToCenter: se contrae hacia su centro mientras se desvanece'}
+          onClick={() => add('disappear', { mode: 'shrink' })}>
+          <Minimize2 size={14} /> Contraer (ShrinkToCenter)
+        </button>
+      </Section>
+    </>
   );
 }
 
@@ -1351,7 +1399,7 @@ function GroupAnimations() {
   const button = `${btn} w-full justify-start`;
 
   return (
-    <Section title={`Animaciones del Grupo (${ids.length} objetos)`}>
+    <Section title={`Animaciones del Grupo (${ids.length} objetos)`} defaultOpen>
       <p className="text-[11px] leading-snug text-slate-500" title={ids.map(nameOf).join(', ')}>
         {group ? <>Grupo «{group.name}». </> : null}
         Cada botón crea un clip por objeto en el cabezal ({start.toFixed(2)} s); Ctrl+Z los deshace juntos.
@@ -1374,8 +1422,7 @@ function GroupAnimations() {
           : 'Simultáneo: todos empiezan a la vez.'}
       </p>
 
-      <div className="space-y-1.5 rounded border border-bezel p-2" role="group" aria-label="Entrada del grupo">
-        <div className={GROUP_HEADING}>Entrada</div>
+      <Section title="Entrada" nested>
         <button className={button} title="Create / Write en cada objeto: dibuja el contorno (o escribe el texto) y rellena al final"
           onClick={() => add('write')}>
           <PenTool size={14} /> Create / Write
@@ -1396,10 +1443,9 @@ function GroupAnimations() {
           onClick={() => add('pop')}>
           <Maximize size={14} /> Brotar (Pop)
         </button>
-      </div>
+      </Section>
 
-      <div className="space-y-1.5 rounded border border-bezel p-2" role="group" aria-label="Énfasis y color del grupo">
-        <div className={GROUP_HEADING}>Énfasis y Color</div>
+      <Section title="Énfasis y Color" nested>
         <div className="flex items-center gap-1.5">
           <button className={`${btn} flex-1 justify-start`} title="Indicate en cada objeto: pulso de escala, relleno y/o contorno que vuelve al estado original"
             onClick={() => add('indicate', { ...indicateParams, scale: factor })}>
@@ -1414,10 +1460,9 @@ function GroupAnimations() {
           <Palette size={14} /> Cambiar Color
         </button>
         <ColorChangeFields compact value={colorParams} onChange={(patch) => setColorParams((current) => patchParams(current, patch))} />
-      </div>
+      </Section>
 
-      <div className="space-y-1.5 rounded border border-bezel p-2" role="group" aria-label="Salida del grupo">
-        <div className={GROUP_HEADING}>Salida / Desaparecer</div>
+      <Section title="Salida" nested>
         <button className={button} title="FadeOut en cada objeto: la opacidad baja de 1 a 0 y queda oculto hasta una nueva entrada"
           onClick={() => add('disappear', { mode: 'fade' })}>
           <EyeOff size={14} /> Desvanecer (FadeOut)
@@ -1426,7 +1471,7 @@ function GroupAnimations() {
           onClick={() => add('disappear', { mode: 'shrink' })}>
           <Minimize2 size={14} /> Contraer (ShrinkToCenter)
         </button>
-      </div>
+      </Section>
     </Section>
   );
 }
@@ -1882,7 +1927,7 @@ function SceneBackgroundPanel() {
     </Field>
   );
   return (
-    <Section title="Escena / Fondo">
+    <Section title="Escena / Fondo" defaultOpen>
       <div className="grid grid-cols-3 gap-1" role="radiogroup" aria-label="Plantilla de fondo">
         {BG_TEMPLATES.map((t) => (
           <button key={t.id} type="button" role="radio" aria-checked={active === t.id} title={t.label}
@@ -1966,7 +2011,7 @@ function GroupTransformPanel() {
   );
 
   return (
-    <Section title="Transformación de Grupo">
+    <Section title="Grupos Guardados">
       {/* Paso 1 / paso 2 con la selección del lienzo */}
       {!pending && selected.length >= 2 && (
         <button className={`${btn} w-full justify-start`} onClick={() => actions.setPendingTransformSource(selected)}
@@ -2220,20 +2265,61 @@ function FocusPanel() {
   );
 }
 
+type InspectorTab = 'props' | 'graphs' | 'anim';
+const INSPECTOR_TABS: { id: InspectorTab; label: string }[] = [
+  { id: 'props', label: 'Propiedades' },
+  { id: 'graphs', label: 'Gráficas y 3D' },
+  { id: 'anim', label: 'Animaciones' },
+];
+
 export function RightPanel() {
-  const hasSelection = useStore((s) => !!s.ui.selection || s.ui.multiSelection.length > 0);
+  const selection = useStore((s) => s.ui.selection);
+  const multiSelection = useStore((s) => s.ui.multiSelection);
+  const hasPlane = useStore((s) => {
+    const id = s.ui.selection;
+    return !!id && !id.includes('.') && s.project.objects.some((o) => o.id === id && !!o.plane);
+  });
+  const [tab, setTab] = useState<InspectorTab>('props');
+  const hasSelection = !!selection || multiSelection.length > 0;
+  // Cada selección nueva vuelve a plegar todas las secciones secundarias.
+  const resetKey = `${selection ?? ''}|${multiSelection.join(',')}`;
   return (
-    <aside className="scroll-thin w-[248px] shrink-0 overflow-y-auto border-l border-bezel bg-ink-800">
-      <Inspector />
-      <GroupTransformPanel />
-      <GroupAnimations />
-      <FocusPanel />
-      {!hasSelection && <SceneBackgroundPanel />}
-      <PlaneInspector />
-      <Animations />
-      {/* Bloque aparte, solo con una ecuación (MathTex) seleccionada: glifos, términos y animaciones glifo a glifo. */}
-      <GlyphPanel />
-      <EquationAnimations />
+    <aside className="flex w-[248px] shrink-0 flex-col border-l border-bezel bg-ink-800" aria-label="Inspector">
+      <div role="tablist" aria-label="Secciones del Inspector" className="flex shrink-0 border-b border-bezel bg-ink-700">
+        {INSPECTOR_TABS.map(({ id, label }) => (
+          <button key={id} type="button" role="tab" id={`inspector-tab-${id}`} aria-selected={tab === id} aria-controls="inspector-panel"
+            onClick={() => setTab(id)}
+            className={`min-w-0 flex-1 truncate border-b-2 px-1 py-1.5 text-[11px] font-medium transition-colors ${tab === id ? 'border-accent bg-ink-800 text-accent-light' : 'border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200'}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" id="inspector-panel" aria-labelledby={`inspector-tab-${tab}`} className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+        <AccordionReset.Provider value={resetKey}>
+          {tab === 'props' && (
+            <>
+              <Inspector />
+              {!hasSelection && <SceneBackgroundPanel />}
+              {/* Bloque aparte, solo con una ecuación (MathTex) seleccionada: glifos y términos. */}
+              <GlyphPanel />
+            </>
+          )}
+          {tab === 'graphs' && (hasPlane ? <PlaneInspector /> : (
+            <p className="px-2 py-1.5 text-xs text-slate-500">
+              Selecciona un Plano cartesiano (tecla G para insertarlo) para editar ejes y rangos, funciones, puntos y cámara 3D.
+            </p>
+          ))}
+          {tab === 'anim' && (
+            <>
+              <Animations />
+              <GroupAnimations />
+              <EquationAnimations />
+              <FocusPanel />
+              <GroupTransformPanel />
+            </>
+          )}
+        </AccordionReset.Provider>
+      </div>
     </aside>
   );
 }
