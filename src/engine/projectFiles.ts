@@ -35,7 +35,8 @@ const planePlot = z.object({
   // Superficie z = f(x, y): opcionales; `normalizePlane` acota los rangos y aplica los valores por defecto retrocompatibles.
   surfaceOpacity: number.optional(), meshVisible: z.boolean().optional(), meshColor: hex.optional(), meshWidth: number.optional(),
   meshOpacity: number.optional(), resolution: number.optional(), colorMode: z.enum(['height-gradient', 'solid', 'checkerboard']).optional(),
-  colorB: hex.optional(), xRange: z.tuple([number, number]).optional(), yRange: z.tuple([number, number]).optional(),
+  colorB: hex.optional(), borderVisible: z.boolean().optional(), borderColor: hex.optional(), borderWidth: number.optional(),
+  borderOpacity: number.optional(), xRange: z.tuple([number, number]).optional(), yRange: z.tuple([number, number]).optional(),
   visible: z.boolean(),
 });
 const planePoint = z.object({

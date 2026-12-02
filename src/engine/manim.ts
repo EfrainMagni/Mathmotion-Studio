@@ -387,6 +387,22 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
         `    fill_opacity=${n(r.opacity)}, stroke_width=${r.meshVisible ? n(r.meshWidth) : '0'}, stroke_color=${color(r.meshColor)}, stroke_opacity=${n(r.meshOpacity)})`,
         `${name}.add(${id})`,
       );
+      if (r.borderVisible) {
+        // Contorno perimetral: los 4 bordes de la superficie (u = uMin, u = uMax, v = vMin, v = vMax), independiente de la malla.
+        const style = `color=${color(r.borderColor)}, stroke_width=${n(r.borderWidth)}, stroke_opacity=${n(r.borderOpacity)}`;
+        const edge = (point: string, range: string) =>
+          `ParametricFunction(lambda t: ${axes}.c2p(${point}, ${id}_fn(${point})), t_range=[${range}], ${style})`;
+        commands.push(
+          `${id}_fn = lambda x, y: ${body}`,
+          `${id}_border = VGroup(`,
+          `    ${edge(`t, ${n(r.y0)}`, `${n(r.x0)}, ${n(r.x1)}`)},`,
+          `    ${edge(`${n(r.x1)}, t`, `${n(r.y0)}, ${n(r.y1)}`)},`,
+          `    ${edge(`t, ${n(r.y1)}`, `${n(r.x0)}, ${n(r.x1)}`)},`,
+          `    ${edge(`${n(r.x0)}, t`, `${n(r.y0)}, ${n(r.y1)}`)},`,
+          `)`,
+          `${name}.add(${id}_border)`,
+        );
+      }
       continue;
     }
     const body = expressionToPython(plot.expression);
