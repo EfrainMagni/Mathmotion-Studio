@@ -786,32 +786,84 @@ const SURFACE_MODE_LABEL: Record<SurfaceColorMode, string> = {
 };
 
 /**
- * Controles compactos de una superficie `z = f(x, y)`: apariencia, malla (wireframe) y dominio propio. Cada cambio pasa por
- * `actions.editPlane` (reversible con Ctrl+Z); un arrastre de deslizador es una sola entrada de historial.
+ * Valor con borrador local: la interfaz responde al instante y la actualización del proyecto (que redibuja el plano) se
+ * agrupa en un `requestAnimationFrame`, de modo que arrastrar un selector de color o un deslizador no satura el hilo
+ * principal con una actualización por evento. Al desmontar se confirma el último valor pendiente.
+ */
+function useFrameDraft<T>(value: T, commit: (next: T) => void): [T, (next: T) => void] {
+  const [draft, setDraft] = useState<{ value: T } | null>(null);
+  const frame = useRef(0);
+  const pending = useRef<{ value: T } | null>(null);
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
+  useEffect(() => { setDraft(null); }, [value]);
+  useEffect(() => () => {
+    if (!frame.current) return;
+    cancelAnimationFrame(frame.current);
+    if (pending.current) commitRef.current(pending.current.value);
+  }, []);
+  const update = (next: T) => {
+    setDraft({ value: next });
+    pending.current = { value: next };
+    if (frame.current) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      const last = pending.current;
+      pending.current = null;
+      if (last) commitRef.current(last.value);
+    });
+  };
+  return [draft ? draft.value : value, update];
+}
+
+/** Selector de color cuyas actualizaciones al proyecto van sincronizadas con el fotograma; un arrastre = una entrada de historial. */
+function FrameColor({ value, label, title, onValue }: {
+  value: string; label: string; title?: string; onValue: (color: string, group: symbol) => void;
+}) {
+  const group = useRef<{ id: symbol; at: number }>({ id: Symbol('surface-color'), at: 0 });
+  const [shown, update] = useFrameDraft(value, (color) => {
+    const now = performance.now();
+    // Cambios separados por más de 0,5 s son entradas de historial distintas.
+    if (now - group.current.at > 500) group.current.id = Symbol('surface-color');
+    group.current.at = now;
+    onValue(color, group.current.id);
+  });
+  return <input type="color" className={colorInput} aria-label={label} title={title} value={shown} onChange={(event) => update(event.target.value)} />;
+}
+
+/** Deslizador + campo numérico de una superficie, con actualizaciones sincronizadas con el fotograma. */
+function FrameSlider({ label, value, min, max, step, onValue }: {
+  label: string; value: number; min: number; max: number; step: number; onValue: (value: number, group?: symbol) => void;
+}) {
+  const group = useRef<symbol | undefined>(undefined);
+  const [shown, update] = useFrameDraft(value, (next) => onValue(next, group.current));
+  return (
+    <div className="flex items-center gap-1">
+      <input type="range" className="min-w-0 flex-1 accent-accent" aria-label={`${label} (control deslizante)`} min={min} max={max} step={step} value={shown}
+        onPointerDown={() => { group.current = Symbol('surface-slider'); }} onPointerUp={() => { group.current = undefined; }}
+        onChange={(event) => update(Number(event.target.value))} />
+      <NumberInput className={`${compact} w-12`} ariaLabel={label} value={shown} min={min} max={max} step={step}
+        onChange={(v) => onValue(Math.min(max, Math.max(min, v)))} />
+    </div>
+  );
+}
+
+/**
+ * Controles compactos de una superficie `z = f(x, y)`: apariencia, malla (wireframe), contorno y dominio propio. Cada
+ * cambio pasa por `actions.editPlane` (reversible con Ctrl+Z); un arrastre de deslizador o de color es una sola entrada.
  */
 function SurfaceControls({ plot, plane, patch }: {
   plot: PlanePlot; plane: PlaneGeometry; patch: (change: Partial<PlanePlot>, group?: symbol) => void;
 }) {
   const r = resolveSurface(plot, plane);
-  const drag = useRef<symbol | undefined>(undefined);
   const eps = 0.001;
-  const slider = (label: string, value: number, min: number, max: number, step: number, apply: (v: number) => Partial<PlanePlot>, percent = false) => {
-    const shown = percent ? Math.round(value * 100) : value;
-    const [lo, hi] = percent ? [min * 100, max * 100] : [min, max];
-    const commit = (v: number) => apply(percent ? v / 100 : v);
-    return (
-      <Mini label={label}>
-        <div className="flex items-center gap-1">
-          <input type="range" className="min-w-0 flex-1 accent-accent" aria-label={`${label} de ${plot.id} (control deslizante)`}
-            min={lo} max={hi} step={percent ? 1 : step} value={shown}
-            onPointerDown={() => { drag.current = Symbol('surface-slider'); }} onPointerUp={() => { drag.current = undefined; }}
-            onChange={(event) => patch(commit(Number(event.target.value)), drag.current)} />
-          <NumberInput className={`${compact} w-12`} ariaLabel={`${label} de ${plot.id}`} value={shown} min={lo} max={hi}
-            step={percent ? 5 : step} onChange={(v) => patch(commit(Math.min(hi, Math.max(lo, v))))} />
-        </div>
-      </Mini>
-    );
-  };
+  const slider = (label: string, value: number, limits: { min: number; max: number }, step: number, apply: (v: number) => Partial<PlanePlot>, percent = false) => (
+    <Mini label={label}>
+      <FrameSlider label={`${label} de ${plot.id}`} value={percent ? Math.round(value * 100) : value}
+        min={percent ? limits.min * 100 : limits.min} max={percent ? limits.max * 100 : limits.max} step={percent ? 1 : step}
+        onValue={(v, group) => patch(apply(percent ? v / 100 : v), group)} />
+    </Mini>
+  );
   // El dominio propio sustituye al antiguo xStart/xEnd de la superficie.
   const setRange = (key: 'xRange' | 'yRange', range: [number, number]) =>
     patch(key === 'xRange' ? { xRange: range, xStart: undefined, xEnd: undefined } : { yRange: range });
@@ -828,6 +880,12 @@ function SurfaceControls({ plot, plane, patch }: {
     </>
   );
   const customDomain = !!plot.xRange || !!plot.yRange || plot.xStart !== undefined || plot.xEnd !== undefined;
+  const width = (label: string, value: number, limits: { min: number; max: number }, key: 'meshWidth' | 'borderWidth') => (
+    <Mini label="Grosor (px)">
+      <NumberInput className={compact} ariaLabel={`${label} de ${plot.id}`} value={value} min={limits.min} max={limits.max} step={0.1}
+        onChange={(v) => patch({ [key]: Math.min(limits.max, Math.max(limits.min, v)) })} />
+    </Mini>
+  );
   return (
     <div className="space-y-1" role="group" aria-label={`Superficie ${plot.id}`}>
       <div className={PLANE_HEADING}>Apariencia</div>
@@ -839,18 +897,16 @@ function SurfaceControls({ plot, plane, patch }: {
           </select>
         </Mini>
         <Mini label="Color">
-          <input type="color" className={colorInput} aria-label={`Color principal de ${plot.id}`} value={plot.color}
-            onChange={(event) => patch({ color: event.target.value })} />
+          <FrameColor label={`Color principal de ${plot.id}`} value={plot.color} onValue={(color, group) => patch({ color }, group)} />
         </Mini>
         {r.colorMode !== 'solid' && (
           <Mini label="Color 2">
-            <input type="color" className={colorInput} aria-label={`Color secundario de ${plot.id}`} value={r.colorB}
-              title={r.colorMode === 'checkerboard' ? 'Segundo color del tablero' : 'Color de la parte alta del degradado'}
-              onChange={(event) => patch({ colorB: event.target.value })} />
+            <FrameColor label={`Color secundario de ${plot.id}`} value={r.colorB} onValue={(colorB, group) => patch({ colorB }, group)}
+              title={r.colorMode === 'checkerboard' ? 'Segundo color del tablero' : 'Color de la parte alta del degradado'} />
           </Mini>
         )}
       </div>
-      {slider('Opacidad de superficie', r.opacity, SURFACE_LIMITS.surfaceOpacity.min, SURFACE_LIMITS.surfaceOpacity.max, 0.05, (v) => ({ surfaceOpacity: v }), true)}
+      {slider('Opacidad de superficie', r.opacity, SURFACE_LIMITS.surfaceOpacity, 0.05, (v) => ({ surfaceOpacity: v }), true)}
 
       <div className={PLANE_HEADING}>Malla (Wireframe)</div>
       <Toggle label="Mostrar malla" checked={r.meshVisible} onChange={(meshVisible) => patch({ meshVisible })} />
@@ -858,19 +914,32 @@ function SurfaceControls({ plot, plane, patch }: {
         <>
           <div className="grid grid-cols-[auto_1fr] items-end gap-1">
             <Mini label="Color">
-              <input type="color" className={colorInput} aria-label={`Color de malla de ${plot.id}`} value={r.meshColor}
-                onChange={(event) => patch({ meshColor: event.target.value })} />
+              <FrameColor label={`Color de malla de ${plot.id}`} value={r.meshColor} onValue={(meshColor, group) => patch({ meshColor }, group)} />
             </Mini>
-            <Mini label="Grosor (px)">
-              <NumberInput className={compact} ariaLabel={`Grosor de malla de ${plot.id}`} value={r.meshWidth}
-                min={SURFACE_LIMITS.meshWidth.min} max={SURFACE_LIMITS.meshWidth.max} step={0.1}
-                onChange={(v) => patch({ meshWidth: Math.min(SURFACE_LIMITS.meshWidth.max, Math.max(SURFACE_LIMITS.meshWidth.min, v)) })} />
-            </Mini>
+            {width('Grosor de malla', r.meshWidth, SURFACE_LIMITS.meshWidth, 'meshWidth')}
           </div>
-          {slider('Opacidad de malla', r.meshOpacity, SURFACE_LIMITS.meshOpacity.min, SURFACE_LIMITS.meshOpacity.max, 0.05, (v) => ({ meshOpacity: v }), true)}
+          {slider('Opacidad de malla', r.meshOpacity, SURFACE_LIMITS.meshOpacity, 0.05, (v) => ({ meshOpacity: v }), true)}
         </>
       )}
-      {slider('Resolución', r.resolution, SURFACE_LIMITS.resolution.min, SURFACE_LIMITS.resolution.max, 1, (v) => ({ resolution: Math.round(v) }))}
+      {slider('Resolución', r.resolution, SURFACE_LIMITS.resolution, 1, (v) => ({ resolution: Math.round(v) }))}
+
+      <div className={PLANE_HEADING}>Contorno perimetral</div>
+      <Toggle label="Mostrar contorno" checked={r.borderVisible} onChange={(borderVisible) => patch({ borderVisible })} />
+      {r.borderVisible && (
+        <>
+          <div className="grid grid-cols-[auto_1fr] items-end gap-1">
+            <Mini label="Color">
+              <FrameColor label={`Color de contorno de ${plot.id}`} value={r.borderColor} onValue={(borderColor, group) => patch({ borderColor }, group)}
+                title="Por defecto, el color principal de la superficie" />
+            </Mini>
+            {width('Grosor de contorno', r.borderWidth, SURFACE_LIMITS.borderWidth, 'borderWidth')}
+          </div>
+          {slider('Opacidad de contorno', r.borderOpacity, SURFACE_LIMITS.borderOpacity, 0.05, (v) => ({ borderOpacity: v }), true)}
+          {plot.borderColor !== undefined && (
+            <button className="text-[11px] text-accent-light underline" onClick={() => patch({ borderColor: undefined })}>usar color de la superficie</button>
+          )}
+        </>
+      )}
 
       <div className={PLANE_HEADING}>Dominio propio (opcional)</div>
       <div className="grid grid-cols-2 gap-1">
@@ -920,8 +989,18 @@ function PlaneInspector() {
   const dragGroup = useRef<symbol>(Symbol('plane-3d'));
   // Plano destino elegido para proyectar cada curva 3D (por id de gráfica).
   const [projectionTarget, setProjectionTarget] = useState<Record<string, ProjectionPlaneId>>({});
+  // Tarjetas de funciones/superficies/curvas abiertas: todas empiezan minimizadas (y se reinician al cambiar de plano).
+  const [cards, setCards] = useState<{ owner: string; open: string[] }>({ owner: '', open: [] });
   if (!object?.plane) return null;
   const p = object.plane;
+  const openCards = cards.owner === object.id ? cards.open : [];
+  const toggleCard = (id: string) =>
+    setCards({ owner: object.id, open: openCards.includes(id) ? openCards.filter((entry) => entry !== id) : [...openCards, id] });
+  /** Añade una gráfica y deja su tarjeta abierta para editarla. */
+  const addPlot = (plot: PlanePlot, extra: Partial<PlaneGeometry> = {}) => {
+    set({ plots: [...(p.plots ?? []), plot], ...extra });
+    setCards({ owner: object.id, open: [...openCards, plot.id] });
+  };
   const set = (patch: Partial<PlaneGeometry>) => actions.editPlane(object, patch);
   const tilt = p.tiltAngle ?? 0;
   const yaw = p.yawAngle ?? 0;
@@ -1050,17 +1129,29 @@ function PlaneInspector() {
           ? !!compileParametric(plot.xExpr ?? '') && !!compileParametric(plot.yExpr ?? '') && !!compileParametric(plot.zExpr ?? '')
           : surface ? !!compileExpression2(plot.expression) : !!compileExpression(plot.expression);
         const target = projectionTarget[plot.id] ?? 'xy';
+        const expanded = openCards.includes(plot.id);
+        const summary = curve ? 'Curva 3D (x(t), y(t), z(t))' : `${surface ? 'z' : 'y'} = ${plot.expression.trim() || '…'}`;
         return (
           <div key={plot.id} className="space-y-1 rounded border border-bezel p-1">
             <div className="flex items-center gap-1">
               <input type="checkbox" aria-label={`Mostrar ${plot.id}`} checked={plot.visible} onChange={(event) => patch({ visible: event.target.checked })} />
               <span className="shrink-0 font-mono text-[10px] text-slate-500">{plot.id}</span>
-              {curve
-                ? <span className="min-w-0 flex-1 truncate text-[10px] text-slate-400">Curva 3D (x(t), y(t), z(t))</span>
-                : <CommitInput label={`Expresión de ${plot.id}`} value={plot.expression} placeholder={surface ? 'sin(x)*cos(y)' : '2*x + 1'}
-                  invalid={!valid} onCommit={(expression) => patch({ expression })} />}
-              <input type="color" className={colorInput} aria-label={`Color de ${plot.id}`} value={plot.color}
-                onChange={(event) => patch({ color: event.target.value })} />
+              {expanded && !curve
+                ? <CommitInput label={`Expresión de ${plot.id}`} value={plot.expression} placeholder={surface ? 'sin(x)*cos(y)' : '2*x + 1'}
+                  invalid={!valid} onCommit={(expression) => patch({ expression })} />
+                : (
+                  <button type="button" className={`min-w-0 flex-1 truncate text-left text-[11px] ${valid ? 'text-slate-300' : 'text-rose-300'}`}
+                    title={valid ? summary : `${summary} (expresión no válida)`} aria-label={`Expandir ${plot.id}`} aria-expanded={expanded}
+                    onClick={() => toggleCard(plot.id)}>
+                    {summary}
+                  </button>
+                )}
+              <FrameColor label={`Color de ${plot.id}`} value={plot.color} onValue={(color, group) => patch({ color }, group)} />
+              <button type="button" className="shrink-0 text-slate-400 hover:text-slate-100" aria-expanded={expanded}
+                aria-label={expanded ? `Contraer ${plot.id}` : `Expandir ${plot.id}`} title={expanded ? 'Minimizar' : 'Expandir para editar'}
+                onClick={() => toggleCard(plot.id)}>
+                {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </button>
               <button className="shrink-0 text-slate-400 hover:text-rose-300" title="Eliminar función" aria-label={`Eliminar ${plot.id}`}
                 onClick={() => {
                   set({ plots: (p.plots ?? []).filter((entry) => entry.id !== plot.id) });
@@ -1072,6 +1163,7 @@ function PlaneInspector() {
                 <Trash2 size={12} />
               </button>
             </div>
+            {expanded && (<>
             {!valid && (
               <p className="text-[10px] text-rose-300">
                 Expresión no válida (usa {curve ? 't' : surface ? 'x, y' : 'x'}, + - * / ^, sin, cos, tan, sqrt, abs, ln, log, exp, pi, e).
@@ -1156,21 +1248,22 @@ function PlaneInspector() {
               </div>
             )}
             <PlaneExitButtons object={object} subElementId={`plot:${plot.id}`} />
+            </>)}
           </div>
         );
       })}
-      <button className={btn} disabled={(p.plots?.length ?? 0) >= 50} onClick={() => set({ plots: [...(p.plots ?? []), newPlot(p)] })}>
+      <button className={btn} disabled={(p.plots?.length ?? 0) >= 50} onClick={() => addPlot(newPlot(p))}>
         + Función / Recta f(x)
       </button>
       <button className={btn} disabled={(p.plots?.length ?? 0) >= 50}
         title="Superficie z = f(x, y), p. ej. sin(x)*cos(y) o x^2 + y^2: malla con degradado de altura (se ve desde arriba hasta inclinar la cámara)"
-        onClick={() => set({ plots: [...(p.plots ?? []), newSurface(p)] })}>
+        onClick={() => addPlot(newSurface(p))}>
         + Superficie z = f(x, y)
       </button>
 
       <button className={btn} disabled={(p.plots?.length ?? 0) >= 50}
         title="Curva paramétrica (x(t), y(t), z(t)), p. ej. la intersección de un cilindro y un plano: se puede proyectar animada sobre XY, XZ o YZ"
-        onClick={() => set({ plots: [...(p.plots ?? []), newCurve3d(p)], enable3D: true })}>
+        onClick={() => addPlot(newCurve3d(p), { enable3D: true })}>
         + Curva 3D (x(t), y(t), z(t))
       </button>
       <select className={compact} aria-label="Ejemplos rápidos de curvas 3D" value="" disabled={(p.plots?.length ?? 0) >= 50}
@@ -1178,7 +1271,7 @@ function PlaneInspector() {
           const example = CURVE3D_EXAMPLES.find((entry) => entry.id === event.target.value);
           if (!example) return;
           const { id: _id, label: _label, ...fields } = example;
-          set({ plots: [...(p.plots ?? []), { ...newCurve3d(p), ...fields }], enable3D: true });
+          addPlot({ ...newCurve3d(p), ...fields }, { enable3D: true });
         }}>
         <option value="">Ejemplos rápidos de curva 3D…</option>
         {CURVE3D_EXAMPLES.map((example) => <option key={example.id} value={example.id}>{example.label}</option>)}

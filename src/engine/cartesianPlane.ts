@@ -179,6 +179,10 @@ function surfaceFields(item: Record<string, unknown>): Partial<PlanePlot> {
     resolution: resolution === undefined ? undefined : Math.round(resolution),
     colorMode: mode,
     colorB: optionalHex(item.colorB),
+    borderVisible: typeof item.borderVisible === 'boolean' ? item.borderVisible : undefined,
+    borderColor: optionalHex(item.borderColor),
+    borderWidth: num(item.borderWidth, SURFACE_LIMITS.borderWidth),
+    borderOpacity: num(item.borderOpacity, SURFACE_LIMITS.borderOpacity),
     xRange: optionalRange(item.xRange),
     yRange: optionalRange(item.yRange),
   };
@@ -610,7 +614,7 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
 
   // Gráficas f(x): ~200 muestras en [xStart, xEnd], cortes en asíntotas/indefinidos y recorte al área del plano.
   const plotPaths: string[] = [];
-  const surfacePaths: string[] = surfaceLayer(p.plots ?? [], p, makeProjector(p, 0, 0));
+  const surfacePaths: string[] = surfaceLayer(p.plots ?? [], p, makeProjector(p, 0, 0), '2d');
   for (const plot of p.plots ?? []) {
     if (plot.kind === 'z_of_xy') {
       // Superficies z = f(x, y) vistas desde arriba (cenital): se dibujan juntas tras el bucle (`surfaceLayer`).
@@ -820,6 +824,7 @@ export function surfacePalette(color: string, colorB?: string) {
 export interface ResolvedSurface {
   opacity: number; meshVisible: boolean; meshColor: string; meshWidth: number; meshOpacity: number; resolution: number;
   colorMode: SurfaceColorMode; colorB: string;
+  borderVisible: boolean; borderColor: string; borderWidth: number; borderOpacity: number;
   /** Dominio efectivo (recortado al del plano); válido solo si `x1 > x0` e `y1 > y0`. */
   x0: number; x1: number; y0: number; y1: number;
 }
@@ -838,6 +843,10 @@ export function resolveSurface(plot: PlanePlot, p: Pick<PlaneGeometry, 'xMin' | 
     resolution: Math.round(num(plot.resolution, SURFACE_DEFAULTS.resolution, SURFACE_LIMITS.resolution)),
     colorMode: plot.colorMode ?? SURFACE_DEFAULTS.colorMode,
     colorB: plot.colorB ?? mixHex(plot.color, [0, 0, 0], 0.45),
+    borderVisible: plot.borderVisible ?? SURFACE_DEFAULTS.borderVisible,
+    borderColor: plot.borderColor ?? plot.color,
+    borderWidth: num(plot.borderWidth, SURFACE_DEFAULTS.borderWidth, SURFACE_LIMITS.borderWidth),
+    borderOpacity: num(plot.borderOpacity, SURFACE_DEFAULTS.borderOpacity, SURFACE_LIMITS.borderOpacity),
     x0: clamp(xr[0], p.xMin, p.xMax), x1: clamp(xr[1], p.xMin, p.xMax),
     y0: clamp(yr[0], p.yMin, p.yMax), y1: clamp(yr[1], p.yMin, p.yMax),
   };
@@ -852,29 +861,33 @@ interface SurfaceSpec {
   fn: (x: number, y: number) => number;
   r: ResolvedSurface;
 }
-interface SurfaceCell { surface: string; depth: number; polygon: string; edges: string }
+/** Celda ya proyectada (solo geometría, sin estilo): `pts` = 4 esquinas `x,y`, `edges` = máscara de lados del borde original. */
+interface GeomCell { surface: string; depth: number; t: number; parity: number; edges: number; pts: number[] }
+interface SurfaceGeometry {
+  /** Ordenadas de lejos a cerca. */
+  cells: GeomCell[];
+  /** Contorno perimetral proyectado de cada superficie (lista de puntos `[x, y]`, `null` = hueco por valor no finito). */
+  borders: Map<string, ([number, number] | null)[]>;
+}
+
+/** Caché LRU de la geometría: arrastrar un color o un deslizador de estilo no recalcula mallas, cruces ni proyección. */
+const SURFACE_CACHE_SIZE = 6;
+const surfaceCache = new Map<string, SurfaceGeometry>();
 
 /**
- * Todas las superficies `z = f(x, y)` visibles del plano en una sola lista de celdas proyectadas, ordenadas de lejos a
- * cerca (algoritmo del pintor unificado): así dos superficies que se cruzan se intercalan en su profundidad real y
- * ninguna tapa por completo a la otra. Las celdas que contienen el cruce con otra superficie se subdividen
- * (hasta `SURFACE_MAX_SPLIT` niveles) para que el cruce sea nítido. Las celdas totalmente fuera de `[zMin, zMax]` se
- * omiten y las parciales se recortan.
- *
- * Devuelve un grupo `data-mm-sub="plot:<id>"` por tramo consecutivo de celdas de la misma superficie (con una sola
- * superficie, exactamente uno). En un tramo posterior de la misma superficie el atributo pasa a `data-mm-part`, de
- * modo que el selector de sub-elementos del motor solo encuentra el primero.
+ * Geometría de todas las superficies `z = f(x, y)` visibles: evaluación de las mallas, proyección, detección de cruces y
+ * subdivisión recursiva. Depende solo de (expresiones, dominios, resolución, cámara, tamaño y rangos del plano), no de colores.
  */
-function surfaceLayer(plots: readonly PlanePlot[], p: PlaneGeometry, proj: PlaneProjector): string[] {
+function surfaceGeometry(specs: SurfaceSpec[], p: PlaneGeometry, proj: PlaneProjector, view: string): SurfaceGeometry {
   const { zMin, zMax } = zAxisOf(p);
-  const specs: SurfaceSpec[] = [];
-  for (const plot of plots) {
-    if (!plot.visible || plot.kind !== 'z_of_xy') continue;
-    const fn = compileExpression2(plot.expression);
-    const r = resolveSurface(plot, p);
-    if (fn && r.x1 > r.x0 && r.y1 > r.y0) specs.push({ plot, fn, r });
+  const key = JSON.stringify([view, p.width, p.height, p.xMin, p.xMax, p.yMin, p.yMax, zMin, zMax,
+    specs.map(({ plot, r }) => [plot.id, plot.expression, r.x0, r.x1, r.y0, r.y1, r.resolution])]);
+  const hit = surfaceCache.get(key);
+  if (hit) {
+    surfaceCache.delete(key);
+    surfaceCache.set(key, hit);
+    return hit;
   }
-  if (!specs.length) return [];
   const eps = (zMax - zMin) * 1e-6;
   const zAt = (spec: SurfaceSpec, x: number, y: number) => {
     const { r } = spec;
@@ -882,11 +895,9 @@ function surfaceLayer(plots: readonly PlanePlot[], p: PlaneGeometry, proj: Plane
     const v = spec.fn(x, y);
     return Number.isFinite(v) ? clamp(v, zMin, zMax) : NaN;
   };
-  const cells: SurfaceCell[] = [];
-
-  const addCell = (spec: SurfaceSpec, xa: number, xb: number, ya: number, yb: number, edges: boolean[], parity: number, level: number) => {
+  const cells: GeomCell[] = [];
+  const addCell = (spec: SurfaceSpec, xa: number, xb: number, ya: number, yb: number, edges: number, parity: number, level: number) => {
     if (cells.length >= SURFACE_MAX_CELLS) return;
-    const { plot, r } = spec;
     const xs = [xa, xb, xb, xa];
     const ys = [ya, ya, yb, yb];
     const raw = xs.map((x, k) => spec.fn(x, ys[k]));
@@ -903,69 +914,131 @@ function surfaceLayer(plots: readonly PlanePlot[], p: PlaneGeometry, proj: Plane
       if (crossing) {
         const xm = (xa + xb) / 2;
         const ym = (ya + yb) / 2;
-        const [e0, e1, e2, e3] = edges;
-        addCell(spec, xa, xm, ya, ym, [e0, false, false, e3], parity, level + 1);
-        addCell(spec, xm, xb, ya, ym, [e0, e1, false, false], parity, level + 1);
-        addCell(spec, xm, xb, ym, yb, [false, e1, e2, false], parity, level + 1);
-        addCell(spec, xa, xm, ym, yb, [false, false, e2, e3], parity, level + 1);
+        // Bits de `edges`: 1 = y mínima, 2 = x máxima, 4 = y máxima, 8 = x mínima.
+        addCell(spec, xa, xm, ya, ym, (edges & 1) | (edges & 8), parity, level + 1);
+        addCell(spec, xm, xb, ya, ym, (edges & 1) | (edges & 2), parity, level + 1);
+        addCell(spec, xm, xb, ym, yb, (edges & 2) | (edges & 4), parity, level + 1);
+        addCell(spec, xa, xm, ym, yb, (edges & 4) | (edges & 8), parity, level + 1);
         return;
       }
     }
     const q = xs.map((x, k) => proj.at(x, ys[k], zc[k]));
-    const meanZ = zc.reduce((sum, v) => sum + v, 0) / 4;
-    const t = (meanZ - zMin) / (zMax - zMin);
-    let fill = plot.color;
-    if (r.colorMode === 'height-gradient') fill = plot.colorB ? mixHex(plot.color, hexRgb(plot.colorB), t) : heightColor(plot.color, t);
-    else if (r.colorMode === 'checkerboard') fill = parity === 0 ? plot.color : r.colorB;
-    const point = (k: number) => `${f(q[k].x)},${f(q[k].y)}`;
-    let edgePath = '';
-    if (r.meshVisible) {
-      edges.forEach((on, k) => {
-        if (on) edgePath += `M${point(k)}L${point((k + 1) % 4)}`;
-      });
-    }
     cells.push({
-      surface: plot.id,
+      surface: spec.plot.id,
       depth: q.reduce((sum, c) => sum + c.depth, 0) / 4,
-      polygon: `<polygon points="${[0, 1, 2, 3].map(point).join(' ')}" fill="${fill}" fill-opacity="${f(r.opacity)}" stroke="none"/>`,
-      edges: edgePath
-        ? `<path d="${edgePath}" fill="none" stroke="${r.meshColor}" stroke-opacity="${f(r.meshOpacity)}" stroke-width="${f(r.meshWidth)}" stroke-linecap="round"/>`
-        : '',
+      t: (zc.reduce((sum, v) => sum + v, 0) / 4 - zMin) / (zMax - zMin),
+      parity, edges,
+      pts: [q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y, q[3].x, q[3].y],
     });
   };
-
+  const borders = new Map<string, ([number, number] | null)[]>();
   for (const spec of specs) {
     const { r } = spec;
     const N = r.resolution;
     for (let i = 0; i < N; i++) {
       for (let j = 0; j < N; j++) {
         addCell(spec, r.x0 + ((r.x1 - r.x0) * i) / N, r.x0 + ((r.x1 - r.x0) * (i + 1)) / N,
-          r.y0 + ((r.y1 - r.y0) * j) / N, r.y0 + ((r.y1 - r.y0) * (j + 1)) / N, [true, true, true, true], (i + j) % 2, 0);
+          r.y0 + ((r.y1 - r.y0) * j) / N, r.y0 + ((r.y1 - r.y0) * (j + 1)) / N, 15, (i + j) % 2, 0);
       }
     }
+    // Perímetro: y mínima (x creciente) → x máxima (y creciente) → y máxima (x decreciente) → x mínima (y decreciente).
+    const S = Math.min(144, N * 4);
+    const along = (k: number, from: number, to: number) => from + ((to - from) * k) / S;
+    const edge: [number, number][] = [];
+    for (let k = 0; k < S; k++) edge.push([along(k, r.x0, r.x1), r.y0]);
+    for (let k = 0; k < S; k++) edge.push([r.x1, along(k, r.y0, r.y1)]);
+    for (let k = 0; k < S; k++) edge.push([along(k, r.x1, r.x0), r.y1]);
+    for (let k = 0; k < S; k++) edge.push([r.x0, along(k, r.y1, r.y0)]);
+    borders.set(spec.plot.id, edge.map(([x, y]) => {
+      const z = spec.fn(x, y);
+      if (!Number.isFinite(z)) return null;
+      const c = proj.at(x, y, clamp(z, zMin, zMax));
+      return [c.x, c.y] as [number, number];
+    }));
   }
-  if (!cells.length) return [];
   cells.sort((a, b) => a.depth - b.depth);
-  const seen = new Set<string>();
-  const groups: string[] = [];
-  let run: string[] = [];
-  let runId = '';
-  const flush = () => {
-    if (!run.length) return;
-    const attr = seen.has(runId) ? 'data-mm-part' : 'data-mm-sub';
-    seen.add(runId);
-    groups.push(`<g ${attr}="plot:${runId}">${run.join('')}</g>`);
-    run = [];
-  };
-  for (const cell of cells) {
-    if (cell.surface !== runId) {
-      flush();
-      runId = cell.surface;
+  const geometry: SurfaceGeometry = { cells, borders };
+  surfaceCache.set(key, geometry);
+  while (surfaceCache.size > SURFACE_CACHE_SIZE) surfaceCache.delete(surfaceCache.keys().next().value as string);
+  return geometry;
+}
+
+/** Contorno perimetral como un trazado cerrado (se abre en los huecos de valores no finitos). */
+function borderPath(points: ([number, number] | null)[]): string {
+  let d = '';
+  let open = false;
+  for (const point of points) {
+    if (!point) {
+      open = false;
+      continue;
     }
-    run.push(cell.polygon + cell.edges);
+    d += `${open ? 'L' : 'M'}${f(point[0])},${f(point[1])}`;
+    open = true;
   }
-  flush();
-  return groups;
+  return points.every(Boolean) ? `${d}Z` : d;
+}
+
+/**
+ * Todas las superficies `z = f(x, y)` visibles del plano en una sola lista de celdas proyectadas, ordenadas de lejos a
+ * cerca (algoritmo del pintor unificado): así dos superficies que se cruzan se intercalan en su profundidad real y
+ * ninguna tapa por completo a la otra. Las celdas que contienen el cruce con otra superficie se subdividen
+ * (hasta `SURFACE_MAX_SPLIT` niveles) para que el cruce sea nítido. Las celdas totalmente fuera de `[zMin, zMax]` se
+ * omiten y las parciales se recortan.
+ *
+ * La geometría (costosa) sale de `surfaceGeometry` y se cachea; aquí solo se aplica el estilo (colores, opacidad, malla
+ * y contorno), que es barato. El contorno perimetral se dibuja tras el último tramo de su superficie, con independencia
+ * de `meshVisible`.
+ *
+ * Devuelve un grupo `data-mm-sub="plot:<id>"` por tramo consecutivo de celdas de la misma superficie (con una sola
+ * superficie, exactamente uno). En un tramo posterior de la misma superficie el atributo pasa a `data-mm-part`, de
+ * modo que el selector de sub-elementos del motor solo encuentra el primero.
+ */
+function surfaceLayer(plots: readonly PlanePlot[], p: PlaneGeometry, proj: PlaneProjector, view: string): string[] {
+  const specs: SurfaceSpec[] = [];
+  for (const plot of plots) {
+    if (!plot.visible || plot.kind !== 'z_of_xy') continue;
+    const fn = compileExpression2(plot.expression);
+    const r = resolveSurface(plot, p);
+    if (fn && r.x1 > r.x0 && r.y1 > r.y0) specs.push({ plot, fn, r });
+  }
+  if (!specs.length) return [];
+  const { cells, borders } = surfaceGeometry(specs, p, proj, view);
+  if (!cells.length) return [];
+  const byId = new Map(specs.map((spec) => [spec.plot.id, spec]));
+  const runs: { id: string; items: string[] }[] = [];
+  for (const cell of cells) {
+    const { plot, r } = byId.get(cell.surface) as SurfaceSpec;
+    if (runs[runs.length - 1]?.id !== cell.surface) runs.push({ id: cell.surface, items: [] });
+    let fill = plot.color;
+    if (r.colorMode === 'height-gradient') fill = plot.colorB ? mixHex(plot.color, hexRgb(plot.colorB), cell.t) : heightColor(plot.color, cell.t);
+    else if (r.colorMode === 'checkerboard') fill = cell.parity === 0 ? plot.color : r.colorB;
+    const point = (k: number) => `${f(cell.pts[2 * k])},${f(cell.pts[2 * k + 1])}`;
+    let item = `<polygon points="${point(0)} ${point(1)} ${point(2)} ${point(3)}" fill="${fill}" fill-opacity="${f(r.opacity)}" stroke="none"/>`;
+    if (r.meshVisible) {
+      let d = '';
+      for (let k = 0; k < 4; k++) if (cell.edges & (1 << k)) d += `M${point(k)}L${point((k + 1) % 4)}`;
+      if (d) item += `<path d="${d}" fill="none" stroke="${r.meshColor}" stroke-opacity="${f(r.meshOpacity)}" stroke-width="${f(r.meshWidth)}" stroke-linecap="round"/>`;
+    }
+    runs[runs.length - 1].items.push(item);
+  }
+  // Contorno perimetral: al final del último tramo de cada superficie (encima de sus propias celdas).
+  const lastRun = new Map<string, number>();
+  runs.forEach((run, index) => lastRun.set(run.id, index));
+  for (const spec of specs) {
+    const index = lastRun.get(spec.plot.id);
+    const points = borders.get(spec.plot.id);
+    if (index === undefined || !points || !spec.r.borderVisible) continue;
+    const d = borderPath(points);
+    if (d) {
+      runs[index].items.push(`<path d="${d}" fill="none" stroke="${spec.r.borderColor}" stroke-opacity="${f(spec.r.borderOpacity)}" stroke-width="${f(spec.r.borderWidth)}" stroke-linejoin="round" stroke-linecap="round"/>`);
+    }
+  }
+  const seen = new Set<string>();
+  return runs.map((run) => {
+    const attr = seen.has(run.id) ? 'data-mm-part' : 'data-mm-sub';
+    seen.add(run.id);
+    return `<g ${attr}="plot:${run.id}">${run.items.join('')}</g>`;
+  });
 }
 
 // ------------------------------------------------------------------ curvas paramétricas 3D y su proyección
@@ -1259,7 +1332,7 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: re
   // Gráficas: curvas y = f(x) acostadas en el plano z = z0 (recortadas a la caja) y superficies z = f(x, y).
   const ky = H / (p.yMax - p.yMin);
   const plotPaths: string[] = [];
-  const surfacePaths: string[] = surfaceLayer(p.plots ?? [], p, proj);
+  const surfacePaths: string[] = surfaceLayer(p.plots ?? [], p, proj, `${tilt},${yaw}`);
   const tol = 1e-9;
   for (const plot of p.plots ?? []) {
     if (!plot.visible) continue;

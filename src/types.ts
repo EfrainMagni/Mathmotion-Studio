@@ -776,6 +776,11 @@ export interface PlanePlot {
   resolution?: number;
   colorMode?: SurfaceColorMode;
   colorB?: string;
+  /** Contorno perimetral exterior de la superficie, independiente de la malla (`borderColor` por defecto = `color`). */
+  borderVisible?: boolean;
+  borderColor?: string;
+  borderWidth?: number;
+  borderOpacity?: number;
   xRange?: [number, number];
   yRange?: [number, number];
   visible: boolean;
@@ -785,10 +790,12 @@ export type SurfaceColorMode = 'height-gradient' | 'solid' | 'checkerboard';
 export const SURFACE_COLOR_MODES: readonly SurfaceColorMode[] = ['height-gradient', 'solid', 'checkerboard'];
 export const SURFACE_DEFAULTS = {
   surfaceOpacity: 0.65, meshVisible: true, meshColor: '#FFFFFF', meshWidth: 0.6, meshOpacity: 0.35, resolution: 18,
+  borderVisible: true, borderWidth: 1.8, borderOpacity: 0.9,
   colorMode: 'height-gradient' as SurfaceColorMode,
 } as const;
 export const SURFACE_LIMITS = {
   surfaceOpacity: { min: 0, max: 1 }, meshWidth: { min: 0.2, max: 3 }, meshOpacity: { min: 0, max: 1 }, resolution: { min: 6, max: 36 },
+  borderWidth: { min: 0.5, max: 6 }, borderOpacity: { min: 0, max: 1 },
 } as const;
 
 /** Punto coordenado `(x, y)` dentro de un plano (estilo `Dot(plane.c2p(x, y))`). */
