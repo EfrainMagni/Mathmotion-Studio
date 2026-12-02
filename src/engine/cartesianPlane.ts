@@ -772,6 +772,21 @@ const svgLine = (x1: number, y1: number, x2: number, y2: number, color: string, 
   `<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}" stroke="${color}" stroke-width="${width}" stroke-opacity="${opacity}" stroke-linecap="${cap}" fill="none"/>`;
 const svgText = (x: number, y: number, anchor: string, size: number, color: string, content: string, italic = false, opacity = 1) =>
   `<text x="${f(x)}" y="${f(y)}" text-anchor="${anchor}" font-family="${SERIF}" font-size="${f(size)}"${italic ? ' font-style="italic"' : ''} fill="${color}"${opacity < 1 ? ` fill-opacity="${f(opacity)}"` : ''} xml:space="preserve">${escapeXml(content)}</text>`;
+/** Base afín de un texto en pantalla (y hacia abajo): `u` = dirección de lectura, `v` = dirección «abajo» del texto. */
+interface TextBasis { ux: number; uy: number; vx: number; vy: number }
+/**
+ * Texto con su base afín: se ancla en `at + u·dx + v·dy` y se transforma con `matrix(...)` alrededor de ese punto.
+ * Con la base identidad (`u = (1,0)`, `v = (0,1)`) no añade `transform`: queda idéntico al texto plano.
+ */
+const svgTextB = (at: Projected, dx: number, dy: number, b: TextBasis, anchor: string, size: number, color: string, content: string, italic = false, opacity = 1) => {
+  const x = at.x + b.ux * dx + b.vx * dy;
+  const y = at.y + b.uy * dx + b.vy * dy;
+  const identity = Math.abs(b.ux - 1) < 1e-6 && Math.abs(b.uy) < 1e-6 && Math.abs(b.vx) < 1e-6 && Math.abs(b.vy - 1) < 1e-6;
+  const text = svgText(x, y, anchor, size, color, content, italic, opacity);
+  if (identity) return text;
+  const m = [b.ux, b.uy, b.vx, b.vy, x - b.ux * x - b.vx * y, y - b.uy * x - b.vy * y].map(f).join(' ');
+  return text.replace('<text ', `<text transform="matrix(${m})" `);
+};
 const phaseGroup = (phase: string, layer: string, items: string[], extra = '') =>
   items.length ? `<g data-mm-phase="${phase}" data-mm-layer="${layer}"${extra}>${items.join('')}</g>` : '';
 
@@ -814,6 +829,22 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
   const opY = edgeFade(Math.hypot(sy, cp * cy));
   const activeXZ = wXZ >= wYZ;
 
+  // Bases afines (vectores unitarios proyectados, y hacia abajo) para acostar el texto en su plano.
+  const sp = Math.sin(tilt * RAD);
+  const ex = [cy, cp * sy];
+  const ey = [sy, -cp * cy];
+  // Nunca invertido: si la dirección de lectura apunta a la izquierda, la base gira 180° (el determinante es cos φ ≥ 0).
+  const orient = (u: number[], v: number[]): TextBasis =>
+    u[0] < -1e-9 ? { ux: -u[0], uy: -u[1], vx: -v[0], vy: -v[1] } : { ux: u[0], uy: u[1], vx: v[0], vy: v[1] };
+  /** Texto de X / Y: acostado en el plano XY (se lee a lo largo de X) y, hacia el perfil, en el plano vertical activo. */
+  const floorBasis = (read: 'x' | 'y') => {
+    const u = read === 'x' ? ex : ey;
+    const vFloor = read === 'x' ? [-ey[0], -ey[1]] : [ex[0], ex[1]];
+    return orient(u, [vFloor[0] * (1 - side), vFloor[1] * (1 - side) + sp * side]);
+  };
+  /** Texto de Z: en el plano vertical del eje Z (arriba = eje Z proyectado; se lee a lo largo del eje horizontal activo). */
+  const zBasis = () => orient(Math.abs(cy) >= Math.abs(sy) ? ex : ey, [0, Math.max(sp, 0.35)]);
+
   // Cuadrícula sobre el plano z = z0.
   const sub: string[] = [];
   const main: string[] = [];
@@ -851,12 +882,13 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
     const tipLength = Math.min(9 + 3.2 * p.axisWidth, Math.min(W, H) / 4);
     const any = p.arrowTips !== 'none';
     const both = p.arrowTips === 'both';
-    const drawAxis = (from: Projected, to: Projected, color: string, key: string, opacity: number) => {
+    const drawAxis = (from: Projected, to: Projected, color: string, key: string, opacity: number, nominal: number) => {
       const len = Math.hypot(to.x - from.x, to.y - from.y);
       if (len < 1e-3 || opacity <= 0) return;
       const ux = (to.x - from.x) / len;
       const uy = (to.y - from.y) / len;
-      const tl = Math.min(tipLength, len / 3);
+      // La punta escala con el acortamiento del eje en perspectiva (mínimo 35 % para que no desaparezca).
+      const tl = Math.min(tipLength * clamp(len / nominal, 0.35, 1), len / 3);
       const inset = tl * NOTCH;
       axis.push(svgLine(
         from.x + (both ? ux * inset : 0), from.y + (both ? uy * inset : 0),
@@ -870,9 +902,9 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
     const xEnd = proj.at(p.xMax, ay0, z0);
     const yEnd = proj.at(ax0, p.yMax, z0);
     const zEnd = proj.at(ax0, ay0, zMax);
-    drawAxis(proj.at(p.xMin, ay0, z0), xEnd, p.axisColor, 'x', opX);
-    drawAxis(proj.at(ax0, p.yMin, z0), yEnd, p.axisColor, 'y', opY);
-    drawAxis(proj.at(ax0, ay0, zMin), zEnd, zColor, 'z', zOp);
+    drawAxis(proj.at(p.xMin, ay0, z0), xEnd, p.axisColor, 'x', opX, W);
+    drawAxis(proj.at(ax0, p.yMin, z0), yEnd, p.axisColor, 'y', opY, H);
+    drawAxis(proj.at(ax0, ay0, zMin), zEnd, zColor, 'z', zOp, ((zMax - zMin) * H) / (p.yMax - p.yMin));
 
     const half = p.showTicks ? p.tickLength / 2 : 0;
     const crosses = (min: number, max: number) => min <= 0 && max >= 0;
@@ -898,42 +930,40 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number): string {
       }
     }
     if (p.showNumbers) {
+      const bx = floorBasis('x');
       for (const { value, main: isMain } of xs) {
         if (!isMain || opX <= 0.01 || (value === 0 && crosses(p.xMin, p.xMax))) continue;
-        const c = proj.at(value, ay0, z0);
-        labels.push(svgText(c.x, c.y + half + 5 + p.numberSize * 0.76, 'middle', p.numberSize, p.numberColor, formatPlaneNumber(value, xStep), false, opX));
+        labels.push(svgTextB(proj.at(value, ay0, z0), 0, half + 5 + p.numberSize * 0.76, bx, 'middle', p.numberSize, p.numberColor, formatPlaneNumber(value, xStep), false, opX));
       }
+      // En YZ el eje Y es horizontal: sus números van debajo del eje y se leen a lo largo de Y, como los de X.
+      const yInYZ = side > 0.5 && !activeXZ;
+      const by = floorBasis(yInYZ ? 'y' : 'x');
       for (const { value, main: isMain } of ys) {
         if (!isMain || opY <= 0.01 || (value === 0 && crosses(p.yMin, p.yMax))) continue;
         const c = proj.at(ax0, value, z0);
-        // En YZ el eje Y es horizontal: sus números van debajo del eje, como los de X.
-        if (side > 0.5 && !activeXZ) {
-          labels.push(svgText(c.x, c.y + half + 5 + p.numberSize * 0.76, 'middle', p.numberSize, p.numberColor, formatPlaneNumber(value, yStep), false, opY));
-        } else {
-          labels.push(svgText(c.x - half - 6, c.y + p.numberSize * 0.34, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, yStep)));
-        }
+        if (yInYZ) labels.push(svgTextB(c, 0, half + 5 + p.numberSize * 0.76, by, 'middle', p.numberSize, p.numberColor, formatPlaneNumber(value, yStep), false, opY));
+        else labels.push(svgTextB(c, -half - 6, p.numberSize * 0.34, by, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, yStep)));
       }
       if (zOp > 0) {
+        const bz = zBasis();
         for (const { value, main: isMain } of zs) {
           if (!isMain || (value === 0 && crosses(zMin, zMax))) continue;
-          const c = proj.at(ax0, ay0, value);
-          labels.push(svgText(c.x - half - 6, c.y + p.numberSize * 0.34, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, zStepD), false, zOp));
+          labels.push(svgTextB(proj.at(ax0, ay0, value), -half - 6, p.numberSize * 0.34, bz, 'end', p.numberSize, p.numberColor, formatPlaneNumber(value, zStepD), false, zOp));
         }
       }
       const originCrosses = side > 0.5
         ? (activeXZ ? crosses(p.xMin, p.xMax) : crosses(p.yMin, p.yMax)) && crosses(zMin, zMax)
         : crosses(p.xMin, p.xMax) && crosses(p.yMin, p.yMax);
       if (p.showOriginZero && originCrosses) {
-        const o = proj.at(0, 0, z0);
-        labels.push(svgText(o.x - half - 6, o.y + half + 5 + p.numberSize * 0.76, 'end', p.numberSize, p.numberColor, '0'));
+        labels.push(svgTextB(proj.at(0, 0, z0), -half - 6, half + 5 + p.numberSize * 0.76, bx, 'end', p.numberSize, p.numberColor, '0'));
       }
     }
     if (p.showAxisLabels) {
       const size = p.numberSize * 1.5;
       const margin = Math.max(tipLength * 0.38, half);
-      if (p.xLabel.trim() && opX > 0.01) labels.push(svgText(xEnd.x - 3, xEnd.y - margin - 7, 'end', size, p.axisColor, p.xLabel.trim(), true, opX));
-      if (p.yLabel.trim() && opY > 0.01) labels.push(svgText(yEnd.x + margin + 9, yEnd.y + size * 0.85, 'start', size, p.axisColor, p.yLabel.trim(), true, opY));
-      if (zOp > 0 && zLabel.trim()) labels.push(svgText(zEnd.x + margin + 9, zEnd.y + size * 0.4, 'start', size, zColor, zLabel.trim(), true, zOp));
+      if (p.xLabel.trim() && opX > 0.01) labels.push(svgTextB(xEnd, -3, -margin - 7, floorBasis('x'), 'end', size, p.axisColor, p.xLabel.trim(), true, opX));
+      if (p.yLabel.trim() && opY > 0.01) labels.push(svgTextB(yEnd, margin + 9, size * 0.85, floorBasis(side > 0.5 && !activeXZ ? 'y' : 'x'), 'start', size, p.axisColor, p.yLabel.trim(), true, opY));
+      if (zOp > 0 && zLabel.trim()) labels.push(svgTextB(zEnd, margin + 9, size * 0.4, zBasis(), 'start', size, zColor, zLabel.trim(), true, zOp));
     }
   }
 
