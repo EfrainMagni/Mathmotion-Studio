@@ -1,6 +1,6 @@
 import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
-import { VECTOR_LABEL, nodesBounds, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
+import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
 import { useSyncExternalStore } from 'react';
 import {
@@ -316,6 +316,49 @@ export const GROUP_STAGGER_MAX = 2;
 const FORMULA_MAX_W = 0.75;
 const FORMULA_MAX_H = 0.35;
 
+/** Tamaño mínimo (px del escenario) al que el escalado puede reducir un objeto en cada eje. */
+export const MIN_SCALED_SIZE = 2;
+
+/**
+ * ¿Admite escalado no uniforme sobre la geometría? Vectores y planos cartesianos sin rotación: sus ejes locales
+ * coinciden con los del escenario. El resto (fórmulas, SVG importado) no tiene escala independiente por eje.
+ */
+export function isScalable(object: Obj2D): boolean {
+  return (!!object.vector || !!object.plane) && Math.abs(object.rotation % 360) < 1e-9;
+}
+
+/**
+ * Objeto `base` (tal como estaba al empezar) escalado `fx`×`fy` respecto de `anchor` (px del escenario). Vectores:
+ * se escalan sus puntos y `bw`/`bh`; planos: `width`/`height`. `scale` y el grosor del trazo no cambian.
+ */
+function scaledObject(base: Obj2D, anchor: { x: number; y: number }, fx: number, fy: number): Obj2D | null {
+  if (!isScalable(base)) return null;
+  // Eje sin extensión (p. ej. línea horizontal) no cambia; ningún eje baja de MIN_SCALED_SIZE ni crece por el mínimo.
+  const axis = (size: number, f: number) => (size * base.scale < 1e-6 ? 1 : Math.max(f, Math.min(1, MIN_SCALED_SIZE / (size * base.scale))));
+  const ex = axis(base.bw, fx);
+  const ey = axis(base.bh, fy);
+  if (base.plane) {
+    const plane = normalizePlane({ ...base.plane, width: base.plane.width * ex, height: base.plane.height * ey });
+    const sourceSvg = planeSvg(plane);
+    // `normalizePlane` puede limitar el tamaño: el centro se calcula con el factor realmente aplicado.
+    const ax = plane.width / base.plane.width;
+    const ay = plane.height / base.plane.height;
+    return {
+      ...base, x: anchor.x + (base.x - anchor.x) * ax, y: anchor.y + (base.y - anchor.y) * ay,
+      plane, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, base.id).markup,
+    };
+  }
+  if (!base.vector) return null;
+  const vector = scaleVector(base.vector, ex, ey);
+  const bw = base.bw * ex;
+  const bh = base.bh * ey;
+  const sourceSvg = vectorSvg(vector, bw, bh);
+  return {
+    ...base, x: anchor.x + (base.x - anchor.x) * ex, y: anchor.y + (base.y - anchor.y) * ey,
+    bw, bh, vector, sourceSvg, markup: prepareSvg(sourceSvg, base.id).markup,
+  };
+}
+
 export const actions = {
   reserveObjectId(): string {
     objectSerial = Math.max(objectSerial, state.project.counters.obj) + 1;
@@ -463,6 +506,27 @@ export const actions = {
     const sourceSvg = planeSvg(plane);
     actions.updateObject(object.id, {
       ...extra, plane, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup,
+    }, group);
+  },
+
+  /**
+   * Escalado no uniforme (estilo Illustrator) de uno o varios objetos respecto de `anchor`. `bases` son los objetos
+   * tal como estaban al empezar el arrastre (así no se acumula error); todo el gesto comparte `group` y forma una
+   * sola entrada de historial.
+   */
+  scaleObjects(bases: Obj2D[], anchor: { x: number; y: number }, fx: number, fy: number, group?: symbol) {
+    if (!bases.length || !(fx > 0) || !(fy > 0) || !Number.isFinite(fx) || !Number.isFinite(fy)) return;
+    const byId = new Map(bases.map((base) => [base.id, base]));
+    store.setProject((p) => {
+      let changed = false;
+      const objects = p.objects.map((object) => {
+        const base = byId.get(object.id);
+        const next = base && scaledObject(base, anchor, fx, fy);
+        if (!next) return object;
+        changed = true;
+        return next;
+      });
+      return changed ? { ...p, objects } : p;
     }, group);
   },
 

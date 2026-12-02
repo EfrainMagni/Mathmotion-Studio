@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 
 import {
   SCENE_GRID_LINE_WIDTH, STAGE_SIZES, resolveSceneBackground, sceneBackgroundGeometry, sceneBackgroundTile,
   ARC_LIMITS, DEFAULT_ARC, type Box, type SceneBackground, type Obj2D, type PathNode, type VectorGeometry, type Vertex } from '../types';
-import { actions, selectedObjectIds, store, useStore } from '../store';
+import { MIN_SCALED_SIZE, actions, isScalable, selectedObjectIds, store, useStore } from '../store';
 import { audio, engine } from '../engine';
 import { SceneRuntime } from '../engine/runtime';
 import { Playback } from '../engine/playback';
@@ -12,7 +12,11 @@ import { PolygonOptions } from './PolygonOptions';
 type Drag =
   | { kind: 'root'; id: string; sx: number; sy: number; ox: number; oy: number }
   | { kind: 'child'; id: string; sx: number; sy: number; ox: number; oy: number; inv: DOMMatrix }
-  | { kind: 'resize'; id: string; sx: 1 | -1; sy: 1 | -1; anchor: Vertex }
+  /**
+   * Escalado no uniforme desde un tirador de la caja de selección (`hx`/`hy`: −1 oeste/norte, 0 centro, 1 este/sur).
+   * `bases` = objetos al empezar, `box` = caja de la selección, `at` = posición del tirador y `grab` = del puntero.
+   */
+  | { kind: 'scale'; hx: -1 | 0 | 1; hy: -1 | 0 | 1; bases: Obj2D[]; box: Box; at: Vertex; grab: Vertex }
   | { kind: 'group'; ids: string[]; sx: number; sy: number; origins: Record<string, Vertex>; copyOnMove?: boolean }
   | { kind: 'marquee'; start: Vertex; base: string[] }
   | { kind: 'vertex'; id: string; native: Obj2D | null; index: number; points: Vertex[]; start: Vertex; inverse: DOMMatrix; matrix: DOMMatrix; linear: boolean }
@@ -44,6 +48,23 @@ const angleAt = (c: Vertex, p: Vertex) => (Math.atan2(c.y - p.y, p.x - c.x) * 18
 const wrap180 = (d: number) => d - 360 * Math.ceil((d - 180) / 360);
 
 const NO_BOXES: (Box | null)[] = [];
+
+/** Los 8 tiradores de la caja de selección (estilo Illustrator / Figma): nombre, dirección en X, dirección en Y, cursor. */
+const SCALE_HANDLES = [
+  ['nw', -1, -1, 'nwse-resize'], ['n', 0, -1, 'ns-resize'], ['ne', 1, -1, 'nesw-resize'], ['e', 1, 0, 'ew-resize'],
+  ['se', 1, 1, 'nwse-resize'], ['s', 0, 1, 'ns-resize'], ['sw', -1, 1, 'nesw-resize'], ['w', -1, 0, 'ew-resize'],
+] as const;
+
+/** Caja envolvente de varias cajas (ignora las nulas); `null` si no hay ninguna. */
+function unionBox(boxes: (Box | null)[]): Box | null {
+  const real = boxes.filter((b): b is Box => !!b);
+  if (!real.length) return null;
+  const x1 = Math.min(...real.map((b) => b.x));
+  const y1 = Math.min(...real.map((b) => b.y));
+  const x2 = Math.max(...real.map((b) => b.x + b.w));
+  const y2 = Math.max(...real.map((b) => b.y + b.h));
+  return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+}
 const DOUBLE_CLICK_MS = 400;
 /** Color de la marquesina de selección (azul Manim). */
 const MARQUEE_COLOR = '#58C4DD';
@@ -250,9 +271,15 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
   const termEdit = useStore((s) => s.ui.termEdit);
   const glyphSel = useStore((s) => s.ui.glyphSel);
   const selectedTool = useStore((s) => s.project.objects.find((o) => o.id === s.ui.selection)?.vector?.tool);
-  const selectedPlane = useStore((s) => {
-    const id = s.ui.selection;
-    return id && !id.includes('.') ? s.project.objects.find((o) => o.id === id && o.plane) ?? null : null;
+  // Tiradores de escalado: selección de objetos raíz que admiten escalado (vectores y planos sin rotación).
+  const canScale = useStore((s) => {
+    const ui = s.ui;
+    if (ui.pointerTool !== 'select' || ui.vectorTool || ui.termEdit) return false;
+    const ids = ui.multiSelection.length ? ui.multiSelection : ui.selection && !ui.selection.includes('.') ? [ui.selection] : [];
+    return ids.length > 0 && ids.every((id) => {
+      const object = s.project.objects.find((o) => o.id === id);
+      return !!object && isScalable(object);
+    });
   });
 
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -454,6 +481,12 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
   }
 
 
+  /** Posición del puntero en coordenadas del escenario sin limitarla al lienzo (el escalado puede salirse). */
+  function rawPosition(event: PointerEvent): Vertex {
+    const rect = stageRef.current!.getBoundingClientRect();
+    return { x: (event.clientX - rect.left) * W / rect.width, y: (event.clientY - rect.top) * H / rect.height };
+  }
+
   function position(event: PointerEvent): Vertex {
     const rect = stageRef.current!.getBoundingClientRect();
     return {
@@ -511,15 +544,18 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       return;
     }
 
-    if (!ui.termEdit && !ui.multiSelection.length && e.target instanceof HTMLElement && e.target.dataset.resizeCorner && ui.selection) {
-      const object = project.objects.find((o) => o.id === ui.selection && o.plane);
-      const b = rt.getBox(ui.selection);
-      if (!object || !b) return;
-      const corner = e.target.dataset.resizeCorner;
-      const sx = corner.endsWith('e') ? 1 : -1;
-      const sy = corner.startsWith('s') ? 1 : -1;
-      // La esquina opuesta queda fija mientras se arrastra.
-      dragRef.current = { kind: 'resize', id: object.id, sx, sy, anchor: { x: sx > 0 ? b.x : b.x + b.w, y: sy > 0 ? b.y : b.y + b.h } };
+    if (!ui.termEdit && e.target instanceof HTMLElement && e.target.dataset.scaleHandle) {
+      const handleName = e.target.dataset.scaleHandle;
+      const handle = SCALE_HANDLES.find(([name]) => name === handleName);
+      const ids = ui.multiSelection.length ? ui.multiSelection : ui.selection ? [ui.selection] : [];
+      const bases = ids.map((id) => project.objects.find((o) => o.id === id)).filter((o): o is Obj2D => !!o && isScalable(o));
+      const b = unionBox(ids.map((id) => rt.getBox(id)));
+      if (!handle || !b || !bases.length || bases.length !== ids.length) return;
+      const [, hx, hy] = handle;
+      dragRef.current = {
+        kind: 'scale', hx, hy, bases, box: b, grab: rawPosition(e),
+        at: { x: b.x + (hx + 1) / 2 * b.w, y: b.y + (hy + 1) / 2 * b.h },
+      };
       return;
     }
 
@@ -719,8 +755,8 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       moveArcHandle(d, e, active.group);
       return;
     }
-    if (d.kind === 'resize') {
-      resizePlane(d, e, active.group);
+    if (d.kind === 'scale') {
+      scaleSelection(d, e, active.group);
       return;
     }
     const dx = e.clientX - d.sx;
@@ -767,16 +803,33 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     return result;
   }
 
-  /** Redimensiona un plano desde una esquina (ancho/alto del plano, no su escala), con la esquina opuesta fija. */
-  function resizePlane(drag: Extract<Drag, { kind: 'resize' }>, event: PointerEvent, group: symbol) {
-    const object = store.getState().project.objects.find((entry) => entry.id === drag.id);
-    if (!object?.plane) return;
-    const point = position(event);
-    const stageW = Math.max(60, (point.x - drag.anchor.x) * drag.sx);
-    const stageH = Math.max(60, (point.y - drag.anchor.y) * drag.sy);
-    actions.editPlane(object, { width: Math.round(stageW / object.scale), height: Math.round(stageH / object.scale) }, group, {
-      x: drag.anchor.x + (drag.sx * stageW) / 2, y: drag.anchor.y + (drag.sy * stageH) / 2,
-    });
+  /**
+   * Escalado no uniforme desde un tirador: el borde o la esquina opuesta queda fija como ancla. Esquinas: libre en
+   * X e Y; con Mayús se conserva la proporción. Alt escala desde el centro. Un tirador lateral solo cambia un eje.
+   * El gesto entero comparte `group`, así que Ctrl+Z lo deshace de una vez.
+   */
+  function scaleSelection(drag: Extract<Drag, { kind: 'scale' }>, event: PointerEvent, group: symbol) {
+    const { box: b, hx, hy, at, grab } = drag;
+    const raw = rawPosition(event);
+    // Se conserva el desfase entre el puntero y el tirador al agarrarlo, para que no salte.
+    const p = { x: raw.x - grab.x + at.x, y: raw.y - grab.y + at.y };
+    const centered = event.altKey;
+    const anchor = {
+      x: hx === 0 || centered ? b.x + b.w / 2 : hx > 0 ? b.x : b.x + b.w,
+      y: hy === 0 || centered ? b.y + b.h / 2 : hy > 0 ? b.y : b.y + b.h,
+    };
+    const factor = (dir: number, size: number, pointer: number, handle: number, from: number) => {
+      const reach = handle - from;
+      if (dir === 0 || size < 1e-6 || Math.abs(reach) < 1e-6) return 1;
+      return Math.max(1e-3, Math.min(1, MIN_SCALED_SIZE / size), (pointer - from) / reach);
+    };
+    let fx = factor(hx, b.w, p.x, at.x, anchor.x);
+    let fy = factor(hy, b.h, p.y, at.y, anchor.y);
+    if (hx !== 0 && hy !== 0 && event.shiftKey) {
+      const uniform = Math.abs(fx - 1) >= Math.abs(fy - 1) ? fx : fy;
+      fx = fy = uniform;
+    }
+    actions.scaleObjects(drag.bases, anchor, fx, fy, group);
   }
 
   function moveVertex(drag: Extract<Drag, { kind: 'vertex' }>, event: PointerEvent, group: symbol) {
@@ -915,6 +968,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
   const legacyGrid = !sceneBackground && background === 'grid';
   const selected = selection;
   const anchorSize = 8 / (k * viewportScale);
+  const scaleBox = multiSelection.length ? unionBox(multiBoxes) : box;
 
   return (
     <div ref={wrapRef} className="relative flex h-full w-full items-center justify-center overflow-hidden bg-ink-950">
@@ -1053,19 +1107,6 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
                     border: `${Math.max(1, 1 / k)}px dashed ${MARQUEE_COLOR}`, background: 'rgba(88,196,221,0.12)',
                   }} />
               )}
-              {!multiSelection.length && selectedPlane && box && selectedPlane.rotation === 0 && !selectedPlane.id.includes('.') && (
-                (['nw', 'ne', 'sw', 'se'] as const).map((corner) => {
-                  const size = 9 / (k * viewportScale);
-                  const cx = box.x + (corner.endsWith('e') ? box.w : 0);
-                  const cy = box.y + (corner.startsWith('s') ? box.h : 0);
-                  return (
-                    <span key={corner} data-resize-corner={corner} title="Redimensionar plano"
-                      className="pointer-events-auto absolute border border-accent bg-white"
-                      style={{ left: cx - size / 2, top: cy - size / 2, width: size, height: size, borderWidth: size / 8,
-                        cursor: corner === 'nw' || corner === 'se' ? 'nwse-resize' : 'nesw-resize' }} />
-                  );
-                })
-              )}
               {termEdit && glyphBoxes.map((b, i) => {
                 if (!b) return null;
                 const chosen = glyphSel.includes(i);
@@ -1098,6 +1139,15 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
                   style={{ left: vertex.x - anchorSize / 2, top: vertex.y - anchorSize / 2,
                     width: anchorSize, height: anchorSize, borderWidth: anchorSize / 8 }} />
               ))}
+              {canScale && scaleBox && SCALE_HANDLES.map(([name, hx, hy, cursor]) => {
+                const size = 9 / (k * viewportScale);
+                return (
+                  <span key={name} data-scale-handle={name} title="Escalar · Mayús: proporcional (esquinas) · Alt: desde el centro"
+                    className="pointer-events-auto absolute border border-accent bg-white"
+                    style={{ left: scaleBox.x + (hx + 1) / 2 * scaleBox.w - size / 2, top: scaleBox.y + (hy + 1) / 2 * scaleBox.h - size / 2,
+                      width: size, height: size, borderWidth: size / 8, cursor }} />
+                );
+              })}
             </div>
           )}
         </div>
