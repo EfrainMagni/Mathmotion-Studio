@@ -1,4 +1,4 @@
-import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeSubElementOf, planeViewAt, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
+import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSubElementOf, planeViewAt, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
@@ -1165,8 +1165,14 @@ export class SceneRuntime {
       if (projections.length) {
         key += `#${projections.map((q) => `${q.id}:${q.plane}:${q.guides ? 1 : 0}:${Math.round(q.k * 400)}`).join(',')}`;
       }
+      // Desplazamiento 3D (`shift3d`): el SVG se regenera con el desplazamiento acumulado de ese instante; los cruces
+      // entre superficies se recalculan con él. Sin desplazamiento activo (antes del clip, o tras un `revertOnEnd`) no añade clave.
+      const shifts = planeShiftsAt(p.clips, o.id, t);
+      if (shifts.length) {
+        key += `~${shifts.map((q) => `${q.key}:${Math.round(q.dx * 1000)}:${Math.round(q.dy * 1000)}:${Math.round(q.dz * 1000)}`).join(',')}`;
+      }
       if (rec.view === key) return;
-      const markup = key ? prepareSvg(planeSvg(o.plane, view, projections), o.id).markup : o.markup;
+      const markup = key ? prepareSvg(planeSvg(o.plane, view, projections, shifts), o.id).markup : o.markup;
       this.unmount(rec);
       const next = this.mount(o, markup, key);
       this.objs.set(o.id, next);
@@ -1584,6 +1590,8 @@ export class SceneRuntime {
     if (!clips.some((c) => c.parameters.subElementId !== undefined)) return clips;
     const out: Clip[] = [];
     for (const clip of clips) {
+      // `shift3d` no anima el grupo SVG: regenera la geometría del plano (`syncPlaneCameras`).
+      if (clip.type === 'shift3d') { out.push(clip); continue; }
       const sub = planeSubElementOf(clip);
       if (!sub) {
         if (clip.parameters.subElementId === undefined) out.push(clip);

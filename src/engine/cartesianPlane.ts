@@ -1,6 +1,6 @@
 import {
   DEFAULT_GUIDE_WIDTH, DEFAULT_PLANE, PARAMETRIC_3D_DEFAULTS, PLANE_3D_DEFAULTS, PLANE_STROKE_LIMITS, SURFACE_COLOR_MODES, SURFACE_DEFAULTS, SURFACE_LIMITS, clampTilt, clampYaw, planeIs3D,
-  type PlaneDash, type PlaneGeometry, type PlanePlot, type SurfaceColorMode, type PlanePoint, type PlaneProjection, type PlaneView,
+  type PlaneDash, type PlaneGeometry, type PlanePlot, type SurfaceColorMode, type PlanePoint, type PlaneProjection, type PlaneShift, type PlaneView,
 } from '../types';
 
 /** Límite de líneas por dirección (cuadrícula principal + subcuadrícula): protege el DOM de rangos absurdos. */
@@ -14,6 +14,14 @@ const clamp = (value: number, lo: number, hi: number) => Math.min(hi, Math.max(l
 const f = (value: number) => String(Math.round(value * 1000) / 1000);
 const clean = (value: number) => Math.round(value * 1e10) / 1e10;
 const escapeXml = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** Desplazamiento `(x, y, z)` de un sub-elemento (clip `shift3d`), en unidades matemáticas de los ejes. */
+interface Shift3 { x: number; y: number; z: number }
+const NO_SHIFT: Shift3 = { x: 0, y: 0, z: 0 };
+const shiftOf = (shifts: readonly PlaneShift[], key: string): Shift3 => {
+  const hit = shifts.find((entry) => entry.key === key);
+  return hit ? { x: hit.dx, y: hit.dy, z: hit.dz } : NO_SHIFT;
+};
 
 /**
  * Completa y sanea una geometría (archivos antiguos, entradas libres del inspector):
@@ -528,7 +536,7 @@ function stealthTip(x: number, y: number, theta: number, length: number, halfWid
  * Capas: subcuadrícula → cuadrícula → ejes (con ticks y puntas) → números y etiquetas.
  * Cada grupo lleva `data-mm-phase` (`grid` | `axis` | `label`) para el reveal escalonado de `Create`.
  */
-function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = []): string {
+function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = [], shifts: readonly PlaneShift[] = []): string {
   const W = p.width;
   const H = p.height;
   const sx = (x: number) => ((x - p.xMin) * W) / (p.xMax - p.xMin);
@@ -614,7 +622,7 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
 
   // Gráficas f(x): ~200 muestras en [xStart, xEnd], cortes en asíntotas/indefinidos y recorte al área del plano.
   const plotPaths: string[] = [];
-  const surfacePaths: string[] = surfaceLayer(p.plots ?? [], p, makeProjector(p, 0, 0), '2d');
+  const surfacePaths: string[] = surfaceLayer(p.plots ?? [], p, makeProjector(p, 0, 0), '2d', shifts);
   for (const plot of p.plots ?? []) {
     if (plot.kind === 'z_of_xy') {
       // Superficies z = f(x, y) vistas desde arriba (cenital): se dibujan juntas tras el bucle (`surfaceLayer`).
@@ -622,7 +630,7 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
     }
     if (plot.kind === 'parametric_3d') {
       // Curva (x(t), y(t), z(t)) vista desde arriba (cenital): su sombra sobre el plano XY.
-      const curve = plot.visible ? curve3dGroup(plot, makeProjector(p, 0, 0)) : '';
+      const curve = plot.visible ? curve3dGroup(plot, makeProjector(p, 0, 0), shiftOf(shifts, `plot:${plot.id}`)) : '';
       if (curve) plotPaths.push(curve);
       continue;
     }
@@ -630,6 +638,10 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
     const a = clamp(plot.xStart ?? p.xMin, p.xMin, p.xMax);
     const b = clamp(plot.xEnd ?? p.xMax, p.xMin, p.xMax);
     if (!fn || !(b > a) || plot.width <= 0) continue;
+    // Clip `shift3d`: en la vista cenital solo `Δx` y `Δy` desplazan la curva (`Δz` queda fuera de la proyección).
+    const shift = shiftOf(shifts, `plot:${plot.id}`);
+    const ox = (shift.x * W) / (p.xMax - p.xMin);
+    const oy = -(shift.y * H) / (p.yMax - p.yMin);
     let d = '';
     let connected = false;
     let previous: { y: number; py: number } | null = null;
@@ -640,7 +652,7 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
       const py = clamp(sy(y), -4 * H, 5 * H);
       // Salto de signo con gran desplazamiento vertical = asíntota: no se une con una línea vertical.
       if (previous && Math.sign(y) !== Math.sign(previous.y) && Math.abs(py - previous.py) > 1.5 * H) connected = false;
-      d += `${connected ? 'L' : 'M'}${f(sx(x))} ${f(py)}`;
+      d += `${connected ? 'L' : 'M'}${f(sx(x) + ox)} ${f(py + oy)}`;
       connected = true;
       previous = { y, py };
     }
@@ -657,10 +669,13 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
   const pointItems: string[] = [];
   const tolerance = 1e-9;
   for (const point of p.points ?? []) {
-    if (!point.visible || point.x < p.xMin - tolerance || point.x > p.xMax + tolerance
-      || point.y < p.yMin - tolerance || point.y > p.yMax + tolerance) continue;
-    const cx = sx(point.x);
-    const cy = sy(point.y);
+    const shift = shiftOf(shifts, `point:${point.id}`);
+    const px = point.x + shift.x;
+    const py = point.y + shift.y;
+    if (!point.visible || px < p.xMin - tolerance || px > p.xMax + tolerance
+      || py < p.yMin - tolerance || py > p.yMax + tolerance) continue;
+    const cx = sx(px);
+    const cy = sy(py);
     const parts: string[] = [];
     if (point.showGuideLines) {
       // Líneas guía en su propio grupo (`guide:<id>`): se trazan desde el punto hacia cada eje y pueden
@@ -686,7 +701,7 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
 
   const group = (phase: string, layer: string, items: string[], extra = '') =>
     items.length ? `<g data-mm-phase="${phase}" data-mm-layer="${layer}"${extra}>${items.join('')}</g>` : '';
-  const projected = projectionsSvg(p, makeProjector(p, 0, 0), projections);
+  const projected = projectionsSvg(p, makeProjector(p, 0, 0), projections, shifts);
   const clip = plotPaths.length ? `<defs><clipPath id="plane-clip" clipPathUnits="userSpaceOnUse"><rect x="0" y="0" width="${f(W)}" height="${f(H)}"/></clipPath></defs>` : '';
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
     + clip + group('grid', 'subGrid', sub) + group('grid', 'grid', main) + group('plot', 'surfaces', surfacePaths)
@@ -860,6 +875,8 @@ interface SurfaceSpec {
   plot: PlanePlot;
   fn: (x: number, y: number) => number;
   r: ResolvedSurface;
+  /** Desplazamiento (`shift3d`) en unidades de datos: la superficie es `z = f(x − Δx, y − Δy) + Δz`. */
+  shift: Shift3;
 }
 /** Celda ya proyectada (solo geometría, sin estilo): `pts` = 4 esquinas `x,y`, `edges` = máscara de lados del borde original. */
 interface GeomCell { surface: string; depth: number; t: number; parity: number; edges: number; pts: number[] }
@@ -881,7 +898,7 @@ const surfaceCache = new Map<string, SurfaceGeometry>();
 function surfaceGeometry(specs: SurfaceSpec[], p: PlaneGeometry, proj: PlaneProjector, view: string): SurfaceGeometry {
   const { zMin, zMax } = zAxisOf(p);
   const key = JSON.stringify([view, p.width, p.height, p.xMin, p.xMax, p.yMin, p.yMax, zMin, zMax,
-    specs.map(({ plot, r }) => [plot.id, plot.expression, r.x0, r.x1, r.y0, r.y1, r.resolution])]);
+    specs.map(({ plot, r, shift }) => [plot.id, plot.expression, r.x0, r.x1, r.y0, r.y1, r.resolution, shift.x, shift.y, shift.z])]);
   const hit = surfaceCache.get(key);
   if (hit) {
     surfaceCache.delete(key);
@@ -892,7 +909,7 @@ function surfaceGeometry(specs: SurfaceSpec[], p: PlaneGeometry, proj: PlaneProj
   const zAt = (spec: SurfaceSpec, x: number, y: number) => {
     const { r } = spec;
     if (x < r.x0 - 1e-9 || x > r.x1 + 1e-9 || y < r.y0 - 1e-9 || y > r.y1 + 1e-9) return NaN;
-    const v = spec.fn(x, y);
+    const v = spec.fn(x, y) + spec.shift.z;
     return Number.isFinite(v) ? clamp(v, zMin, zMax) : NaN;
   };
   const cells: GeomCell[] = [];
@@ -900,15 +917,17 @@ function surfaceGeometry(specs: SurfaceSpec[], p: PlaneGeometry, proj: PlaneProj
     if (cells.length >= SURFACE_MAX_CELLS) return;
     const xs = [xa, xb, xb, xa];
     const ys = [ya, ya, yb, yb];
-    const raw = xs.map((x, k) => spec.fn(x, ys[k]));
-    if (raw.some((v) => !Number.isFinite(v))) return;
+    const own = xs.map((x, k) => spec.fn(x, ys[k]));
+    if (own.some((v) => !Number.isFinite(v))) return;
+    // Altura en el espacio del plano (ya desplazada): con `shift3d` los cruces entre superficies se recalculan con ella.
+    const raw = own.map((v) => v + spec.shift.z);
     if (raw.every((v) => v > zMax + eps) || raw.every((v) => v < zMin - eps)) return;
     const zc = raw.map((v) => clamp(v, zMin, zMax));
     if (level < SURFACE_MAX_SPLIT && specs.length > 1) {
       // ¿Cambia de signo la diferencia con alguna otra superficie dentro de la celda? Entonces hay un cruce.
       const crossing = specs.some((other) => {
         if (other === spec) return false;
-        const d = xs.map((x, k) => zc[k] - zAt(other, x, ys[k]));
+        const d = xs.map((x, k) => zc[k] - zAt(other, x + spec.shift.x - other.shift.x, ys[k] + spec.shift.y - other.shift.y));
         return d.every(Number.isFinite) && Math.min(...d) < 0 && Math.max(...d) > 0;
       });
       if (crossing) {
@@ -922,11 +941,11 @@ function surfaceGeometry(specs: SurfaceSpec[], p: PlaneGeometry, proj: PlaneProj
         return;
       }
     }
-    const q = xs.map((x, k) => proj.at(x, ys[k], zc[k]));
+    const q = xs.map((x, k) => proj.at(x + spec.shift.x, ys[k] + spec.shift.y, zc[k]));
     cells.push({
       surface: spec.plot.id,
       depth: q.reduce((sum, c) => sum + c.depth, 0) / 4,
-      t: (zc.reduce((sum, v) => sum + v, 0) / 4 - zMin) / (zMax - zMin),
+      t: (own.reduce((sum, v) => sum + clamp(v, zMin, zMax), 0) / 4 - zMin) / (zMax - zMin),
       parity, edges,
       pts: [q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y, q[3].x, q[3].y],
     });
@@ -950,9 +969,9 @@ function surfaceGeometry(specs: SurfaceSpec[], p: PlaneGeometry, proj: PlaneProj
     for (let k = 0; k < S; k++) edge.push([along(k, r.x1, r.x0), r.y1]);
     for (let k = 0; k < S; k++) edge.push([r.x0, along(k, r.y1, r.y0)]);
     borders.set(spec.plot.id, edge.map(([x, y]) => {
-      const z = spec.fn(x, y);
+      const z = spec.fn(x, y) + spec.shift.z;
       if (!Number.isFinite(z)) return null;
-      const c = proj.at(x, y, clamp(z, zMin, zMax));
+      const c = proj.at(x + spec.shift.x, y + spec.shift.y, clamp(z, zMin, zMax));
       return [c.x, c.y] as [number, number];
     }));
   }
@@ -993,13 +1012,13 @@ function borderPath(points: ([number, number] | null)[]): string {
  * superficie, exactamente uno). En un tramo posterior de la misma superficie el atributo pasa a `data-mm-part`, de
  * modo que el selector de sub-elementos del motor solo encuentra el primero.
  */
-function surfaceLayer(plots: readonly PlanePlot[], p: PlaneGeometry, proj: PlaneProjector, view: string): string[] {
+function surfaceLayer(plots: readonly PlanePlot[], p: PlaneGeometry, proj: PlaneProjector, view: string, shifts: readonly PlaneShift[] = []): string[] {
   const specs: SurfaceSpec[] = [];
   for (const plot of plots) {
     if (!plot.visible || plot.kind !== 'z_of_xy') continue;
     const fn = compileExpression2(plot.expression);
     const r = resolveSurface(plot, p);
-    if (fn && r.x1 > r.x0 && r.y1 > r.y0) specs.push({ plot, fn, r });
+    if (fn && r.x1 > r.x0 && r.y1 > r.y0) specs.push({ plot, fn, r, shift: shiftOf(shifts, `plot:${plot.id}`) });
   }
   if (!specs.length) return [];
   const { cells, borders } = surfaceGeometry(specs, p, proj, view);
@@ -1082,10 +1101,10 @@ function curveStroke(plot: PlanePlot, d: string): string {
 }
 
 /** Curva `parametric_3d` proyectada con `project3D` (vía el proyector del plano) en su grupo animable `plot:<id>`. */
-function curve3dGroup(plot: PlanePlot, proj: PlaneProjector): string {
+function curve3dGroup(plot: PlanePlot, proj: PlaneProjector, shift: Shift3 = NO_SHIFT): string {
   const samples = curve3dSamples(plot);
   if (!samples || plot.width <= 0) return '';
-  const d = curvePath(samples.map((s) => (Number.isFinite(s.x + s.y + s.z) ? proj.at(s.x, s.y, s.z) : null)));
+  const d = curvePath(samples.map((s) => (Number.isFinite(s.x + s.y + s.z) ? proj.at(s.x + shift.x, s.y + shift.y, s.z + shift.z) : null)));
   return d ? `<g data-mm-sub="plot:${plot.id}">${curveStroke(plot, d)}</g>` : '';
 }
 
@@ -1096,7 +1115,7 @@ const PROJECTION_GUIDE_EVERY = 8;
  * Copias proyectadas de curvas 3D: cada vértice `(x, y, z)` viaja en línea recta hacia su sombra ortogonal sobre `XY`
  * (`z = z0`), `XZ` (`y = ay0`) o `YZ` (`x = ax0`) con el progreso `k` (0 → 1); con `k = 1` la copia queda sobre el plano.
  */
-function projectionsSvg(p: PlaneGeometry, proj: PlaneProjector, projections: readonly PlaneProjection[]): string[] {
+function projectionsSvg(p: PlaneGeometry, proj: PlaneProjector, projections: readonly PlaneProjection[], shifts: readonly PlaneShift[] = []): string[] {
   const { zMin, zMax } = zAxisOf(p);
   const z0 = clamp(0, zMin, zMax);
   const ax0 = clamp(0, p.xMin, p.xMax);
@@ -1105,7 +1124,9 @@ function projectionsSvg(p: PlaneGeometry, proj: PlaneProjector, projections: rea
   for (const projection of projections) {
     const plot = p.plots?.find((entry) => entry.id === projection.plotId);
     if (!plot || plot.kind !== 'parametric_3d' || !plot.visible || plot.width <= 0) continue;
-    const samples = curve3dSamples(plot);
+    // La sombra sigue a su curva de origen cuando un clip `shift3d` la desplaza.
+    const shift = shiftOf(shifts, `plot:${plot.id}`);
+    const samples = curve3dSamples(plot)?.map((s): Vec3 => ({ x: s.x + shift.x, y: s.y + shift.y, z: s.z + shift.z }));
     if (!samples) continue;
     const { k, plane } = projection;
     const moved = samples.map((s): Vec3 => {
@@ -1158,7 +1179,7 @@ const phaseGroup = (phase: string, layer: string, items: string[], extra = '') =
  * Mismas fases (`data-mm-phase`) y sub-elementos (`data-mm-sub`) que el plano 2D: `Create` y los clips por gráfica
  * y punto funcionan igual.
  */
-function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: readonly PlaneProjection[] = []): string {
+function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: readonly PlaneProjection[] = [], shifts: readonly PlaneShift[] = []): string {
   const W = p.width;
   const H = p.height;
   const proj = makeProjector(p, tilt, yaw);
@@ -1332,13 +1353,13 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: re
   // Gráficas: curvas y = f(x) acostadas en el plano z = z0 (recortadas a la caja) y superficies z = f(x, y).
   const ky = H / (p.yMax - p.yMin);
   const plotPaths: string[] = [];
-  const surfacePaths: string[] = surfaceLayer(p.plots ?? [], p, proj, `${tilt},${yaw}`);
+  const surfacePaths: string[] = surfaceLayer(p.plots ?? [], p, proj, `${tilt},${yaw}`, shifts);
   const tol = 1e-9;
   for (const plot of p.plots ?? []) {
     if (!plot.visible) continue;
     if (plot.kind === 'z_of_xy') continue; // las superficies se dibujan juntas tras el bucle (`surfaceLayer`)
     if (plot.kind === 'parametric_3d') {
-      const curve = curve3dGroup(plot, proj);
+      const curve = curve3dGroup(plot, proj, shiftOf(shifts, `plot:${plot.id}`));
       if (curve) plotPaths.push(curve);
       continue;
     }
@@ -1346,11 +1367,12 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: re
     const a = clamp(plot.xStart ?? p.xMin, p.xMin, p.xMax);
     const b = clamp(plot.xEnd ?? p.xMax, p.xMin, p.xMax);
     if (!fn || !(b > a) || plot.width <= 0) continue;
+    const shift = shiftOf(shifts, `plot:${plot.id}`);
     let d = '';
     let connected = false;
     let previous: { x: number; y: number; inside: boolean } | null = null;
     const moveTo = (x: number, y: number) => {
-      const q = proj.at(x, y, z0);
+      const q = proj.at(x + shift.x, y + shift.y, z0 + shift.z);
       d += `${connected ? 'L' : 'M'}${f(q.x)} ${f(q.y)}`;
       connected = true;
     };
@@ -1387,21 +1409,25 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: re
 
   // Puntos (x, y, z), de lejos a cerca. Las guías caen al plano XY, van hacia los ejes X e Y y hacia el eje Z.
   const visiblePoints = (p.points ?? [])
-    .filter((point) => point.visible && point.x >= p.xMin - tol && point.x <= p.xMax + tol && point.y >= p.yMin - tol && point.y <= p.yMax + tol
-      && (!point.z || (point.z >= zMin - tol && point.z <= zMax + tol)))
-    .map((point) => ({ point, c: proj.at(point.x, point.y, point.z ?? 0) }))
+    .map((point) => {
+      const shift = shiftOf(shifts, `point:${point.id}`);
+      return { point, X: point.x + shift.x, Y: point.y + shift.y, Z: (point.z ?? 0) + shift.z };
+    })
+    .filter(({ point, X, Y, Z }) => point.visible && X >= p.xMin - tol && X <= p.xMax + tol && Y >= p.yMin - tol && Y <= p.yMax + tol
+      && (!Z || (Z >= zMin - tol && Z <= zMax + tol)))
+    .map((entry) => ({ ...entry, c: proj.at(entry.X, entry.Y, entry.Z) }))
     .sort((u, v) => u.c.depth - v.c.depth);
   const pointItems: string[] = [];
-  for (const { point, c } of visiblePoints) {
-    const z = point.z ?? 0;
+  for (const { point, X, Y, Z, c } of visiblePoints) {
+    const z = Z;
     const parts: string[] = [];
     if (point.showGuideLines) {
       const width = point.guideWidth ?? DEFAULT_GUIDE_WIDTH;
       const style = `stroke="${point.guideColor ?? point.color}" stroke-width="${f(width)}" stroke-opacity="0.85" fill="none"${dashAttrs(point.guideDash ?? 'dashed', width)}`;
-      const base = proj.at(point.x, point.y, z0);
+      const base = proj.at(X, Y, z0);
       const pairs: [Projected, Projected][] = [
-        [base, proj.at(point.x, ay0, z0)],
-        [base, proj.at(ax0, point.y, z0)],
+        [base, proj.at(X, ay0, z0)],
+        [base, proj.at(ax0, Y, z0)],
       ];
       if (Math.abs(z - z0) > 1e-9) pairs.unshift([c, base]), pairs.push([c, proj.at(ax0, ay0, z)]);
       const lines = pairs.filter(([u, v]) => Math.hypot(u.x - v.x, u.y - v.y) > 1e-6)
@@ -1421,7 +1447,7 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: re
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
     + phaseGroup('grid', 'subGrid', sub) + phaseGroup('grid', 'grid', main) + phaseGroup('plot', 'surfaces', surfacePaths)
     + phaseGroup('axis', 'axes', axis) + phaseGroup('label', 'labels', labels) + phaseGroup('plot', 'plots', plotPaths)
-    + phaseGroup('plot', 'projections', projectionsSvg(p, proj, projections)) + phaseGroup('point', 'points', pointItems)
+    + phaseGroup('plot', 'projections', projectionsSvg(p, proj, projections, shifts)) + phaseGroup('point', 'points', pointItems)
     + '</svg>';
 }
 
@@ -1430,9 +1456,9 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: re
  * `view` fija la cámara (inclinación φ y rotación θ, en grados); por defecto, la propia del plano. A 0°/0° se
  * dibuja el plano 2D de siempre (idéntico a versiones anteriores); con inclinación o giro, la escena 3D proyectada.
  */
-export function planeSvg(plane: PlaneGeometry, view?: PlaneView, projections: readonly PlaneProjection[] = []): string {
+export function planeSvg(plane: PlaneGeometry, view?: PlaneView, projections: readonly PlaneProjection[] = [], shifts: readonly PlaneShift[] = []): string {
   const p = normalizePlane(plane);
   const tilt = clampTilt(view?.tilt ?? p.tiltAngle ?? 0);
   const yaw = clampYaw(view?.yaw ?? p.yawAngle ?? 0);
-  return tilt === 0 && yaw === 0 ? planeSvg2D(p, projections) : planeSvg3D(p, tilt, yaw, projections);
+  return tilt === 0 && yaw === 0 ? planeSvg2D(p, projections, shifts) : planeSvg3D(p, tilt, yaw, projections, shifts);
 }
