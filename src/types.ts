@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear';
+  | 'disappear' | 'camera3d';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -255,6 +255,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   colorChange: 'Cambiar Color',
   groupTransform: 'Transformar Grupo',
   disappear: 'Desaparecer',
+  camera3d: 'Cámara 3D (move_camera)',
 };
 
 /**
@@ -729,9 +730,16 @@ export const PLANE_STROKE_LIMITS = {
 } as const;
 export const DEFAULT_GUIDE_WIDTH = 1.5;
 
+export type PlotKind = 'y_of_x' | 'z_of_xy';
+
 /** Gráfica `f(x)` dentro de un plano (estilo `plane.plot(...)` de Manim). `expression` usa `x`, `+ - * / ^`, funciones y `pi`/`e`. */
 export interface PlanePlot {
   id: string;
+  /**
+   * `y_of_x` (por defecto): curva `y = f(x)` sobre el plano `z = 0` (variable `x`).
+   * `z_of_xy`: superficie `z = f(x, y)` (variables `x` e `y`), dibujada como malla con degradado de altura.
+   */
+  kind?: PlotKind;
   expression: string;
   color: string;
   width: number;
@@ -752,6 +760,8 @@ export interface PlanePoint {
   id: string;
   x: number;
   y: number;
+  /** Altura en el espacio `(x, y, z)` (por defecto 0: el punto vive sobre el plano `XY`). */
+  z?: number;
   color: string;
   radius: number;
   label?: string;
@@ -805,6 +815,98 @@ export interface PlaneGeometry {
   showOriginZero: boolean;
   plots?: PlanePlot[];
   points?: PlanePoint[];
+  /**
+   * Modo 3D (`ThreeDAxes`), todo opcional y retrocompatible: un plano sin estos campos se dibuja exactamente igual
+   * que antes. `enable3D` o una inclinación > 0 habilitan el eje Z y la proyección 3D.
+   */
+  enable3D?: boolean;
+  /** Inclinación vertical φ en grados: 0 = vista cenital 2D pura `XY`; hasta 80 = perspectiva 3D. */
+  tiltAngle?: number;
+  /** Rotación horizontal θ alrededor del eje Z en grados (−180 a 180). */
+  yawAngle?: number;
+  zMin?: number; zMax?: number; zStep?: number;
+  zLabel?: string;
+  zColor?: string;
+}
+
+/** Valores por defecto y límites del modo 3D de un plano. */
+export const PLANE_3D_DEFAULTS = { zMin: -3, zMax: 3, zStep: 1, zLabel: 'z', zColor: '#83C167' } as const;
+export const PLANE_3D_LIMITS = { tilt: { min: 0, max: 80 }, yaw: { min: -180, max: 180 } } as const;
+
+/** Vista de cámara de un plano: inclinación φ y rotación θ, en grados. */
+export interface PlaneView { tilt: number; yaw: number }
+
+/** ¿El plano muestra eje Z / proyección 3D con la vista dada (por defecto, la propia del plano)? */
+export function planeIs3D(plane: Pick<PlaneGeometry, 'enable3D' | 'tiltAngle'> | undefined, view?: PlaneView): boolean {
+  return !!plane && (plane.enable3D === true || (view?.tilt ?? plane.tiltAngle ?? 0) > 0);
+}
+
+/**
+ * Parámetros del clip `camera3d` (viajan dentro de `ClipParams`): anima suavemente (`smooth`) la inclinación y la
+ * rotación hacia `targetTilt` / `targetYaw`. Un parámetro ausente conserva el valor actual. Con `returnTo2D`
+ * la cámara va al destino durante la primera mitad y regresa a la vista cenital 2D (0°, 0°) en la segunda.
+ */
+export interface Camera3dParams {
+  targetTilt?: number;
+  targetYaw?: number;
+  returnTo2D?: boolean;
+}
+export const DEFAULT_CAMERA3D = { targetTilt: 65, targetYaw: -35 } as const;
+
+const clampNumber = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+export const clampTilt = (v: number) => clampNumber(v, PLANE_3D_LIMITS.tilt.min, PLANE_3D_LIMITS.tilt.max);
+export const clampYaw = (v: number) => clampNumber(v, PLANE_3D_LIMITS.yaw.min, PLANE_3D_LIMITS.yaw.max);
+
+/** Lectura normalizada de los parámetros de un clip `camera3d` (`null` = conservar ese ángulo). */
+export function cameraSpecOf(params: ClipParams): { tilt: number | null; yaw: number | null; returnTo2D: boolean } {
+  const read = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const tilt = read(params.targetTilt);
+  const yaw = read(params.targetYaw);
+  return { tilt: tilt === null ? null : clampTilt(tilt), yaw: yaw === null ? null : clampYaw(yaw), returnTo2D: params.returnTo2D === true };
+}
+
+/** `smooth` de Manim (sigmoide con inflexión 10), idéntica a la del runtime. */
+function smoothProgress(p: number): number {
+  const sig = (x: number) => 1 / (1 + Math.exp(-x));
+  const err = sig(-5);
+  return clampNumber((sig(10 * (p - 0.5)) - err) / (1 - 2 * err), 0, 1);
+}
+
+/**
+ * Vista de cámara de un plano en el instante `t`: función pura de (plano, clips `camera3d`, t). Parte de la vista
+ * propia del plano y encadena los clips por orden de inicio; cada uno interpola (`smooth`) desde donde dejó la cámara
+ * el anterior y la deja en su destino al terminar (salvo `returnTo2D`, que regresa a 0°/0°).
+ */
+export function planeViewAt(plane: Pick<PlaneGeometry, 'tiltAngle' | 'yawAngle'>, clips: readonly Clip[], objectId: string, t: number): PlaneView {
+  let tilt = clampTilt(plane.tiltAngle ?? 0);
+  let yaw = clampYaw(plane.yawAngle ?? 0);
+  const list = clips.filter((c) => c.type === 'camera3d' && c.targetId === objectId).sort((a, b) => a.start - b.start);
+  for (let i = 0; i < list.length; i++) {
+    const clip = list[i];
+    const raw = (t - clip.start) / clip.duration;
+    if (raw <= 0) break;
+    const spec = cameraSpecOf(clip.parameters);
+    const toTilt = spec.tilt ?? tilt;
+    const toYaw = spec.yaw ?? yaw;
+    const endTilt = spec.returnTo2D ? 0 : toTilt;
+    const endYaw = spec.returnTo2D ? 0 : toYaw;
+    const superseded = i + 1 < list.length && t >= list[i + 1].start;
+    if (raw >= 1 || superseded) { tilt = endTilt; yaw = endYaw; continue; }
+    // returnTo2D: 0–45 % va al destino, 45–55 % lo mantiene y 55–100 % regresa a la vista cenital 2D (0°, 0°).
+    let tiltNow: number;
+    let yawNow: number;
+    if (spec.returnTo2D && raw >= 0.45) {
+      const back = raw < 0.55 ? 0 : smoothProgress((raw - 0.55) / 0.45);
+      tiltNow = toTilt * (1 - back);
+      yawNow = toYaw * (1 - back);
+    } else {
+      const k = smoothProgress(spec.returnTo2D ? raw / 0.45 : raw);
+      tiltNow = tilt + (toTilt - tilt) * k;
+      yawNow = yaw + (toYaw - yaw) * k;
+    }
+    return { tilt: clampTilt(tiltNow), yaw: clampYaw(yawNow) };
+  }
+  return { tilt, yaw };
 }
 
 /**
@@ -825,11 +927,13 @@ export function planeSubLabel(plane: PlaneGeometry | undefined, sub: { kind: Pla
   const round = (value: number) => String(Number(value.toFixed(2)));
   if (sub.kind === 'plot') {
     const plot = plane?.plots?.find((entry) => entry.id === sub.id);
+    if (plot?.kind === 'z_of_xy') return `z = ${plot.expression.trim() || '…'}`;
     return plot ? `f(x) = ${plot.expression.trim() || '…'}` : 'f(x) (eliminada)';
   }
   const point = plane?.points?.find((entry) => entry.id === sub.id);
   const name = sub.kind === 'guide' ? 'Guías' : 'Punto';
-  return point ? `${name}${point.label ? ` ${point.label}` : ''} (${round(point.x)}, ${round(point.y)})` : `${name} (eliminado)`;
+  const coords = point ? `${round(point.x)}, ${round(point.y)}${point.z ? `, ${round(point.z)}` : ''}` : '';
+  return point ? `${name}${point.label ? ` ${point.label}` : ''} (${coords})` : `${name} (eliminado)`;
 }
 
 /** Colores clásicos 3Blue1Brown (cuadrícula principal, subcuadrícula, ejes). */
