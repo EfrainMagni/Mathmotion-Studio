@@ -167,6 +167,10 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
       input.highlightStrokeWidth < 0 || input.highlightStrokeWidth > 20)) ||
     (input.highlightColor !== undefined && !paint.safeParse(input.highlightColor).success) ||
     (input.useHighlightColor !== undefined && typeof input.useHighlightColor !== 'boolean') ||
+    // Revelado progresivo de tabla: eje fila/columna, índice base 0 (máx. 15 filas / 12 columnas) y trazo de línea.
+    (input.revealAxis !== undefined && input.revealAxis !== 'row' && input.revealAxis !== 'col') ||
+    (input.revealIndex !== undefined && (typeof input.revealIndex !== 'number' || !Number.isInteger(input.revealIndex) || input.revealIndex < 0 || input.revealIndex > 14)) ||
+    (input.revealWithLine !== undefined && typeof input.revealWithLine !== 'boolean') ||
     // Contorno de Enfoque / Spotlight: interruptor, color y grosor (px, 0–20).
     (input.useStrokeColor !== undefined && typeof input.useStrokeColor !== 'boolean') ||
     (input.highlightStrokeColor !== undefined && !paint.safeParse(input.highlightStrokeColor).success) ||
@@ -212,7 +216,7 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,

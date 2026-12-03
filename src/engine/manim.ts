@@ -1,6 +1,6 @@
 import {
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground,
-  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type PlanePlot, type Project, type SceneObject,
+  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlanePlot, type Project, type SceneObject,
 } from '../types';
 import { svgWithVertices } from './vertices';
 import { cellTex } from './mathTable';
@@ -494,7 +494,7 @@ function cellTexCode(cell: NonNullable<Obj2D['tableData']>['cells'][number][numb
  * Tabla matemática → `MathTable` de Manim: encabezados como `col_labels` / `row_labels`, colores y grosor de líneas,
  * fondos con `add_highlighted_cell`. Las líneas internas «horizontales» y «clásica» ocultan las que sobran.
  */
-function tableCode(object: Obj2D, style: NodeStyle, width: number, height: number) {
+function tableCode(object: Obj2D, style: NodeStyle, width: number, height: number, clips: readonly Clip[] = []) {
   const t = object.tableData!;
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
@@ -544,6 +544,13 @@ function tableCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
     commands.push(keep('get_vertical_lines', t.innerLines === 'minimal' ? 0 : null));
     if (t.innerLines === 'minimal') commands.push(keep('get_horizontal_lines', hr ? 0 : null));
   }
+  // Filas / columnas con `revealTableStep`: nacen ocultas y cada clip las revela con LaggedStart(FadeIn).
+  for (const clip of clips) {
+    if (clip.type !== 'revealTableStep' || clip.targetId !== object.id) continue;
+    const parts = tableRevealParts(object.id, t, tableRevealOf(clip.parameters, t.rows, t.cols));
+    commands.push(`for _m in ${parts.cells}: _m.set_opacity(0)`);
+    if (parts.line) commands.push(`${parts.line}.set_stroke(opacity=0)`);
+  }
   const opacity = style.opacity ?? 1;
   if (opacity !== 1) commands.push(`${name}.fade(${n(1 - opacity)})`);
   commands.push(`if ${name}.width > 0: ${name}.scale_to_fit_width(${n(object.bw * px)})`);
@@ -552,9 +559,36 @@ function tableCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
   return commands;
 }
 
+/**
+ * Expresiones de Manim de la fila / columna de un `revealTableStep`: sus celdas (`get_rows()[r]` / `get_columns()[c]`,
+ * base 0 con encabezados incluidos) y su línea divisora interna (borde superior / izquierdo), solo si es visible.
+ */
+function tableRevealParts(name: string, t: TableData, spec: TableRevealSpec) {
+  const row = spec.axis === 'row';
+  const cells = `${name}.${row ? 'get_rows' : 'get_columns'}()[${spec.index}]`;
+  const visible = row
+    ? t.innerLines === 'all' || t.innerLines === 'horizontal' || (t.innerLines === 'minimal' && t.hasHeaderRow && spec.index === 1)
+    : t.innerLines === 'all' || (t.innerLines === 'minimal' && spec.index === 1);
+  const line = spec.withLine && spec.index > 0 && t.gridWidth > 0 && visible
+    ? `list(${name}.${row ? 'get_horizontal_lines' : 'get_vertical_lines'}())${t.outerBorder ? '[1:-1]' : ''}[${spec.index - 1}]`
+    : null;
+  return { cells, line };
+}
+
+/** `revealTableStep` → `LaggedStart(*[FadeIn(c) for c in tabla.get_rows()[r]])` (o `get_columns()[c]`), con `Create` de su línea. */
+function tableRevealCode(clip: Clip, object: Obj2D) {
+  const t = object.tableData!;
+  const parts = tableRevealParts(object.id, t, tableRevealOf(clip.parameters, t.rows, t.cols));
+  const d = n(clip.duration);
+  const cells = `LaggedStart(*[FadeIn(_m.set_opacity(1)) for _m in ${parts.cells}], lag_ratio=0.3`;
+  return parts.line
+    ? `AnimationGroup(Create(${parts.line}.set_stroke(opacity=1)), ${cells}), lag_ratio=0.1, run_time=${d})`
+    : `${cells}, run_time=${d})`;
+}
+
 function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>, threeD = false, clips: readonly Clip[] = []) {
   if (object.plane) return planeCode(object, style, width, height, ownGuides, threeD, clips);
-  if (object.tableData) return tableCode(object, style, width, height);
+  if (object.tableData) return tableCode(object, style, width, height, clips);
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
   const info = object.kind === 'formula' && object.tex && !object.vector ? texInfo(object) : null;
@@ -1183,6 +1217,16 @@ export function generateManim(project: Project): { script: string; notes: string
       if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
       ends.set(key, start + clip.duration);
       events.push({ start, time: clip.duration, id: object.id, code: built.code, entrance: false, overlay: true, stay: built.stay, reveal: [] });
+      continue;
+    }
+    if (clip.type === 'revealTableStep') {
+      if (!object.tableData) {
+        notes.add('Se omitieron clips de revelado de tabla sobre objetos que no son tablas.');
+        continue;
+      }
+      notes.add('Revelado de tablas: cada fila/columna con clip propio nace oculta y aparece con LaggedStart(FadeIn); los fondos resaltados (add_highlighted_cell) no se ocultan.');
+      ends.set(`${object.id}:reveal:${clip.id}`, clip.start + clip.duration);
+      events.push({ start: clip.start, time: clip.duration, id: object.id, code: tableRevealCode(clip, object), entrance: false, overlay: false, reveal: [] });
       continue;
     }
     if (EQUATION_CLIPS.has(clip.type)) {
