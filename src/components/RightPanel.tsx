@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, ChevronRight, Copy, Italic, PenTool, Radio, RotateCw, Sparkles, MoveRight, Maximize, Minimize2, EyeOff, Trash2, Shapes, X, Bookmark, Pencil, Plus, Link, Unlink } from 'lucide-react';
-import { GROUP_STAGGER_MAX, MIN_SCALED_SIZE, actions, defaultClipParams, isScalable, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
+import { GROUP_STAGGER_MAX, MIN_SCALED_SIZE, actions, booleanOperands, defaultClipParams, isScalable, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import {
   PROJECTION_PLANES, SHIFT3D_LIMIT, type ProjectionPlaneId,
@@ -8,6 +8,8 @@ import {
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
   TABLE_LIMITS, TABLE_HIGHLIGHT_COLORS, TABLE_HIGHLIGHT_LIMITS, TABLE_HIGHLIGHT_SCOPES, tableHighlightOf, TABLE_REVEAL_AXES, tableRevealOf, type TableRevealAxis,
+  BOOLEAN_OP_LABEL,
+  type BooleanOp,
 } from '../types';
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
@@ -615,6 +617,62 @@ function SizeFields({ obj }: { obj: Obj2D }) {
   );
 }
 
+/** Iconos geométricos del Buscatrazos (cuadrado del fondo arriba a la izquierda, el de delante abajo a la derecha). */
+function BooleanIcon({ op }: { op: BooleanOp }) {
+  const ghost = <path d="M1.5 1.5h8v8h-8zM6.5 6.5h8v8h-8z" fill="none" stroke="currentColor" strokeWidth={0.8} strokeDasharray="1.4 1.2" opacity={0.55} />;
+  const shapes: Record<BooleanOp, ReactNode> = {
+    union: <path d="M1.5 1.5h8v5h5v8h-8v-5h-5z" fill="currentColor" />,
+    intersect: <>{ghost}<path d="M6.5 6.5h3v3h-3z" fill="currentColor" /></>,
+    subtract: <>{ghost}<path d="M1.5 1.5h8v5h-3v3h-5z" fill="currentColor" /></>,
+    exclude: <path d="M1.5 1.5h8v8h-8zM6.5 6.5h8v8h-8z" fill="currentColor" fillRule="evenodd" />,
+    divide: (
+      <g fill="currentColor">
+        <path d="M1.5 1.5h8v4.2H5.7v3.8H1.5z" opacity={0.55} />
+        <path d="M6.5 6.5h3v3h-3z" />
+        <path d="M10.3 6.5h4.2v8h-8v-4.2h3.8z" opacity={0.55} />
+      </g>
+    ),
+  };
+  return <svg width={16} height={16} viewBox="0 0 16 16" aria-hidden="true">{shapes[op]}</svg>;
+}
+
+const BOOLEAN_HINT: Record<BooleanOp, string> = {
+  union: 'Unir: fusiona todas las figuras en una sola pieza',
+  intersect: 'Intersecar: conserva solo el cruce común a todas las figuras',
+  subtract: 'Restar frente: recorta con las figuras superiores la figura del fondo',
+  exclude: 'Excluir: deja hueco donde las figuras se superponen (regiones cubiertas un número impar de veces)',
+  divide: 'Dividir: separa en todos los pedazos independientes (p. ej. 2 círculos → 3 piezas; Venn de 3 → 7)',
+};
+
+/** Buscatrazos (Combinar formas) estilo Illustrator: visible con 2 o más figuras cerradas seleccionadas. */
+export function BooleanBar() {
+  const project = useStore((s) => s.project);
+  const selection = useStore((s) => s.ui.selection);
+  const multi = useStore((s) => s.ui.multiSelection);
+  const ids = selectedObjectIds({ selection, multiSelection: multi });
+  if (ids.length < 2) return null;
+  const count = booleanOperands(project, ids).length;
+  if (count < 2) return null;
+  const skipped = ids.length - count;
+  return (
+    <div className="space-y-1" role="group" aria-label="Buscatrazos (Combinar formas)">
+      <div className="text-[10px] uppercase tracking-wide text-slate-500">Buscatrazos · Combinar formas ({count})</div>
+      <div className="grid grid-cols-5 gap-1">
+        {(['union', 'intersect', 'subtract', 'exclude', 'divide'] as BooleanOp[]).map((op) => (
+          <button key={op} type="button" className={`${btn} flex-col justify-center gap-0.5 px-0 py-1 text-[9px]`} title={BOOLEAN_HINT[op]}
+            aria-label={BOOLEAN_HINT[op]} onClick={() => actions.applyBooleanOp(op)}>
+            <BooleanIcon op={op} />
+            <span>{BOOLEAN_OP_LABEL[op]}</span>
+          </button>
+        ))}
+      </div>
+      {skipped > 0 && (
+        <p className="text-[10px] text-slate-500">{skipped === 1 ? '1 objeto seleccionado no es una figura cerrada y se ignora.' : `${skipped} objetos seleccionados no son figuras cerradas y se ignoran.`}</p>
+      )}
+    </div>
+  );
+}
+
 function Inspector() {
   const selection = useStore((s) => s.ui.selection);
   const project = useStore((s) => s.project);
@@ -660,6 +718,7 @@ function Inspector() {
           </p>
         )}
         <AlignBar />
+        <BooleanBar />
       </div>
 
       <Section title="Estilo">

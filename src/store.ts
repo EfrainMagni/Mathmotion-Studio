@@ -2,6 +2,7 @@ import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
+import { booleanOp, bridgeHoles, isBooleanCompatible, objectRings, simplifyRing, SIMPLIFY_TOLERANCE } from './engine/booleanOps';
 import { ensureTableLatex, fillTableFormula, fillTableSeries, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
 import {
@@ -16,6 +17,8 @@ import {
   pruneGroupClips,
   pruneSavedGroups,
   type SavedGroup,
+  type BooleanOp,
+  BOOLEAN_OP_LABEL,
   type Clip,
   type ClipParams,
   type ClipType,
@@ -378,6 +381,50 @@ function scaledObject(base: Obj2D, anchor: { x: number; y: number }, fx: number,
     ...base, x: anchor.x + (base.x - anchor.x) * ex, y: anchor.y + (base.y - anchor.y) * ey,
     bw, bh, vector, sourceSvg, markup: prepareSvg(sourceSvg, base.id).markup,
   };
+}
+
+/** Objetos seleccionados que admite el Buscatrazos, en orden de apilamiento (el primero es el del fondo). */
+export function booleanOperands(project: Project, ids: string[]): Obj2D[] {
+  const set = new Set(ids);
+  return project.objects.filter((object) => set.has(object.id) && isBooleanCompatible(object));
+}
+
+/** Límite de nodos de un trazado al guardar el proyecto (`projectFiles`). */
+const PATH_NODES_MAX = 4000;
+const BOOLEAN_PIECE_NAME: Record<BooleanOp, string> = {
+  union: 'Unión', intersect: 'Intersección', subtract: 'Resta', exclude: 'Exclusión', divide: 'Pieza',
+};
+
+/**
+ * Objeto `pen` cerrado (nodos de ángulo, editables con Selección Directa) a partir de un anillo en coordenadas
+ * del lienzo: sin rotación, escala 1 y caja ajustada al anillo.
+ */
+function ringObject(id: string, name: string, ring: Vertex[]): Obj2D {
+  let points = ring;
+  for (let tolerance = SIMPLIFY_TOLERANCE * 2; points.length > PATH_NODES_MAX && tolerance < 64; tolerance *= 2) points = simplifyRing(ring, tolerance);
+  const xs = points.map((p) => p.x);
+  const ys = points.map((p) => p.y);
+  const minX = Math.min(...xs), minY = Math.min(...ys);
+  const bw = Math.max(1, Math.max(...xs) - minX);
+  const bh = Math.max(1, Math.max(...ys) - minY);
+  const r3 = (v: number) => Math.round(v * 1000) / 1000;
+  const nodes: PathNode[] = points.map((p) => ({ x: r3(p.x - minX), y: r3(p.y - minY), type: 'corner' }));
+  const vector: VectorGeometry = { tool: 'pen', nodes, closed: true };
+  const sourceSvg = vectorSvg(vector, bw, bh);
+  return { id, kind: 'svg', name, markup: prepareSvg(sourceSvg, id).markup, sourceSvg, bw, bh, x: minX + bw / 2, y: minY + bh / 2, scale: 1, rotation: 0, vector };
+}
+
+/** Estilos de `source` copiados a `target` (sin transformaciones ni vértices propios de los nodos de origen). */
+function inheritStyles(styles: Record<string, NodeStyle>, source: Obj2D, target: string): Record<string, NodeStyle> {
+  const out: Record<string, NodeStyle> = {};
+  for (const [key, style] of Object.entries(styles)) {
+    if (key !== source.id && !key.startsWith(source.id + '.')) continue;
+    const { vertices: _v, tx: _x, ty: _y, scale: _s, ...rest } = style;
+    // La pieza nace con escala 1: el contorno conserva el grosor visible que tenía la figura escalada.
+    if (rest.strokeWidth !== undefined && source.scale !== 1) rest.strokeWidth = Math.round(rest.strokeWidth * source.scale * 100) / 100;
+    if (Object.keys(rest).length) out[target + key.slice(source.id.length)] = rest;
+  }
+  return out;
 }
 
 export const actions = {
@@ -1173,6 +1220,63 @@ export const actions = {
       const updated: Obj2D = { ...object, terms: terms.length ? terms : undefined };
       return { ...p, objects: p.objects.map((entry) => entry === object ? updated : entry) };
     });
+  },
+
+  /**
+   * Buscatrazos: combina las figuras seleccionadas (2 o más rectángulos, elipses, polígonos o trazados cerrados) con
+   * `op` y las sustituye por las piezas resultantes en una sola entrada de historial, dejándolas seleccionadas.
+   * Las piezas heredan relleno, contorno y opacidad de la figura base (la superior; en `subtract`, la del fondo;
+   * en `divide`, la figura superior que cubre cada pieza). Si el resultado es vacío no cambia nada.
+   */
+  applyBooleanOp(op: BooleanOp): boolean {
+    const operands = booleanOperands(state.project, selectedObjectIds(state.ui));
+    if (operands.length < 2) {
+      actions.notify('info', 'Selecciona 2 o más figuras cerradas (rectángulos, elipses, polígonos o trazados cerrados).');
+      return false;
+    }
+    const pieces = booleanOp(operands.map(objectRings), op);
+    if (!pieces.length) {
+      actions.notify('info', op === 'intersect' ? 'Las figuras no se superponen: la intersección está vacía.' : 'La operación no produce ninguna forma.');
+      return false;
+    }
+    const base = op === 'subtract' ? operands[0] : operands[operands.length - 1];
+    const label = BOOLEAN_PIECE_NAME[op];
+    const created = pieces.map((piece, i) => {
+      const source = op === 'divide' ? operands[Math.max(...piece.sources)] ?? base : base;
+      const name = pieces.length > 1 ? `${label} ${i + 1}` : label;
+      return { object: ringObject(actions.reserveObjectId(), name, piece.holes.length ? bridgeHoles(piece) : piece.outer), source };
+    });
+    const removed = new Set(operands.map((object) => object.id));
+    const owned = (target: string) => removed.has(target.split('.')[0]);
+    store.setProject((p) => {
+      // Las piezas ocupan en la pila el lugar de la figura superior.
+      const top = p.objects.findIndex((object) => object.id === operands[operands.length - 1].id);
+      const kept = p.objects.filter((object) => !removed.has(object.id));
+      const at = p.objects.slice(0, top).filter((object) => !removed.has(object.id)).length;
+      const objects = [...kept.slice(0, at), ...created.map((entry) => entry.object), ...kept.slice(at)];
+      const styles = Object.fromEntries(Object.entries(p.styles).filter(([key]) => !owned(key)));
+      for (const { object, source } of created) Object.assign(styles, inheritStyles(p.styles, source, object.id));
+      return {
+        ...p, objects, styles,
+        clips: pruneFocusClips(pruneGroupClips(p.clips, removed), removed)
+          .filter((c) => !owned(c.targetId) && !(typeof c.parameters.to === 'string' && removed.has(c.parameters.to))),
+        savedGroups: pruneSavedGroups(p.savedGroups, (entry) => !removed.has(entry)),
+        counters: { ...p.counters, obj: Math.max(p.counters.obj, ...created.map(({ object }) => Number(object.id.slice(1)))) },
+      };
+    });
+    const ui = store.getState().ui;
+    store.setUi({
+      selection: null,
+      multiSelection: NO_MULTI,
+      selectedClip: store.getState().project.clips.some((c) => c.id === ui.selectedClip) ? ui.selectedClip : null,
+      pendingTransformSourceIds: keepPending(ui.pendingTransformSourceIds, (entry) => !removed.has(entry)),
+      focusSelection: keepFocus(ui.focusSelection, (entry) => !removed.has(entry)),
+      pathNode: null,
+      ...(ui.termEdit && removed.has(ui.termEdit) ? { termEdit: null, glyphSel: [] } : {}),
+    });
+    actions.selectMany(created.map(({ object }) => object.id));
+    actions.notify('info', `${BOOLEAN_OP_LABEL[op]}: ${created.length} ${created.length === 1 ? 'forma nueva' : 'formas nuevas'}.`);
+    return true;
   },
 
   notify(kind: 'error' | 'info', text: string) {
