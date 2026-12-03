@@ -285,7 +285,8 @@ export function parseProject(text: string): Project {
       // El SVG de un plano se regenera siempre desde su geometría (saneada).
       const plane = normalizePlane(object.plane);
       const sourceSvg = planeSvg(plane);
-      return [{ ...object, plane, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup }];
+      // Un plano nunca lleva tabla: se descarta el `tableData` crudo del esquema (no es un `TableData` saneado).
+      return [{ ...object, plane, tableData: undefined, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup }];
     }
     if (object.tableData) {
       // Tabla: se sanean los datos; el SVG guardado ya incluye las fórmulas LaTeX compuestas (no hace falta MathJax al abrir).
