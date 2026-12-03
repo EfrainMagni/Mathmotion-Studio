@@ -7,14 +7,14 @@ import {
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
-  TABLE_LIMITS, TABLE_HIGHLIGHT_COLORS, TABLE_HIGHLIGHT_LIMITS, TABLE_HIGHLIGHT_SCOPES, tableHighlightOf,
+  TABLE_LIMITS, TABLE_HIGHLIGHT_COLORS, TABLE_HIGHLIGHT_LIMITS, TABLE_HIGHLIGHT_SCOPES, tableHighlightOf, TABLE_REVEAL_AXES, tableRevealOf, type TableRevealAxis,
 } from '../types';
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
 import { CURVE3D_EXAMPLES, resolveSurface, compileExpression, compileExpression2, compileParametric, newCurve3d, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
 import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
-import { TABLE_PRESETS, looksLikeLatex, resizeTable, tableFromText } from '../engine/mathTable';
+import { TABLE_PRESETS, compileTableFormula, firstDataRow, looksLikeLatex, resizeTable, tableFromText } from '../engine/mathTable';
 import { Field, NumberInput, btn, btnPrimary, input } from './ui';
 
 // ------------------------------------------------------------------ acordeones del Inspector
@@ -915,7 +915,77 @@ function TableInspector() {
           </div>
         )}
       </Section>
+
+      <TableFormulaSection key={object.id} object={object} />
     </>
+  );
+}
+
+/**
+ * «Generador / Fórmula f(x)»: rellena una columna con una serie `x` (inicio, paso, filas) y calcula otra columna con
+ * una fórmula `f(x)` (evaluador seguro, sin `eval`). Cada botón es un único paso de Ctrl+Z.
+ */
+function TableFormulaSection({ object }: { object: Obj2D }) {
+  const t = object.tableData!;
+  const dataRows = t.rows - firstDataRow(t);
+  const [form, setForm] = useState({
+    seriesCol: 0, start: -2, step: 1, count: dataRows,
+    xCol: 0, yCol: Math.min(1, t.cols - 1), expr: 'x^2', fractions: false,
+  });
+  const [error, setError] = useState('');
+  const patch = (change: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...change }));
+  const col = (value: number) => Math.min(t.cols - 1, Math.max(0, value));
+  const colSelect = (label: string, value: number, onChange: (value: number) => void) => (
+    <select className={compact} aria-label={label} value={col(value)} onChange={(event) => onChange(Number(event.target.value))}>
+      {Array.from({ length: t.cols }, (_, c) => <option key={c} value={c}>Col {c + 1}</option>)}
+    </select>
+  );
+  const maxData = TABLE_LIMITS.rows.max - firstDataRow(t);
+  const exprValid = !!compileTableFormula(form.expr);
+  const calculate = () => {
+    if (col(form.xCol) === col(form.yCol)) { setError('La columna destino debe ser distinta de la columna X.'); return; }
+    if (!actions.fillTableFormula(object, col(form.xCol), col(form.yCol), form.expr, form.fractions)) { setError('Fórmula no válida.'); return; }
+    setError('');
+  };
+  return (
+    <Section title="Generador / Fórmula f(x)">
+      <div className={PLANE_HEADING}>Generar columna X</div>
+      <div className="grid grid-cols-2 gap-1">
+        <Mini label="Columna base">{colSelect('Columna de la serie', form.seriesCol, (seriesCol) => patch({ seriesCol }))}</Mini>
+        <Mini label="Filas de datos">
+          <NumberInput className={compact} ariaLabel="Filas de datos" value={form.count} min={1} max={maxData} step={1}
+            onChange={(value) => patch({ count: Math.min(maxData, Math.max(1, Math.round(value))) })} />
+        </Mini>
+        <Mini label="Inicio">
+          <NumberInput className={compact} ariaLabel="Inicio de la serie" value={form.start} step={1} onChange={(start) => patch({ start })} />
+        </Mini>
+        <Mini label="Paso">
+          <NumberInput className={compact} ariaLabel="Paso de la serie" value={form.step} step={0.5} onChange={(step) => patch({ step })} />
+        </Mini>
+      </div>
+      <button type="button" className={`${btn} w-full`} title="Escribe inicio, inicio + paso, … en las filas de datos de la columna elegida"
+        onClick={() => actions.fillTableSeries(object, col(form.seriesCol), form.start, form.step, form.count)}>
+        Rellenar serie
+      </button>
+
+      <div className={PLANE_HEADING}>Calcular columna con fórmula</div>
+      <div className="grid grid-cols-2 gap-1">
+        <Mini label="Columna X (entrada)">{colSelect('Columna X de entrada', form.xCol, (xCol) => patch({ xCol }))}</Mini>
+        <Mini label="Columna destino f(x)">{colSelect('Columna destino f(x)', form.yCol, (yCol) => patch({ yCol }))}</Mini>
+      </div>
+      <Mini label="f(x) =">
+        <input className={`${compact} font-mono ${exprValid ? '' : 'border-rose-400/70'}`} aria-label="Fórmula f(x)" aria-invalid={!exprValid || undefined}
+          spellCheck={false} placeholder="x^2 + 2x - 1" value={form.expr}
+          onChange={(event) => { patch({ expr: event.target.value }); setError(''); }}
+          onKeyDown={(event) => { if (event.key === 'Enter' && exprValid) calculate(); }} />
+      </Mini>
+      <p className="text-[10px] leading-snug text-slate-500">
+        Admite + − * / ^, paréntesis, |x|, sin, cos, tan, sqrt, abs, ln, log, exp, pi, e y multiplicación implícita (2x, 3x^2). La división entre cero se muestra como ∞ o ∄.
+      </p>
+      <Toggle label="Formato fracción LaTeX" checked={form.fractions} onChange={(fractions) => patch({ fractions })} />
+      <button type="button" className={`${btnPrimary} w-full`} disabled={!exprValid} onClick={calculate}>Calcular columna</button>
+      {error && <p className="text-[11px] text-rose-300" role="alert">{error}</p>}
+    </Section>
   );
 }
 
@@ -1688,8 +1758,20 @@ function TableAnimations() {
     return id && !id.includes('.') ? s.project.objects.find((o) => o.id === id && o.tableData) ?? null : null;
   });
   const time = useStore((s) => s.ui.time);
+  const clips = useStore((s) => s.project.clips);
   if (!object?.tableData) return null;
+  const t = object.tableData;
   const start = Math.round(time * 100) / 100;
+  // Siguiente fila libre: la primera fila de datos (o la siguiente a la última revelada) sin clip `revealTableStep`.
+  const revealed = clips.filter((c) => c.type === 'revealTableStep' && c.targetId === object.id)
+    .map((c) => tableRevealOf(c.parameters, t.rows, t.cols)).filter((spec) => spec.axis === 'row').map((spec) => spec.index);
+  const last = revealed.length ? Math.max(...revealed) : firstDataRow(t) - 1;
+  const nextRow = [...Array.from({ length: t.rows - last - 1 }, (_, k) => last + 1 + k), ...Array.from({ length: t.rows }, (_, k) => k)]
+    .find((r) => !revealed.includes(r)) ?? Math.min(t.rows - 1, last + 1);
+  const addReveal = () => actions.addClip({
+    targetId: object.id, type: 'revealTableStep', start, duration: 1,
+    parameters: { ...defaultClipParams('revealTableStep'), revealIndex: nextRow }, sound: null,
+  });
   return (
     <Section title="Tabla · Resaltado" defaultOpen>
       <p className="text-[11px] leading-snug text-slate-500">
@@ -1699,6 +1781,51 @@ function TableAnimations() {
         onClick={() => actions.addClip({ targetId: object.id, type: 'highlightTable', start, duration: 1.5, parameters: defaultClipParams('highlightTable'), sound: null })}>
         <Sparkles size={14} /> Resaltar Celda / Fila / Columna
       </button>
+      <p className="text-[11px] leading-snug text-slate-500">
+        Revela la tabla paso a paso: cada clip muestra una fila (o columna) en cascada y se acumula con las anteriores. Las filas sin clip propio siguen el Create / FadeIn de la tabla.
+      </p>
+      <button className={`${btn} w-full justify-start`} title={`Crea un clip «Revelar fila / columna» (sugerida: Fila ${nextRow + 1})`} onClick={addReveal}>
+        <MoveRight size={14} /> Revelar Fila / Columna <span className="ml-auto text-[10px] text-slate-500">Fila {nextRow + 1}</span>
+      </button>
+    </Section>
+  );
+}
+
+/** Controles del clip `revealTableStep` seleccionado en la línea de tiempo: modo, número de fila/columna y línea divisora. */
+function TableRevealClipInspector() {
+  const clip = useStore((s) => {
+    const found = s.ui.selectedClip ? s.project.clips.find((c) => c.id === s.ui.selectedClip) : undefined;
+    return found && found.type === 'revealTableStep' ? found : null;
+  });
+  const table = useStore((s) => (clip ? s.project.objects.find((o) => o.id === clip.targetId)?.tableData ?? null : null));
+  if (!clip) return null;
+  if (!table) {
+    return <p className="px-2 py-1.5 text-xs text-slate-500">El clip de revelado apunta a un objeto que ya no es una tabla.</p>;
+  }
+  const spec = tableRevealOf(clip.parameters, table.rows, table.cols);
+  const count = spec.axis === 'row' ? table.rows : table.cols;
+  const patch = (change: ClipParams) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, ...change } });
+  const noun = spec.axis === 'row' ? 'Fila' : 'Columna';
+  return (
+    <Section title="Revelar fila / columna" defaultOpen>
+      <Field label="Modo">
+        <select className={`${input} w-28`} value={spec.axis} aria-label="Modo de revelado"
+          onChange={(e) => {
+            const axis = e.target.value as TableRevealAxis;
+            const max = (axis === 'row' ? table.rows : table.cols) - 1;
+            patch({ revealAxis: axis, revealIndex: Math.min(max, spec.index) });
+          }}>
+          {TABLE_REVEAL_AXES.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
+        </select>
+      </Field>
+      <Field label={`${noun} (1–${count})`}>
+        <NumberInput className={`${input} w-16`} value={spec.index + 1} min={1} max={count} step={1} ariaLabel={`${noun} a revelar`}
+          onChange={(v) => patch({ revealIndex: Math.min(count, Math.max(1, Math.round(v))) - 1 })} />
+      </Field>
+      <Toggle label="Trazar línea divisora" checked={spec.withLine} onChange={(v) => patch({ revealWithLine: v })} />
+      <p className="text-[10px] leading-snug text-slate-500">
+        Antes del clip la {noun.toLowerCase()} está oculta; durante él aparece en cascada ({spec.axis === 'row' ? 'izquierda → derecha' : 'arriba → abajo'}) y después queda visible.
+      </p>
     </Section>
   );
 }
@@ -2839,6 +2966,7 @@ export function RightPanel() {
               <Inspector />
               <TableInspector />
               <TableHighlightClipInspector />
+              <TableRevealClipInspector />
               {!hasSelection && <SceneBackgroundPanel />}
               {/* Bloque aparte, solo con una ecuación (MathTex) seleccionada: glifos y términos. */}
               <GlyphPanel />
@@ -2854,6 +2982,7 @@ export function RightPanel() {
               <Animations />
               <TableAnimations />
               <TableHighlightClipInspector />
+              <TableRevealClipInspector />
               <GroupAnimations />
               <EquationAnimations />
               <FocusPanel />

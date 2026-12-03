@@ -2,7 +2,7 @@ import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
-import { ensureTableLatex, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
+import { ensureTableLatex, fillTableFormula, fillTableSeries, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
 import {
   STAGE_SIZES,
@@ -294,6 +294,8 @@ export function defaultClipParams(type: ClipType): ClipParams {
         tableHighlightScope: 'cell', tableRow: 0, tableCol: 0, highlightColor: TABLE_HIGHLIGHT_DEFAULTS.color,
         highlightFillOpacity: TABLE_HIGHLIGHT_DEFAULTS.fillOpacity, highlightStrokeWidth: TABLE_HIGHLIGHT_DEFAULTS.strokeWidth, revertOnEnd: true,
       };
+    case 'revealTableStep':
+      return { revealAxis: 'row', revealIndex: 0, revealWithLine: true };
     default:
       return {};
   }
@@ -549,14 +551,15 @@ export const actions = {
    * misma entrada de historial. Si hay fórmulas LaTeX sin componer, se muestra el texto mientras MathJax termina y
    * la tabla se regenera después dentro de la misma entrada de historial (un solo Ctrl+Z).
    */
-  editTable(object: Obj2D, patch: Partial<TableData>, group?: symbol, extra?: Partial<SceneObject>) {
+  editTable(object: Obj2D, patch: Partial<TableData>, group?: symbol, extra?: Partial<SceneObject>, opts?: { keepBox?: boolean }) {
     if (!object.tableData) return;
     const gesture = group ?? Symbol('table');
     // Cambiar solo el tamaño de letra no agranda ni encoge la tabla: se conserva su caja exterior (ancho y alto) y
     // los estiramientos de columnas y filas absorben la diferencia. «Ajustar tabla al texto» envía `stretchX/Y = 1`.
     const keysChanged = Object.keys(patch);
-    const keepBox = patch.fontSize !== undefined && patch.fontSize !== object.tableData.fontSize
-      && !keysChanged.some((key) => key === 'rows' || key === 'cols' || key === 'cells' || key === 'stretchX' || key === 'stretchY');
+    // `opts.keepBox` lo fuerza el generador de columnas: una tabla ya ajustada a mano conserva su caja exterior.
+    const keepBox = opts?.keepBox ?? (patch.fontSize !== undefined && patch.fontSize !== object.tableData.fontSize
+      && !keysChanged.some((key) => key === 'rows' || key === 'cols' || key === 'cells' || key === 'stretchX' || key === 'stretchY'));
     const build = (base: TableData, box: { w: number; h: number }) => {
       const next = normalizeTable({ ...base, ...patch });
       const tableData = keepBox ? keepTableSize(next, box.w, box.h) : next;
@@ -575,6 +578,32 @@ export const actions = {
       const next = tableSvg(finalData);
       actions.updateObject(object.id, { tableData: finalData, sourceSvg: next.svg, bw: next.width, bh: next.height, markup: prepareSvg(next.svg, object.id).markup }, gesture);
     }).catch(() => undefined);
+  },
+
+  /**
+   * Generador de la columna `x`: rellena `col` (base 0) con `start, start + step, …` en las filas de datos (con `count`,
+   * ajusta antes el número de filas de datos). Un solo paso de Ctrl+Z. Si la tabla estaba estirada a mano (y no
+   * cambia el número de filas) conserva su ancho y alto; si no, se recalcula a partir del texto.
+   */
+  fillTableSeries(object: Obj2D, col: number, start: number, step: number, count?: number) {
+    if (!object.tableData || !Number.isFinite(start) || !Number.isFinite(step)) return;
+    const t = object.tableData;
+    const next = fillTableSeries(t, col, start, step, count);
+    const stretched = t.stretchX !== 1 || t.stretchY !== 1;
+    actions.editTable(object, { rows: next.rows, cols: next.cols, cells: next.cells }, undefined, undefined, { keepBox: stretched && next.rows === t.rows });
+  },
+
+  /**
+   * Calcula la columna `yCol` como `f(x)` (con `x` de `xCol`, índices base 0) en un solo paso de Ctrl+Z, conservando la
+   * caja de una tabla estirada a mano. Devuelve `false` si la fórmula no es válida (no cambia nada).
+   */
+  fillTableFormula(object: Obj2D, xCol: number, yCol: number, expr: string, fractions: boolean): boolean {
+    if (!object.tableData) return false;
+    const t = object.tableData;
+    const next = fillTableFormula(t, xCol, yCol, expr, fractions);
+    if (!next) return false;
+    actions.editTable(object, { cells: next.cells }, undefined, undefined, { keepBox: t.stretchX !== 1 || t.stretchY !== 1 });
+    return true;
   },
 
   /**

@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable';
+  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -259,6 +259,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   projectCurve3d: 'Proyectar Curva',
   shift3d: 'Desplazar 3D',
   highlightTable: 'Resaltar celda / fila / columna',
+  revealTableStep: 'Revelar fila / columna',
 };
 
 /**
@@ -363,6 +364,31 @@ export function tableHighlightOf(params: ClipParams, rows: number, cols: number)
     strokeWidth: limit(params.highlightStrokeWidth, TABLE_HIGHLIGHT_DEFAULTS.strokeWidth, TABLE_HIGHLIGHT_LIMITS.strokeWidth),
     revertOnEnd: params.revertOnEnd !== false,
   };
+}
+
+/**
+ * Parámetros del clip `revealTableStep` (viajan dentro de `ClipParams`): revela UNA fila o columna de una tabla en
+ * sincronía con la línea de tiempo. `revealIndex` es base 0 (la interfaz lo muestra desde 1). Antes del clip esa
+ * fila/columna está oculta; durante él aparece en cascada (y traza su línea divisora si `revealWithLine`); después
+ * queda visible y se acumula con las anteriores. Las filas/columnas sin clip propio siguen el Create/FadeIn de la tabla.
+ */
+export type TableRevealAxis = 'row' | 'col';
+export const TABLE_REVEAL_AXES: { id: TableRevealAxis; label: string }[] = [{ id: 'row', label: 'Fila' }, { id: 'col', label: 'Columna' }];
+
+export interface TableRevealSpec {
+  axis: TableRevealAxis;
+  /** Índice base 0 ya acotado a `rows` / `cols`. */
+  index: number;
+  withLine: boolean;
+}
+
+/** Lectura normalizada de un clip `revealTableStep` para una tabla de `rows × cols` (valores ausentes o inválidos → defecto). */
+export function tableRevealOf(params: ClipParams, rows: number, cols: number): TableRevealSpec {
+  const axis: TableRevealAxis = params.revealAxis === 'col' ? 'col' : 'row';
+  const count = axis === 'row' ? rows : cols;
+  const raw = params.revealIndex;
+  const index = typeof raw === 'number' && Number.isFinite(raw) ? Math.min(Math.max(0, count - 1), Math.max(0, Math.round(raw))) : 0;
+  return { axis, index, withLine: params.revealWithLine !== false };
 }
 
 /** Un clip de animación. `start` es tiempo absoluto desde el inicio de la escena (s). */

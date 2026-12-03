@@ -320,6 +320,9 @@ export interface TableBuild { svg: string; width: number; height: number }
  * SVG de la tabla. Estructura (usada por la animación `Create` del runtime):
  * `[data-mm-phase="bg"]` fondos, `[data-mm-phase="grid"]` líneas (`pathLength="1"`) y
  * `[data-mm-phase="cells"] > [data-mm-cell]` contenido de cada celda.
+ * Para el revelado progresivo (`revealTableStep`) cada celda lleva `data-cell-r` / `data-cell-c`, cada línea divisora
+ * interna `data-grid-row="i"` (borde superior de la fila `i`) o `data-grid-col="j"` (borde izquierdo de la columna `j`),
+ * y los fondos `data-bg-row` / `data-bg-col` (franjas y encabezados) o `data-bg-r` + `data-bg-c` (fondo propio de celda).
  */
 export function tableSvg(input: TableData): TableBuild {
   const t = input;
@@ -340,13 +343,13 @@ export function tableSvg(input: TableData): TableBuild {
   const firstData = t.hasHeaderRow ? 1 : 0;
   if (t.stripedRows) {
     for (let r = firstData; r < t.rows; r++) {
-      if ((r - firstData) % 2 === 1) bg.push(rect(x0, ys[r], W, ys[r + 1] - ys[r], t.gridColor, ' fill-opacity="0.07"'));
+      if ((r - firstData) % 2 === 1) bg.push(rect(x0, ys[r], W, ys[r + 1] - ys[r], t.gridColor, ` fill-opacity="0.07" data-bg-row="${r}"`));
     }
   }
-  if (t.hasHeaderRow) bg.push(rect(x0, y0, W, ys[1] - y0, t.headerBgColor));
-  if (t.hasHeaderCol) bg.push(rect(x0, ys[firstData], xs[1] - x0, y1 - ys[firstData], t.headerBgColor));
+  if (t.hasHeaderRow) bg.push(rect(x0, y0, W, ys[1] - y0, t.headerBgColor, ' data-bg-row="0"'));
+  if (t.hasHeaderCol) bg.push(rect(x0, ys[firstData], xs[1] - x0, y1 - ys[firstData], t.headerBgColor, ' data-bg-col="0"'));
   t.cells.forEach((row, r) => row.forEach((cell, c) => {
-    if (cell.bgColor) bg.push(rect(xs[c], ys[r], xs[c + 1] - xs[c], ys[r + 1] - ys[r], cell.bgColor));
+    if (cell.bgColor) bg.push(rect(xs[c], ys[r], xs[c + 1] - xs[c], ys[r + 1] - ys[r], cell.bgColor, ` data-bg-r="${r}" data-bg-c="${c}"`));
   }));
   const radius = Math.min(t.cornerRadius, W / 2, H / 2);
   const clip = radius > 0 && bg.length
@@ -360,8 +363,8 @@ export function tableSvg(input: TableData): TableBuild {
   const horizontal = (i: number) => t.innerLines === 'all' || t.innerLines === 'horizontal' || (t.innerLines === 'minimal' && t.hasHeaderRow && i === 1);
   const vertical = (j: number) => t.innerLines === 'all' || (t.innerLines === 'minimal' && j === 1);
   if (t.gridWidth > 0) {
-    for (let i = 1; i < t.rows; i++) if (horizontal(i)) lines.push(`<path d="M${f(x0)} ${f(ys[i])}H${f(x1)}" ${stroke}/>`);
-    for (let j = 1; j < t.cols; j++) if (vertical(j)) lines.push(`<path d="M${f(xs[j])} ${f(y0)}V${f(y1)}" ${stroke}/>`);
+    for (let i = 1; i < t.rows; i++) if (horizontal(i)) lines.push(`<path data-grid-row="${i}" d="M${f(x0)} ${f(ys[i])}H${f(x1)}" ${stroke}/>`);
+    for (let j = 1; j < t.cols; j++) if (vertical(j)) lines.push(`<path data-grid-col="${j}" d="M${f(xs[j])} ${f(y0)}V${f(y1)}" ${stroke}/>`);
     if (t.outerBorder) {
       lines.unshift(`<rect x="${f(x0)}" y="${f(y0)}" width="${f(W)}" height="${f(H)}" rx="${f(radius)}" ${stroke}/>`);
     }
@@ -402,4 +405,230 @@ export function tableSvg(input: TableData): TableBuild {
   const height = L.height;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${f(width)} ${f(height)}" width="${f(width)}" height="${f(height)}">${clip}${hit}${bgGroup}${gridGroup}${cellGroup}</svg>`;
   return { svg, width, height };
+}
+
+// ------------------------------------------------------------------ generador de serie y fórmula f(x)
+
+/** Función compilada de una fórmula `f(x)`; devuelve `NaN` donde no está definida. */
+export type TableFormula = (x: number) => number;
+
+const FUNCS: Record<string, (v: number) => number> = {
+  sqrt: Math.sqrt, sin: Math.sin, cos: Math.cos, tan: Math.tan, abs: Math.abs, ln: Math.log, log: Math.log10, exp: Math.exp,
+};
+const CONSTS: Record<string, number> = { pi: Math.PI, 'π': Math.PI, e: Math.E };
+/** Nombres reconocidos, del más largo al más corto (para separar `2xsin` en `2 · x · sin`). */
+const NAMES = [...Object.keys(FUNCS), ...Object.keys(CONSTS), 'x'].sort((a, b) => b.length - a.length);
+
+type Token = { k: 'num'; v: number } | { k: 'x' } | { k: 'const'; v: number } | { k: 'fn'; f: (v: number) => number } | { k: 'op'; v: string };
+
+function tokenize(source: string): Token[] | null {
+  const text = source.replace(/[−–]/g, '-').replace(/[·×]/g, '*').replace(/÷/g, '/').replace(/\*\*/g, '^').replace(/²/g, '^2').replace(/³/g, '^3');
+  const out: Token[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    const num = /^(\d+\.?\d*|\.\d+)/.exec(text.slice(i));
+    if (num) { out.push({ k: 'num', v: Number(num[1]) }); i += num[1].length; continue; }
+    if ('+-*/^()|'.includes(ch)) { out.push({ k: 'op', v: ch }); i++; continue; }
+    const word = /^[a-zπ]+/i.exec(text.slice(i));
+    if (!word) return null;
+    // Separa una racha de letras en nombres conocidos (coincidencia más larga primero): `xe` → x · e.
+    let rest = word[0].toLowerCase();
+    while (rest) {
+      const name = NAMES.find((entry) => rest.startsWith(entry));
+      if (!name) return null;
+      if (name === 'x') out.push({ k: 'x' });
+      else if (name in FUNCS) out.push({ k: 'fn', f: FUNCS[name] });
+      else out.push({ k: 'const', v: CONSTS[name] });
+      rest = rest.slice(name.length);
+    }
+    i += word[0].length;
+  }
+  return out;
+}
+
+/**
+ * Compila una fórmula `f(x)` con un analizador descendente recursivo (sin `eval`). Admite `x`, `+ - * / ^`,
+ * paréntesis, `|x|`, `sin cos tan sqrt abs ln log exp`, `pi`/`π`, `e` y multiplicación implícita (`2x`, `3x^2`,
+ * `2(x+1)`, `x sin(x)`). `-x^2` = −(x²) y `^` asocia por la derecha. `null` si la expresión no es válida.
+ */
+export function compileTableFormula(expr: string): TableFormula | null {
+  const tokens = tokenize(expr.slice(0, 400));
+  if (!tokens || !tokens.length) return null;
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const isOp = (v: string) => { const tk = peek(); return !!tk && tk.k === 'op' && tk.v === v; };
+  const startsPrimary = () => { const tk = peek(); return !!tk && (tk.k !== 'op' || tk.v === '('); };
+  type Node = TableFormula;
+  const expression = (): Node => {
+    let left = term();
+    while (isOp('+') || isOp('-')) {
+      const op = (tokens[pos++] as { v: string }).v;
+      const a = left, b = term();
+      left = op === '+' ? (x) => a(x) + b(x) : (x) => a(x) - b(x);
+    }
+    return left;
+  };
+  const term = (): Node => {
+    let left = unary();
+    for (;;) {
+      if (isOp('*') || isOp('/')) {
+        const op = (tokens[pos++] as { v: string }).v;
+        const a = left, b = unary();
+        left = op === '*' ? (x) => a(x) * b(x) : (x) => a(x) / b(x);
+      } else if (startsPrimary()) {
+        const a = left, b = power();
+        left = (x) => a(x) * b(x);
+      } else return left;
+    }
+  };
+  const unary = (): Node => {
+    if (isOp('-')) { pos++; const a = unary(); return (x) => -a(x); }
+    if (isOp('+')) { pos++; return unary(); }
+    return power();
+  };
+  const power = (): Node => {
+    const base = primary();
+    if (!isOp('^')) return base;
+    pos++;
+    const exp = unary();
+    return (x) => base(x) ** exp(x);
+  };
+  const primary = (): Node => {
+    const tk = tokens[pos++];
+    if (!tk) throw new Error('fin inesperado');
+    if (tk.k === 'num') { const v = tk.v; return () => v; }
+    if (tk.k === 'const') { const v = tk.v; return () => v; }
+    if (tk.k === 'x') return (x) => x;
+    if (tk.k === 'fn') {
+      const fn = tk.f;
+      const arg = isOp('(') ? primary() : unary();
+      return (x) => fn(arg(x));
+    }
+    if (tk.v === '(') {
+      const inner = expression();
+      if (!isOp(')')) throw new Error('falta )');
+      pos++;
+      return inner;
+    }
+    if (tk.v === '|') {
+      const inner = expression();
+      if (!isOp('|')) throw new Error('falta |');
+      pos++;
+      return (x) => Math.abs(inner(x));
+    }
+    throw new Error('símbolo inesperado');
+  };
+  try {
+    const node = expression();
+    return pos === tokens.length ? node : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Ruido de coma flotante (`sin(π)` ≈ 1e-16) → 0; magnitudes enormes (`tan(π/2)`) → ±∞. */
+function tidy(value: number): number {
+  if (!Number.isFinite(value)) return value;
+  if (Math.abs(value) > 1e12) return value > 0 ? Infinity : -Infinity;
+  const rounded = Math.round(value * 1e10) / 1e10;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+/**
+ * Evalúa `expr` en `x = xVal` de forma segura. `null` = no definida (0/0, √ de negativo, expresión inválida);
+ * `±Infinity` = división de un número no nulo entre cero (o valor desbordado).
+ */
+export function evaluateTableFormula(expr: string, xVal: number): number | null {
+  const fn = compileTableFormula(expr);
+  if (!fn || !Number.isFinite(xVal)) return null;
+  const value = tidy(fn(xVal));
+  return Number.isNaN(value) ? null : value;
+}
+
+/**
+ * Formatea un resultado para una celda: enteros exactos (`4`), decimales con hasta 4 cifras sin ceros sobrantes
+ * (`0.25`) o, con `fractions`, fracciones simples exactas en LaTeX (`\frac{1}{2}`, `-\frac{3}{2}`). `null` → `∄`,
+ * `±Infinity` → `∞` (`\nexists` / `\infty` en LaTeX).
+ */
+export function formatTableNumber(value: number | null, opts: { fractions?: boolean; latex?: boolean } = {}): TableCell {
+  const latex = !!opts.latex || !!opts.fractions;
+  if (value === null || Number.isNaN(value)) return latex ? { value: '\\nexists', isLatex: true } : { value: '∄', isLatex: false };
+  if (!Number.isFinite(value)) {
+    const sign = value < 0 ? '-' : '';
+    return latex ? { value: `${sign}\\infty`, isLatex: true } : { value: `${sign}∞`, isLatex: false };
+  }
+  const v = tidy(value);
+  if (Math.abs(v - Math.round(v)) < 1e-9) return { value: String(Math.round(v)), isLatex: latex };
+  if (opts.fractions) {
+    for (let d = 2; d <= 12; d++) {
+      const num = Math.round(Math.abs(v) * d);
+      if (Math.abs(Math.abs(v) * d - num) < 1e-9 && num > 0) {
+        let a = num, b = d;
+        while (b) [a, b] = [b, a % b];
+        if (d / a !== d) continue; // fracción reducible: la encuentra un denominador menor
+        return { value: `${v < 0 ? '-' : ''}\\frac{${num}}{${d}}`, isLatex: true };
+      }
+    }
+  }
+  const text = v.toFixed(4).replace(/\.?0+$/, '');
+  return { value: text === '-0' ? '0' : text, isLatex: latex };
+}
+
+/** Número escrito en una celda (`-2`, `0.5`, `$\frac{1}{2}$`, `-\dfrac{3}{2}`, `\pi`, `2\sqrt{2}`); `null` si no hay número. */
+export function parseCellNumber(raw: string): number | null {
+  let text = raw.trim().replace(/^\${1,2}|\${1,2}$/g, '').trim();
+  if (!text) return null;
+  text = text
+    .replace(/\\left|\\right|\\,|\;|\\!/g, '')
+    .replace(/\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '(($1)/($2))')
+    .replace(/\\sqrt\s*\{([^{}]*)\}/g, 'sqrt($1)')
+    .replace(/\\(cdot|times)/g, '*').replace(/\\div/g, '/')
+    .replace(/\\pi/g, 'pi').replace(/[{}]/g, '').replace(/,/g, '.');
+  if (/x/i.test(text) || /\\/.test(text)) return null;
+  const fn = compileTableFormula(text);
+  if (!fn) return null;
+  const value = tidy(fn(0));
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Primera fila de datos (salta la fila de encabezado). */
+export const firstDataRow = (t: TableData) => (t.hasHeaderRow && t.rows > 1 ? 1 : 0);
+
+/**
+ * Rellena la columna `col` (base 0) con la serie `start, start + step, …` en las filas de datos. Con `count`, la tabla
+ * se redimensiona antes para tener exactamente ese número de filas de datos (dentro de `TABLE_LIMITS`).
+ */
+export function fillTableSeries(t: TableData, col: number, start: number, step: number, count?: number): TableData {
+  const r0 = firstDataRow(t);
+  const base = count !== undefined && Number.isFinite(count) ? resizeTable(t, r0 + Math.max(1, Math.round(count)), t.cols) : t;
+  const c = clamp(Math.round(col), 0, base.cols - 1);
+  const cells = base.cells.map((row, r) => row.map((cell, j) => {
+    if (j !== c || r < r0) return cell;
+    const out = formatTableNumber(start + (r - r0) * step, { latex: cell.isLatex });
+    return { ...cell, value: out.value, isLatex: out.isLatex };
+  }));
+  return { ...base, cells };
+}
+
+/**
+ * Calcula la columna `yCol` como `f(x)` con `x` leído de `xCol` en cada fila de datos. Las filas cuya celda `x` no es
+ * un número se dejan intactas. Devuelve `null` si la fórmula no es válida.
+ */
+export function fillTableFormula(t: TableData, xCol: number, yCol: number, expr: string, fractions = false): TableData | null {
+  const fn = compileTableFormula(expr);
+  if (!fn) return null;
+  const r0 = firstDataRow(t);
+  const xc = clamp(Math.round(xCol), 0, t.cols - 1);
+  const yc = clamp(Math.round(yCol), 0, t.cols - 1);
+  const cells = t.cells.map((row, r) => {
+    if (r < r0) return row;
+    const x = parseCellNumber(row[xc]?.value ?? '');
+    if (x === null) return row;
+    const raw = tidy(fn(x));
+    const out = formatTableNumber(Number.isNaN(raw) ? null : raw, { fractions, latex: fractions || row[yc].isLatex });
+    return row.map((cell, j) => (j === yc ? { ...cell, value: out.value, isLatex: out.isLatex } : cell));
+  });
+  return { ...t, cells };
 }

@@ -1,4 +1,4 @@
-import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSubElementOf, planeViewAt, tableHighlightOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
+import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSubElementOf, planeViewAt, tableHighlightOf, tableRevealOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type TableRevealSpec, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
@@ -188,6 +188,9 @@ interface GState {
   glow: number;
   glowColor: string;
 }
+
+/** Clip `revealTableStep` de una tabla, ya normalizado. */
+interface TableReveal { spec: TableRevealSpec; start: number; duration: number }
 
 /** Marco de Circumscribe o foco de FocusOn, dibujados en la capa de efectos. */
 interface Frame {
@@ -1443,6 +1446,9 @@ export class SceneRuntime {
       }
     }
 
+    // Revelado progresivo de tablas (`revealTableStep`): sus filas/columnas quedan fuera del Create general.
+    const reveals = this.tableReveals(p);
+
     // 4) Escribir / Dibujar
     for (const [id, st] of states) {
       if (st.draw === null || st.draw >= 1) continue;
@@ -1451,7 +1457,7 @@ export class SceneRuntime {
       // Tabla matemática: `Create` dibuja la rejilla y luego revela las celdas en cascada.
       if (n.isRoot && this.project?.objects.some((o) => o.id === id && o.tableData)) {
         const svg = this.objs.get(id)?.svg;
-        if (svg) this.animateTable(svg, st.draw, P, mul);
+        if (svg) this.animateTable(svg, st.draw, P, mul, reveals.get(id));
         continue;
       }
       // Las gráficas y puntos con clip de entrada propio no siguen el `Create` del plano base.
@@ -1522,6 +1528,12 @@ export class SceneRuntime {
       });
     }
 
+    // 4c) Revelado de filas / columnas de tabla: ocultas antes de su clip, en cascada durante él, visibles después.
+    for (const [id, list] of reveals) {
+      const svg = this.objs.get(id)?.svg;
+      if (svg) this.revealTableParts(svg, list, t, P, mul);
+    }
+
     this.commit(next);
 
     // 4b) Deformación de la figura principal de las transformaciones de grupo en curso
@@ -1540,9 +1552,17 @@ export class SceneRuntime {
   private animateTable(
     svg: SVGSVGElement, draw: number, P: (el: Element) => Props,
     mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void,
+    reveals?: TableReveal[],
   ) {
     const ease = (v: number) => v * v * (3 - 2 * v);
-    const lines = Array.from(svg.querySelectorAll('[data-mm-phase="grid"] > *'));
+    // Las celdas y líneas con clip `revealTableStep` propio no entran en la cascada del Create general.
+    const owned = (el: Element) => !!reveals?.some(({ spec }) => {
+      const attr = (name: string) => el.getAttribute(name);
+      const key = spec.axis === 'row' ? 'r' : 'c';
+      if (attr(`data-cell-${key}`) === String(spec.index)) return true;
+      return spec.withLine && attr(spec.axis === 'row' ? 'data-grid-row' : 'data-grid-col') === String(spec.index);
+    });
+    const lines = Array.from(svg.querySelectorAll('[data-mm-phase="grid"] > *')).filter((el) => !owned(el));
     const lineLag = 0.12;
     const lineSlice = 1 / (1 + Math.max(0, lines.length - 1) * lineLag);
     const gridT = clamp01(draw / 0.5);
@@ -1556,7 +1576,7 @@ export class SceneRuntime {
     });
     const bg = svg.querySelector('[data-mm-phase="bg"]');
     if (bg) mul(bg, 'opacity', ease(clamp01((draw - 0.2) / 0.4)), this.baseOpacity(bg));
-    const cells = Array.from(svg.querySelectorAll('[data-mm-phase="cells"] > [data-mm-cell]'));
+    const cells = Array.from(svg.querySelectorAll('[data-mm-phase="cells"] > [data-mm-cell]')).filter((el) => !owned(el));
     const cellLag = 0.25;
     const cellSlice = 1 / (1 + Math.max(0, cells.length - 1) * cellLag);
     const cellT = clamp01((draw - 0.35) / 0.65);
@@ -1569,6 +1589,66 @@ export class SceneRuntime {
       pr['transform-origin'] = 'center';
       pr.transform = `scale(${(0.82 + 0.18 * ease(ps)).toFixed(4)})`;
     });
+  }
+
+  /** Clips `revealTableStep` de cada tabla del proyecto (normalizados a su número de filas / columnas). */
+  private tableReveals(p: Project): Map<string, TableReveal[]> {
+    const out = new Map<string, TableReveal[]>();
+    for (const clip of p.clips) {
+      if (clip.type !== 'revealTableStep') continue;
+      const table = p.objects.find((o) => o.id === clip.targetId)?.tableData;
+      if (!table) continue;
+      const list = out.get(clip.targetId) ?? [];
+      list.push({ spec: tableRevealOf(clip.parameters, table.rows, table.cols), start: clip.start, duration: clip.duration });
+      out.set(clip.targetId, list);
+    }
+    return out;
+  }
+
+  /**
+   * `revealTableStep`: cada fila/columna con clip propio está oculta antes de `start`; durante el clip su línea divisora
+   * (borde superior de la fila / izquierdo de la columna, si `withLine`) se traza en el primer 60 % y sus celdas y
+   * fondos entran en cascada (izquierda → derecha en filas, arriba → abajo en columnas); desde el final queda visible.
+   */
+  private revealTableParts(
+    svg: SVGSVGElement, reveals: TableReveal[], t: number, P: (el: Element) => Props,
+    mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void,
+  ) {
+    const ease = (v: number) => v * v * (3 - 2 * v);
+    for (const { spec, start, duration } of reveals) {
+      const p = clamp01((t - start) / Math.max(1e-6, duration));
+      if (p >= 1) continue;
+      const row = spec.axis === 'row';
+      const index = String(spec.index);
+      if (spec.withLine) {
+        const line = svg.querySelector(`[data-mm-phase="grid"] > [${row ? 'data-grid-row' : 'data-grid-col'}="${index}"]`);
+        if (line) {
+          const lp = ease(clamp01(p / 0.6));
+          const pr = P(line);
+          const len = this.geomInfo(line).dashLen || 1;
+          pr['stroke-dasharray'] = String(len);
+          pr['stroke-dashoffset'] = String(len * (1 - lp));
+          if (lp <= 0) pr['stroke-opacity'] = '0';
+        }
+      }
+      const cellT = spec.withLine ? clamp01((p - 0.1) / 0.9) : p;
+      const bgSel = (row ? ['data-bg-row', 'data-bg-r'] : ['data-bg-col', 'data-bg-c']).map((attr) => `[data-mm-phase="bg"] > [${attr}="${index}"]`).join(', ');
+      svg.querySelectorAll(bgSel).forEach((el) => mul(el, 'opacity', ease(cellT), this.baseOpacity(el)));
+      const cells = Array.from(svg.querySelectorAll(`[data-mm-phase="cells"] > [${row ? 'data-cell-r' : 'data-cell-c'}="${index}"]`));
+      // El retardo depende de la posición en la fila/columna (las celdas vacías también ocupan su turno).
+      const count = Math.max(1, ...cells.map((el) => Number(el.getAttribute(row ? 'data-cell-c' : 'data-cell-r')) + 1));
+      const lag = 0.3;
+      const slice = 1 / (1 + (count - 1) * lag);
+      for (const el of cells) {
+        const k = Number(el.getAttribute(row ? 'data-cell-c' : 'data-cell-r')) || 0;
+        const ps = clamp01((cellT - k * lag * slice) / slice);
+        mul(el, 'opacity', ease(ps), this.baseOpacity(el));
+        const pr = P(el);
+        pr['transform-box'] = 'fill-box';
+        pr['transform-origin'] = 'center';
+        pr.transform = `scale(${(0.82 + 0.18 * ease(ps)).toFixed(4)})`;
+      }
+    }
   }
 
   /** Copia limpia del objeto origen, fija en su sitio; la animación solo mueve esta copia. */
