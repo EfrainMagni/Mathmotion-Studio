@@ -2,6 +2,7 @@ import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
+import { ensureTableLatex, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
 import {
   STAGE_SIZES,
@@ -31,6 +32,7 @@ import {
   type StageBackground,
   type SceneBackground,
   type SceneBackgroundType,
+  type TableData,
   GRID_BG_COLOR,
   normalizeSceneBackground,
   resolveSceneBackground,
@@ -320,11 +322,11 @@ const FORMULA_MAX_H = 0.35;
 export const MIN_SCALED_SIZE = 2;
 
 /**
- * ¿Admite escalado no uniforme sobre la geometría? Vectores y planos cartesianos sin rotación: sus ejes locales
+ * ¿Admite escalado no uniforme sobre la geometría? Vectores, planos cartesianos y tablas sin rotación: sus ejes locales
  * coinciden con los del escenario. El resto (fórmulas, SVG importado) no tiene escala independiente por eje.
  */
 export function isScalable(object: Obj2D): boolean {
-  return (!!object.vector || !!object.plane) && Math.abs(object.rotation % 360) < 1e-9;
+  return (!!object.vector || !!object.plane || !!object.tableData) && Math.abs(object.rotation % 360) < 1e-9;
 }
 
 /**
@@ -346,6 +348,17 @@ function scaledObject(base: Obj2D, anchor: { x: number; y: number }, fx: number,
     return {
       ...base, x: anchor.x + (base.x - anchor.x) * ax, y: anchor.y + (base.y - anchor.y) * ay,
       plane, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, base.id).markup,
+    };
+  }
+  if (base.tableData) {
+    // Tabla: las columnas y filas se estiran (`stretchX/Y`); el tamaño de letra y el grosor de las líneas no cambian.
+    const tableData = normalizeTable({ ...base.tableData, stretchX: base.tableData.stretchX * ex, stretchY: base.tableData.stretchY * ey });
+    const built = tableSvg(tableData);
+    const ax = built.width / base.bw;
+    const ay = built.height / base.bh;
+    return {
+      ...base, x: anchor.x + (base.x - anchor.x) * ax, y: anchor.y + (base.y - anchor.y) * ay,
+      tableData, sourceSvg: built.svg, bw: built.width, bh: built.height, markup: prepareSvg(built.svg, base.id).markup,
     };
   }
   if (!base.vector) return null;
@@ -507,6 +520,49 @@ export const actions = {
     actions.updateObject(object.id, {
       ...extra, plane, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup,
     }, group);
+  },
+
+  /**
+   * Inserta una tabla matemática 3×3 de ejemplo (`x | f(x) | f'(x)`) centrada en el lienzo y la deja seleccionada.
+   * Las fórmulas LaTeX se componen primero con MathJax, de modo que la tabla nace ya completa.
+   */
+  async addTable(position?: { x: number; y: number }, data: TableData = sampleTable()) {
+    const id = actions.reserveObjectId();
+    const tableData = normalizeTable(data);
+    await ensureTableLatex(tableData).catch(() => false);
+    const built = tableSvg(tableData);
+    const n = state.project.objects.filter((o) => o.tableData).length + 1;
+    actions.addObject2D({
+      id, kind: 'svg', name: n === 1 ? 'Tabla' : `Tabla ${n}`, tableData, bw: built.width, bh: built.height,
+      position, fit: 1, sourceSvg: built.svg, markup: prepareSvg(built.svg, id).markup,
+    });
+  },
+
+  /**
+   * Edita los datos de una tabla y regenera su SVG (dimensiones incluidas). `extra` permite mover el objeto en la
+   * misma entrada de historial. Si hay fórmulas LaTeX sin componer, se muestra el texto mientras MathJax termina y
+   * la tabla se regenera después dentro de la misma entrada de historial (un solo Ctrl+Z).
+   */
+  editTable(object: Obj2D, patch: Partial<TableData>, group?: symbol, extra?: Partial<SceneObject>) {
+    if (!object.tableData) return;
+    const gesture = group ?? Symbol('table');
+    const build = (base: TableData) => {
+      const tableData = normalizeTable({ ...base, ...patch });
+      const built = tableSvg(tableData);
+      return { tableData, built };
+    };
+    const { tableData, built } = build(object.tableData);
+    actions.updateObject(object.id, {
+      ...extra, tableData, sourceSvg: built.svg, bw: built.width, bh: built.height, markup: prepareSvg(built.svg, object.id).markup,
+    }, gesture);
+    void ensureTableLatex(tableData).then((changed) => {
+      if (!changed) return;
+      const current = state.project.objects.find((entry) => entry.id === object.id);
+      // Si entretanto se editó otra cosa, esa edición ya regenerará la tabla con la caché completa.
+      if (!current || current.tableData !== tableData) return;
+      const next = tableSvg(tableData);
+      actions.updateObject(object.id, { sourceSvg: next.svg, bw: next.width, bh: next.height, markup: prepareSvg(next.svg, object.id).markup }, gesture);
+    }).catch(() => undefined);
   },
 
   /**

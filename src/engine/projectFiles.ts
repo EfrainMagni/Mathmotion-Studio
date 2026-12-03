@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import {
   FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
-  pruneSavedGroups, type Obj2D, type Project,
+  pruneSavedGroups, type Obj2D, type Project, type TableData,
 } from '../types';
 import { prepareSvg } from './svgImport';
 import { normalizePlane, planeSvg } from './cartesianPlane';
+import { normalizeTable } from './mathTable';
 
 const number = z.number();
 const lineTip = z.enum(['none', 'stealth', 'right', 'triangle', 'open', 'circle']);
@@ -63,6 +64,24 @@ const plane = z.object({
   enable3D: z.boolean(), tiltAngle: number, yawAngle: number,
   zMin: number, zMax: number, zStep: positive, zLabel: z.string().max(12), zColor: hex,
 }).partial();
+/**
+ * Tabla matemática: todos los campos son opcionales (compatibilidad); `normalizeTable` completa y sanea al abrir.
+ * Las celdas son matrices de objetos parciales: cualquier clave ausente toma su valor por defecto.
+ */
+const tableCell = z.object({
+  value: z.string().max(400), isLatex: z.boolean(),
+  textColor: z.string().max(60), bgColor: z.string().max(60), align: z.enum(['left', 'center', 'right']),
+}).partial();
+const tableData = z.object({
+  rows: z.int().min(1).max(15), cols: z.int().min(1).max(12),
+  cells: z.array(z.array(tableCell).max(12)).max(15),
+  hasHeaderRow: z.boolean(), hasHeaderCol: z.boolean(),
+  headerBgColor: z.string().max(60), headerTextColor: z.string().max(60), textColor: z.string().max(60),
+  stripedRows: z.boolean(), gridColor: z.string().max(60), gridWidth: number, outerBorder: z.boolean(),
+  innerLines: z.enum(['all', 'horizontal', 'minimal']),
+  cellPaddingX: number, cellPaddingY: number, fontSize: number, fontFamily: z.string().max(60), cornerRadius: number,
+  stretchX: number, stretchY: number,
+}).partial();
 const baseObject = { id: objectId, name: z.string(), scale: positive, rotation: number };
 const object2D = z.object({
   ...baseObject, kind: z.enum(['svg', 'formula']), sourceSvg: z.string(),
@@ -90,6 +109,7 @@ const object2D = z.object({
     .refine((vector) => (vector.tool !== 'pen' && vector.tool !== 'curve') || !!vector.nodes)
     .refine((vector) => vector.tool !== 'arc' || !!vector.arc).optional(),
   plane: plane.optional(),
+  tableData: tableData.optional(),
   x: number, y: number, bw: positive, bh: positive, tex: z.string().optional(),
   glyphStyles: z.record(z.string().regex(/^\d+$/), glyphStyle).optional(), terms: z.array(term).optional(),
 });
@@ -255,9 +275,15 @@ export function parseProject(text: string): Project {
       const sourceSvg = planeSvg(plane);
       return [{ ...object, plane, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup }];
     }
+    if (object.tableData) {
+      // Tabla: se sanean los datos; el SVG guardado ya incluye las fórmulas LaTeX compuestas (no hace falta MathJax al abrir).
+      const tableData = normalizeTable(object.tableData as Partial<TableData>);
+      const { markup } = prepareSvg(object.sourceSvg, object.id);
+      return [{ ...object, plane: undefined, tableData, markup }];
+    }
     // El archivo nunca se monta directamente. Se reconstruyen los mismos IDs de nodo.
     const { markup } = prepareSvg(object.sourceSvg, object.id);
-    return [{ ...object, plane: undefined, markup }];
+    return [{ ...object, plane: undefined, tableData: undefined, markup }];
   });
   const targets = new Set(objects.map((object) => object.id));
   // Un clip de cámara 3D solo tiene sentido sobre un plano cartesiano: sobre otro objeto se descarta.

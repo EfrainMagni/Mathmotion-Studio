@@ -6,13 +6,15 @@ import {
   PROJECTION_PLANES, SHIFT3D_LIMIT, type ProjectionPlaneId,
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
-  type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TextAlign, type TextStyle,
+  type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
+  TABLE_LIMITS,
 } from '../types';
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
 import { CURVE3D_EXAMPLES, resolveSurface, compileExpression, compileExpression2, compileParametric, newCurve3d, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
 import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
+import { TABLE_PRESETS, looksLikeLatex, resizeTable, tableFromText } from '../engine/mathTable';
 import { Field, NumberInput, btn, btnPrimary, input } from './ui';
 
 // ------------------------------------------------------------------ acordeones del Inspector
@@ -661,7 +663,7 @@ function Inspector() {
       </div>
 
       <Section title="Estilo">
-        {!obj.plane && !paint && <p className="text-[11px] text-slate-500">Este elemento no tiene geometría con relleno ni trazo.</p>}
+        {!obj.plane && !obj.tableData && !paint && <p className="text-[11px] text-slate-500">Este elemento no tiene geometría con relleno ni trazo.</p>}
         <Field label="Opacidad (%)">
           <NumberInput className={`${input} w-20`} value={(style.opacity ?? 1) * 100} min={0} max={100} step={5}
             onChange={(value) => actions.setStyle(selection, { opacity: value / 100 })} />
@@ -671,12 +673,12 @@ function Inspector() {
         {isLinearVector(obj.vector) && <LineTipFields object={obj} />}
       </Section>
 
-      {!obj.plane && paint && (
+      {!obj.plane && !obj.tableData && paint && (
         <Section title="Relleno">
           <PaintBlocks part="fill" selection={selection} style={style} fill={fill} stroke={stroke} strokeWidth={strokeWidth} linear={linear} />
         </Section>
       )}
-      {!obj.plane && paint && (
+      {!obj.plane && !obj.tableData && paint && (
         <Section title="Trazo / Contorno">
           <PaintBlocks part="stroke" selection={selection} style={style} fill={fill} stroke={stroke} strokeWidth={strokeWidth} linear={linear} />
         </Section>
@@ -741,6 +743,167 @@ function Inspector() {
           >
             Restablecer estilo y posición
           </button>
+        )}
+      </Section>
+    </>
+  );
+}
+
+// ------------------------------------------------------------------ tabla matemática (MathTable)
+
+const INNER_LINES: { id: TableInnerLines; label: string }[] = [
+  { id: 'all', label: 'Todas' }, { id: 'horizontal', label: 'Horizontales' }, { id: 'minimal', label: 'Clásica Manim' },
+];
+
+/** Opacidad (0–1) de un color CSS `rgba(...)`; 1 si no lo es. */
+function cssAlpha(css: string): number {
+  const m = css.match(/^rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)$/i);
+  const a = m ? parseFloat(m[1]) : 1;
+  return Number.isFinite(a) ? Math.min(1, Math.max(0, a)) : 1;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const h = toHex(hex) ?? '#58c4dd';
+  const v = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  return `rgba(${v[0]}, ${v[1]}, ${v[2]}, ${Math.round(alpha * 100) / 100})`;
+}
+
+/**
+ * Inspector de la tabla matemática seleccionada (`MathTable`): estructura, estilo y editor de celdas. Cada cambio pasa
+ * por `actions.editTable` (reversible con Ctrl+Z). Todas las secciones nacen plegadas, como el resto del Inspector.
+ */
+function TableInspector() {
+  const object = useStore((s) => {
+    const id = s.ui.selection;
+    return id && !id.includes('.') ? s.project.objects.find((o) => o.id === id && o.tableData) ?? null : null;
+  });
+  const [paste, setPaste] = useState({ owner: '', open: false, text: '' });
+  if (!object?.tableData) return null;
+  const t = object.tableData;
+  const set = (patch: Partial<TableData>, group?: symbol) => actions.editTable(object, patch, group);
+  const pasting = paste.owner === object.id && paste.open;
+  const pasteText = paste.owner === object.id ? paste.text : '';
+  const applyPaste = () => {
+    const next = tableFromText(pasteText, t);
+    if (!next) return;
+    set({ rows: next.rows, cols: next.cols, cells: next.cells });
+    setPaste({ owner: object.id, open: false, text: '' });
+  };
+  const resize = (rows: number, cols: number) => {
+    const next = resizeTable(t, rows, cols);
+    set({ rows: next.rows, cols: next.cols, cells: next.cells });
+  };
+  const setCell = (r: number, c: number, change: Partial<TableCell>) =>
+    set({ cells: t.cells.map((row, i) => (i === r ? row.map((cell, j) => (j === c ? { ...cell, ...change } : cell)) : row)) });
+  const allLatex = t.cells.every((row) => row.every((cell) => cell.isLatex));
+  const num = (label: string, key: 'gridWidth' | 'fontSize' | 'cellPaddingX' | 'cellPaddingY' | 'cornerRadius', lim: { min: number; max: number }, step: number) => (
+    <Mini label={label}>
+      <NumberInput className={compact} ariaLabel={label} value={t[key]} min={lim.min} max={lim.max} step={step}
+        onChange={(value) => set({ [key]: Math.min(lim.max, Math.max(lim.min, value)) })} />
+    </Mini>
+  );
+  const colorRow = (label: string, key: 'gridColor' | 'headerTextColor' | 'textColor') => (
+    <Mini label={label}>
+      <FrameColor label={label} value={toHex(t[key]) ?? '#ffffff'} onValue={(color, group) => set({ [key]: color }, group)} />
+    </Mini>
+  );
+  return (
+    <>
+      <Section title="Tabla · Estructura">
+        <div className="grid grid-cols-2 gap-1" role="group" aria-label="Filas y columnas">
+          <button type="button" className={btn} disabled={t.rows >= TABLE_LIMITS.rows.max} onClick={() => resize(t.rows + 1, t.cols)}>+ Fila</button>
+          <button type="button" className={btn} disabled={t.rows <= TABLE_LIMITS.rows.min} onClick={() => resize(t.rows - 1, t.cols)}>- Fila</button>
+          <button type="button" className={btn} disabled={t.cols >= TABLE_LIMITS.cols.max} onClick={() => resize(t.rows, t.cols + 1)}>+ Columna</button>
+          <button type="button" className={btn} disabled={t.cols <= TABLE_LIMITS.cols.min} onClick={() => resize(t.rows, t.cols - 1)}>- Columna</button>
+        </div>
+        <p className="text-[11px] text-slate-500">{t.rows} filas × {t.cols} columnas (máx. {TABLE_LIMITS.rows.max} × {TABLE_LIMITS.cols.max})</p>
+        <div className={PLANE_HEADING}>Presets de estilo</div>
+        <div className="grid grid-cols-1 gap-1" role="group" aria-label="Presets de estilo de tabla">
+          {TABLE_PRESETS.map((preset) => (
+            <button key={preset.id} type="button" className={btn} onClick={() => set(preset.patch)}>{preset.label}</button>
+          ))}
+        </div>
+        <Toggle label="Fila encabezado" checked={t.hasHeaderRow} onChange={(hasHeaderRow) => set({ hasHeaderRow })} />
+        <Toggle label="Columna encabezado" checked={t.hasHeaderCol} onChange={(hasHeaderCol) => set({ hasHeaderCol })} />
+        <Toggle label="Filas alternas" checked={t.stripedRows} onChange={(stripedRows) => set({ stripedRows })} />
+      </Section>
+
+      <Section title="Tabla · Líneas y estilo">
+        <Field label="Líneas internas">
+          <select className={compact} aria-label="Estilo de líneas" value={t.innerLines}
+            onChange={(event) => set({ innerLines: event.target.value as TableInnerLines })}>
+            {INNER_LINES.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
+          </select>
+        </Field>
+        <Toggle label="Marco exterior" checked={t.outerBorder} onChange={(outerBorder) => set({ outerBorder })} />
+        <div className="grid grid-cols-2 gap-1">
+          {num('Grosor de líneas', 'gridWidth', TABLE_LIMITS.gridWidth, 0.5)}
+          {colorRow('Color de líneas', 'gridColor')}
+          {colorRow('Texto encabezado', 'headerTextColor')}
+          {colorRow('Texto celdas', 'textColor')}
+        </div>
+        <div className="grid grid-cols-[auto_1fr] items-end gap-1">
+          <Mini label="Fondo encabezado">
+            <FrameColor label="Color de fondo del encabezado" value={toHex(t.headerBgColor) ?? '#58c4dd'}
+              onValue={(color, group) => set({ headerBgColor: hexToRgba(color, cssAlpha(t.headerBgColor)) }, group)} />
+          </Mini>
+          <Mini label="Opacidad del fondo (%)">
+            <NumberInput className={compact} ariaLabel="Opacidad del fondo del encabezado" value={Math.round(cssAlpha(t.headerBgColor) * 100)} min={0} max={100} step={5}
+              onChange={(value) => set({ headerBgColor: hexToRgba(t.headerBgColor, Math.min(100, Math.max(0, value)) / 100) })} />
+          </Mini>
+        </div>
+        <div className="grid grid-cols-2 gap-1">
+          {num('Tamaño de letra', 'fontSize', TABLE_LIMITS.fontSize, 1)}
+          {num('Radio de esquina', 'cornerRadius', TABLE_LIMITS.cornerRadius, 1)}
+          {num('Relleno horiz.', 'cellPaddingX', TABLE_LIMITS.padX, 2)}
+          {num('Relleno vert.', 'cellPaddingY', TABLE_LIMITS.padY, 2)}
+        </div>
+      </Section>
+
+      <Section title="Tabla · Celdas">
+        <div className="flex items-center gap-1">
+          <button type="button" className={`${btn} flex-1`} aria-pressed={allLatex}
+            title="Alterna LaTeX en todas las celdas (también por celda con el botón ∑)"
+            onClick={() => set({ cells: t.cells.map((row) => row.map((cell) => ({ ...cell, isLatex: !allLatex }))) })}>
+            ∑ {allLatex ? 'Todo texto' : 'Todo LaTeX'}
+          </button>
+          <select className={`${compact} w-24`} aria-label="Alinear todas las celdas" value=""
+            onChange={(event) => {
+              const align = event.target.value as TableCell['align'];
+              if (align) set({ cells: t.cells.map((row) => row.map((cell) => ({ ...cell, align }))) });
+            }}>
+            <option value="">Alinear…</option>
+            <option value="left">Izquierda</option>
+            <option value="center">Centro</option>
+            <option value="right">Derecha</option>
+          </select>
+        </div>
+        <div className="scroll-thin max-h-64 overflow-auto rounded border border-bezel p-1" role="group" aria-label="Editor de celdas">
+          <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${t.cols}, minmax(84px, 1fr))` }}>
+            {t.cells.map((row, r) => row.map((cell, c) => (
+              <div key={`${r}-${c}`} className="flex min-w-0 items-center gap-0.5">
+                <CommitInput className={compact} label={`Celda fila ${r + 1}, columna ${c + 1}`} value={cell.value}
+                  onCommit={(value) => setCell(r, c, { value, isLatex: cell.isLatex || looksLikeLatex(value) })} />
+                <button type="button" className={`${btn} min-h-5 w-5 shrink-0 px-0 text-[11px] ${cell.isLatex ? 'border-accent text-accent-light' : ''}`}
+                  aria-pressed={cell.isLatex} aria-label={`LaTeX en fila ${r + 1}, columna ${c + 1}`}
+                  title={cell.isLatex ? 'Celda en modo LaTeX (clic para texto plano)' : 'Texto plano (clic para LaTeX)'}
+                  onClick={() => setCell(r, c, { isLatex: !cell.isLatex })}>∑</button>
+              </div>
+            )))}
+          </div>
+        </div>
+        <button type="button" className={btn} aria-expanded={pasting}
+          onClick={() => setPaste({ owner: object.id, open: !pasting, text: pasteText })}>
+          Pegar desde Excel / CSV
+        </button>
+        {pasting && (
+          <div className="space-y-1">
+            <textarea className={`${input} h-24 resize-y font-mono`} aria-label="Datos de Excel o CSV" spellCheck={false}
+              placeholder={'x\tf(x)\n1\t1\n2\t4'} value={pasteText}
+              onChange={(event) => setPaste({ owner: object.id, open: true, text: event.target.value })} />
+            <p className="text-[10px] text-slate-500">Columnas separadas por tabulaciones o comas. Sustituye filas y columnas (máx. {TABLE_LIMITS.rows.max} × {TABLE_LIMITS.cols.max}).</p>
+            <button type="button" className={`${btnPrimary} w-full`} disabled={!pasteText.trim()} onClick={applyPaste}>Aplicar datos</button>
+          </div>
         )}
       </Section>
     </>
@@ -2577,6 +2740,7 @@ export function RightPanel() {
           {tab === 'props' && (
             <>
               <Inspector />
+              <TableInspector />
               {!hasSelection && <SceneBackgroundPanel />}
               {/* Bloque aparte, solo con una ecuación (MathTex) seleccionada: glifos y términos. */}
               <GlyphPanel />

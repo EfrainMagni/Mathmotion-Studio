@@ -14,6 +14,7 @@ import {
   Plus,
   Sigma,
   Square,
+  Table as TableIcon,
   Trash2,
   Triangle,
   Volume2,
@@ -119,7 +120,7 @@ function ObjectsSection() {
       {objects.length === 0 && <p className="text-xs text-slate-500">Importa un SVG o inserta una fórmula.</p>}
       <div ref={boxRef} role="tree" className="scroll-thin max-h-72 overflow-auto rounded border border-bezel bg-ink-900 p-1">
         {objects.map((o) => {
-          const tree = o.kind === 'svg' && !o.plane ? engine.runtime?.getTree(o.id) : null;
+          const tree = o.kind === 'svg' && !o.plane && !o.tableData ? engine.runtime?.getTree(o.id) : null;
           if (tree) {
             return (
               <div key={o.id} className="group relative">
@@ -146,7 +147,7 @@ function ObjectsSection() {
               style={{ paddingLeft: 20 }}
               onClick={() => actions.select(o.id)}
             >
-              <span className="w-12 shrink-0 truncate font-mono text-[10px] text-slate-500">{o.kind === 'formula' ? 'tex' : o.plane ? 'plano' : 'svg'}</span>
+              <span className="w-12 shrink-0 truncate font-mono text-[10px] text-slate-500">{o.kind === 'formula' ? 'tex' : o.plane ? 'plano' : o.tableData ? 'tabla' : 'svg'}</span>
               <span className="truncate">{o.name}</span>
               <button
                 className="ml-auto hidden rounded p-0.5 text-slate-400 hover:text-rose-300 group-hover:block"
@@ -653,6 +654,12 @@ export function LeftPanel({ visible }: { visible: boolean }) {
     actions.addCartesianPlane();
   }
 
+  /** Tabla 3×3 de ejemplo (`x | f(x) | f'(x)`), centrada en el lienzo y seleccionada. */
+  function insertTable() {
+    store.setUi({ vectorTool: null, pointerTool: 'select' });
+    void actions.addTable();
+  }
+
   function close(flyout: Flyout) {
     setOpen(null);
     rail.current?.querySelector<HTMLButtonElement>(`[aria-controls="left-flyout-${flyout}"]`)?.focus();
@@ -801,6 +808,10 @@ export function LeftPanel({ visible }: { visible: boolean }) {
           <button type="button" className="studio-rail-button" aria-label="Plano cartesiano"
             title="Plano cartesiano (G)" aria-keyshortcuts="G" disabled={disabled} onClick={insertPlane}>
             <CartesianPlaneIcon />
+          </button>
+          <button type="button" className="studio-rail-button" aria-label="Tabla"
+            title="Tabla matemática (estilo Manim)" disabled={disabled} onClick={insertTable}>
+            <TableIcon size={15} aria-hidden="true" />
           </button>
           {active === 'polygon' && (
             <button type="button" className="studio-rail-button" disabled={disabled}

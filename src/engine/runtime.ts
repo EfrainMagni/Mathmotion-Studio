@@ -627,7 +627,7 @@ export class SceneRuntime {
     if (!wrapper) return null;
     const objId = wrapper.dataset.mmObj!;
     const rec = this.objs.get(objId);
-    if (!rec || rec.kind === 'formula' || shift || this.project?.objects.some((o) => o.id === objId && (o.vector || o.plane))) return objId;
+    if (!rec || rec.kind === 'formula' || shift || this.project?.objects.some((o) => o.id === objId && (o.vector || o.plane || o.tableData))) return objId;
     let el: Element | null = target;
     while (el && el !== rec.svg) {
       const id = el.getAttribute('data-mm-id');
@@ -676,7 +676,7 @@ export class SceneRuntime {
       ];
       return { id: object.id, native: object, points, matrix, linear: false };
     }
-    if (object.vector || object.plane) return null;
+    if (object.vector || object.plane || object.tableData) return null;
     const element = (node.isRoot ? svg : node.el) as SVGGraphicsElement | undefined;
     if (!element) return null;
     const candidates = [element, ...element.querySelectorAll<SVGGraphicsElement>(
@@ -953,7 +953,7 @@ export class SceneRuntime {
   private geomsOf(n: NodeRec): Element[] {
     const base = n.isRoot ? this.objs.get(n.id)!.svg : n.el;
     const list = base.matches(PAINT_SEL) ? [base] : Array.from(base.querySelectorAll(PAINT_SEL));
-    return list.filter((e) => !e.closest(NON_RENDERED_SEL) && !e.hasAttribute('data-mm-tip'));
+    return list.filter((e) => !e.closest(NON_RENDERED_SEL) && !e.hasAttribute('data-mm-tip') && !e.hasAttribute('data-mm-hit'));
   }
 
   /**
@@ -1445,6 +1445,12 @@ export class SceneRuntime {
       if (st.draw === null || st.draw >= 1) continue;
       const n = this.nodes.get(id);
       if (!n) continue;
+      // Tabla matemática: `Create` dibuja la rejilla y luego revela las celdas en cascada.
+      if (n.isRoot && this.project?.objects.some((o) => o.id === id && o.tableData)) {
+        const svg = this.objs.get(id)?.svg;
+        if (svg) this.animateTable(svg, st.draw, P, mul);
+        continue;
+      }
       // Las gráficas y puntos con clip de entrada propio no siguen el `Create` del plano base.
       // Se comprueban todos los sub-elementos ancestros: las guías (`guide:<id>`) van anidadas en su punto.
       const owned = n.isRoot ? this.ownedSubs.get(id) : undefined;
@@ -1521,6 +1527,45 @@ export class SceneRuntime {
     // 5) Radar (capa de efectos del escenario)
     this.drawRings(rings, frames);
 
+  }
+
+  /**
+   * `Create` de una tabla (`draw` ∈ [0,1)): 0→0.5 traza el marco y las líneas de la rejilla (`stroke-dashoffset` sobre
+   * `pathLength="1"`, con ligero desfase entre líneas); 0.2→0.6 aparecen los fondos; 0.35→1 las celdas entran en
+   * cascada (LaggedStart de arriba-izquierda a abajo-derecha) con opacidad y una escala sutil.
+   */
+  private animateTable(
+    svg: SVGSVGElement, draw: number, P: (el: Element) => Props,
+    mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void,
+  ) {
+    const ease = (v: number) => v * v * (3 - 2 * v);
+    const lines = Array.from(svg.querySelectorAll('[data-mm-phase="grid"] > *'));
+    const lineLag = 0.12;
+    const lineSlice = 1 / (1 + Math.max(0, lines.length - 1) * lineLag);
+    const gridT = clamp01(draw / 0.5);
+    lines.forEach((el, i) => {
+      const ps = clamp01((gridT - i * lineLag * lineSlice) / lineSlice);
+      const pr = P(el);
+      const len = this.geomInfo(el).dashLen || 1;
+      pr['stroke-dasharray'] = String(len);
+      pr['stroke-dashoffset'] = String(len * (1 - ps));
+      if (ps <= 0) pr['stroke-opacity'] = '0';
+    });
+    const bg = svg.querySelector('[data-mm-phase="bg"]');
+    if (bg) mul(bg, 'opacity', ease(clamp01((draw - 0.2) / 0.4)), this.baseOpacity(bg));
+    const cells = Array.from(svg.querySelectorAll('[data-mm-phase="cells"] > [data-mm-cell]'));
+    const cellLag = 0.25;
+    const cellSlice = 1 / (1 + Math.max(0, cells.length - 1) * cellLag);
+    const cellT = clamp01((draw - 0.35) / 0.65);
+    cells.forEach((el, i) => {
+      const ps = clamp01((cellT - i * cellLag * cellSlice) / cellSlice);
+      if (ps >= 1) return;
+      mul(el, 'opacity', ease(ps), this.baseOpacity(el));
+      const pr = P(el);
+      pr['transform-box'] = 'fill-box';
+      pr['transform-origin'] = 'center';
+      pr.transform = `scale(${(0.82 + 0.18 * ease(ps)).toFixed(4)})`;
+    });
   }
 
   /** Copia limpia del objeto origen, fija en su sitio; la animación solo mueve esta copia. */
