@@ -1,6 +1,6 @@
 import {
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground,
-  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type PlanePlot, type Project, type SceneObject,
+  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, type Clip, type NodeStyle, type Obj2D, type PlaneDash, type PlanePlot, type Project, type SceneObject,
 } from '../types';
 import { svgWithVertices } from './vertices';
 import { cellTex } from './mathTable';
@@ -702,6 +702,28 @@ function disappearCode(clip: Clip, variable: string) {
   return `${disappearModeOf(clip.parameters) === 'shrink' ? 'ShrinkToCenter' : 'FadeOut'}(${variable}, run_time=${n(clip.duration)})`;
 }
 
+/**
+ * `highlightTable` → `SurroundingRectangle` (buff=0) sobre `get_cell` de la celda, o sobre el grupo de celdas de la fila /
+ * columna (así cubre la casilla completa y no solo el texto). Con `revertOnEnd`: Create (25 %) → Wait (50 %) → FadeOut (25 %);
+ * si no, solo Create y el rectángulo se queda en escena (`stay`).
+ */
+function tableHighlightCode(clip: Clip, object: Obj2D) {
+  const t = object.tableData!;
+  const spec = tableHighlightOf(clip.parameters, t.rows, t.cols);
+  const row = spec.row + 1;
+  const col = spec.col + 1;
+  const target = spec.scope === 'row' ? `VGroup(*[${object.id}.get_cell((${row}, _c + 1)) for _c in range(${t.cols})])`
+    : spec.scope === 'col' ? `VGroup(*[${object.id}.get_cell((_r + 1, ${col})) for _r in range(${t.rows})])`
+      : `${object.id}.get_cell((${row}, ${col}))`;
+  const color = quoted(cssColor(spec.color) ?? '#F4D03F');
+  const rect = `SurroundingRectangle(${target}, color=${color}, buff=0, stroke_width=${n(spec.strokeWidth)}, fill_color=${color}, fill_opacity=${n(spec.fillOpacity)})`;
+  const d = clip.duration;
+  const code = spec.revertOnEnd
+    ? `(lambda _box: Succession(Create(_box, run_time=${n(d * 0.25)}), Wait(run_time=${n(d * 0.5)}), FadeOut(_box, run_time=${n(d * 0.25)})))(${rect})`
+    : `Create(${rect}, run_time=${n(d)})`;
+  return { code, stay: !spec.revertOnEnd };
+}
+
 function animation(clip: Clip, object: SceneObject, width: number, height: number, scoped?: string) {
   const unit = FRAME_HEIGHT / height;
   const id = scoped ?? object.id;
@@ -871,7 +893,7 @@ const TIMELINE_HELPER = `def play_timeline(scene, objects, events, duration):
         for end, start, animation, opts in active:
             if end <= time + 1e-9:
                 animation.finish()
-                if opts.get("overlay"):
+                if opts.get("overlay") and not opts.get("stay"):
                     scene.remove(animation.mobject)
                 for other, final in opts.get("finals", []):
                     # Mantener ecuación origen: la copia desaparece y el destino queda visible.
@@ -1015,7 +1037,7 @@ export function generateManim(project: Project): { script: string; notes: string
   const notes = new Set<string>();
   const byId = new Map(project.objects.map((object) => [object.id, object]));
   const ends = new Map<string, number>();
-  const events: { start: number; time: number; id: string; code: string; entrance: boolean; overlay: boolean; keep?: boolean; exit?: boolean; reveal: string[] }[] = [];
+  const events: { start: number; time: number; id: string; code: string; entrance: boolean; overlay: boolean; keep?: boolean; stay?: boolean; exit?: boolean; reveal: string[] }[] = [];
   const infos = new Map<string, TexInfo>();
   const infoOf = (object: Obj2D) => {
     let info = infos.get(object.id);
@@ -1150,6 +1172,19 @@ export function generateManim(project: Project): { script: string; notes: string
       });
       continue;
     }
+    if (clip.type === 'highlightTable') {
+      if (!object.tableData) {
+        notes.add('Se omitieron clips de resaltado de tabla sobre objetos que no son tablas.');
+        continue;
+      }
+      const built = tableHighlightCode(clip, object);
+      const key = `${object.id}:highlight`;
+      const start = Math.max(clip.start, ends.get(key) ?? 0);
+      if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+      ends.set(key, start + clip.duration);
+      events.push({ start, time: clip.duration, id: object.id, code: built.code, entrance: false, overlay: true, stay: built.stay, reveal: [] });
+      continue;
+    }
     if (EQUATION_CLIPS.has(clip.type)) {
       // Énfasis (Indicate, Cambiar Color, Circumscribe, FocusOn) sobre un nodo SVG: se aplica al objeto completo.
       const wholeObject = clip.targetId === object.id || (clip.type !== 'transform' && clip.type !== 'transformMatch');
@@ -1253,7 +1288,7 @@ export function generateManim(project: Project): { script: string; notes: string
   const length = [...ends.values()].reduce((max, end) => Math.max(max, end), sceneDuration(project));
   if (events.length) {
     const options = (event: (typeof events)[number]) => {
-      const entries = [event.overlay && '"overlay": True', event.keep && '"keep": True', event.exit && '"exit": True',
+      const entries = [event.overlay && '"overlay": True', event.stay && '"stay": True', event.keep && '"keep": True', event.exit && '"exit": True',
         event.reveal.length && `"reveal": [${event.reveal.join(', ')}]`].filter(Boolean);
       return `{${entries.join(', ')}}`;
     };

@@ -157,6 +157,14 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
       input.dimOpacity < FOCUS_LIMITS.dimOpacity.min || input.dimOpacity > FOCUS_LIMITS.dimOpacity.max)) ||
     (input.pulseScale !== undefined && (typeof input.pulseScale !== 'number' ||
       input.pulseScale < FOCUS_LIMITS.pulseScale.min || input.pulseScale > FOCUS_LIMITS.pulseScale.max)) ||
+    // Resaltado de tabla: alcance, índices (base 0) y valores dentro de sus rangos; el color ya se valida arriba.
+    (input.tableHighlightScope !== undefined && input.tableHighlightScope !== 'cell' && input.tableHighlightScope !== 'row' && input.tableHighlightScope !== 'col') ||
+    (['tableRow', 'tableCol'] as const).some((key) => input[key] !== undefined &&
+      (typeof input[key] !== 'number' || !Number.isInteger(input[key]) || (input[key] as number) < 0 || (input[key] as number) > 14)) ||
+    (input.highlightFillOpacity !== undefined && (typeof input.highlightFillOpacity !== 'number' ||
+      input.highlightFillOpacity < 0 || input.highlightFillOpacity > 1)) ||
+    (input.highlightStrokeWidth !== undefined && (typeof input.highlightStrokeWidth !== 'number' ||
+      input.highlightStrokeWidth < 0 || input.highlightStrokeWidth > 20)) ||
     (input.highlightColor !== undefined && !paint.safeParse(input.highlightColor).success) ||
     (input.useHighlightColor !== undefined && typeof input.useHighlightColor !== 'boolean') ||
     // Contorno de Enfoque / Spotlight: interruptor, color y grosor (px, 0–20).
@@ -204,7 +212,7 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,

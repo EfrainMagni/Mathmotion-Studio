@@ -7,7 +7,7 @@ import {
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
-  TABLE_LIMITS,
+  TABLE_LIMITS, TABLE_HIGHLIGHT_COLORS, TABLE_HIGHLIGHT_LIMITS, TABLE_HIGHLIGHT_SCOPES, tableHighlightOf,
 } from '../types';
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
@@ -829,6 +829,16 @@ function TableInspector() {
       </Section>
 
       <Section title="Tabla · Líneas y estilo">
+        <Field label={`Tamaño de letra (${Math.round(t.fontSize)} px)`}>
+          <FrameSlider label="Tamaño de letra de la tabla" value={Math.round(t.fontSize)} min={10} max={72} step={1}
+            onValue={(fontSize, group) => set({ fontSize }, group)} />
+        </Field>
+        <button type="button" className={`${btn} w-full text-[11px]`}
+          title="Recalcula el ancho y el alto de la tabla a partir del texto (vuelve al tamaño natural)"
+          onClick={() => set({ stretchX: 1, stretchY: 1 })}>
+          Ajustar tabla al texto
+        </button>
+        <p className="text-[10px] text-slate-500">El tamaño de letra no cambia el tamaño de la tabla; usa los tiradores del lienzo para redimensionarla.</p>
         <Field label="Líneas internas">
           <select className={compact} aria-label="Estilo de líneas" value={t.innerLines}
             onChange={(event) => set({ innerLines: event.target.value as TableInnerLines })}>
@@ -853,7 +863,6 @@ function TableInspector() {
           </Mini>
         </div>
         <div className="grid grid-cols-2 gap-1">
-          {num('Tamaño de letra', 'fontSize', TABLE_LIMITS.fontSize, 1)}
           {num('Radio de esquina', 'cornerRadius', TABLE_LIMITS.cornerRadius, 1)}
           {num('Relleno horiz.', 'cellPaddingX', TABLE_LIMITS.padX, 2)}
           {num('Relleno vert.', 'cellPaddingY', TABLE_LIMITS.padY, 2)}
@@ -1668,6 +1677,94 @@ const DIRS: { id: string; label: string }[] = [
 ];
 
 const GROUP_HEADING = 'text-[10px] font-semibold uppercase tracking-wide text-slate-500';
+
+/**
+ * Tablas · «Resaltar Celda / Fila / Columna»: crea un clip `highlightTable` en el cabezal con los valores por defecto
+ * (amarillo, relleno 0.24, trazo 3, regresa a la normalidad al terminar). Solo aparece con una tabla seleccionada.
+ */
+function TableAnimations() {
+  const object = useStore((s) => {
+    const id = s.ui.selection;
+    return id && !id.includes('.') ? s.project.objects.find((o) => o.id === id && o.tableData) ?? null : null;
+  });
+  const time = useStore((s) => s.ui.time);
+  if (!object?.tableData) return null;
+  const start = Math.round(time * 100) / 100;
+  return (
+    <Section title="Tabla · Resaltado" defaultOpen>
+      <p className="text-[11px] leading-snug text-slate-500">
+        Resalta una celda, fila o columna con un marco y relleno translúcido estilo Manim. Se crea en el cabezal ({start.toFixed(2)} s); ajústalo después seleccionando el clip en la línea de tiempo.
+      </p>
+      <button className={`${btn} w-full justify-start`} title="Crea un clip «Resaltar celda / fila / columna» sobre esta tabla"
+        onClick={() => actions.addClip({ targetId: object.id, type: 'highlightTable', start, duration: 1.5, parameters: defaultClipParams('highlightTable'), sound: null })}>
+        <Sparkles size={14} /> Resaltar Celda / Fila / Columna
+      </button>
+    </Section>
+  );
+}
+
+/** Controles del clip `highlightTable` seleccionado en la línea de tiempo (no depende de la selección del lienzo). */
+function TableHighlightClipInspector() {
+  const clip = useStore((s) => {
+    const found = s.ui.selectedClip ? s.project.clips.find((c) => c.id === s.ui.selectedClip) : undefined;
+    return found && found.type === 'highlightTable' ? found : null;
+  });
+  const table = useStore((s) => (clip ? s.project.objects.find((o) => o.id === clip.targetId)?.tableData ?? null : null));
+  const group = useRef<symbol | undefined>(undefined);
+  if (!clip) return null;
+  if (!table) {
+    return <p className="px-2 py-1.5 text-xs text-slate-500">El clip de resaltado apunta a un objeto que ya no es una tabla.</p>;
+  }
+  const spec = tableHighlightOf(clip.parameters, table.rows, table.cols);
+  const patch = (change: ClipParams, grouped?: symbol) =>
+    actions.updateClip(clip.id, { parameters: { ...clip.parameters, ...change } }, grouped);
+  const cell = table.cells[spec.row]?.[spec.col];
+  const preview = cell ? (cell.value.trim() || '(vacía)') : '';
+  return (
+    <Section title="Resaltado de tabla" defaultOpen>
+      <Field label="Objetivo">
+        <select className={`${input} w-28`} value={spec.scope} aria-label="Objetivo del resaltado"
+          onChange={(e) => patch({ tableHighlightScope: e.target.value })}>
+          {TABLE_HIGHLIGHT_SCOPES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+        </select>
+      </Field>
+      {spec.scope !== 'col' && (
+        <Field label={`Fila (1–${table.rows})`}>
+          <NumberInput className={`${input} w-16`} value={spec.row + 1} min={1} max={table.rows} step={1} ariaLabel="Fila a resaltar"
+            onChange={(v) => patch({ tableRow: Math.min(table.rows, Math.max(1, Math.round(v))) - 1 })} />
+        </Field>
+      )}
+      {spec.scope !== 'row' && (
+        <Field label={`Columna (1–${table.cols})`}>
+          <NumberInput className={`${input} w-16`} value={spec.col + 1} min={1} max={table.cols} step={1} ariaLabel="Columna a resaltar"
+            onChange={(v) => patch({ tableCol: Math.min(table.cols, Math.max(1, Math.round(v))) - 1 })} />
+        </Field>
+      )}
+      {spec.scope === 'cell' && (
+        <p className="truncate text-[11px] text-slate-400" title={preview}>Celda: <span className="font-mono text-slate-200">{preview}</span></p>
+      )}
+      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Color del resaltado">
+        {TABLE_HIGHLIGHT_COLORS.map((c) => (
+          <button key={c.id} type="button" title={c.label} aria-label={c.label} aria-pressed={spec.color.toLowerCase() === c.id.toLowerCase()}
+            onClick={() => patch({ highlightColor: c.id })}
+            className={`h-5 w-5 rounded-full border-2 ${spec.color.toLowerCase() === c.id.toLowerCase() ? 'border-white' : 'border-transparent'}`}
+            style={{ background: c.id }} />
+        ))}
+        <input type="color" aria-label="Color personalizado" value={/^#[0-9a-f]{6}$/i.test(spec.color) ? spec.color : '#F4D03F'}
+          onChange={(e) => patch({ highlightColor: e.target.value })} className="h-5 w-6 cursor-pointer bg-transparent" />
+      </div>
+      <Field label="Opacidad del relleno">
+        <NumberInput className={`${input} w-16`} value={spec.fillOpacity} min={TABLE_HIGHLIGHT_LIMITS.fillOpacity.min} max={TABLE_HIGHLIGHT_LIMITS.fillOpacity.max} step={0.05}
+          ariaLabel="Opacidad del relleno" onChange={(v) => patch({ highlightFillOpacity: Math.min(1, Math.max(0, v)) })} />
+      </Field>
+      <Field label="Grosor del trazo">
+        <NumberInput className={`${input} w-16`} value={spec.strokeWidth} min={TABLE_HIGHLIGHT_LIMITS.strokeWidth.min} max={TABLE_HIGHLIGHT_LIMITS.strokeWidth.max} step={0.5}
+          ariaLabel="Grosor del trazo" onChange={(v) => patch({ highlightStrokeWidth: Math.min(20, Math.max(0, v)) })} />
+      </Field>
+      <Toggle label="Regresar a la normalidad al terminar" checked={spec.revertOnEnd} onChange={(v) => patch({ revertOnEnd: v })} />
+    </Section>
+  );
+}
 
 /**
  * Animaciones del Objeto: disponibles para TODO objeto del lienzo (figuras, trazados, textos, planos cartesianos y
@@ -2741,6 +2838,7 @@ export function RightPanel() {
             <>
               <Inspector />
               <TableInspector />
+              <TableHighlightClipInspector />
               {!hasSelection && <SceneBackgroundPanel />}
               {/* Bloque aparte, solo con una ecuación (MathTex) seleccionada: glifos y términos. */}
               <GlyphPanel />
@@ -2754,6 +2852,8 @@ export function RightPanel() {
           {tab === 'anim' && (
             <>
               <Animations />
+              <TableAnimations />
+              <TableHighlightClipInspector />
               <GroupAnimations />
               <EquationAnimations />
               <FocusPanel />

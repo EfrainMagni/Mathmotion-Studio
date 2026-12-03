@@ -266,6 +266,52 @@ export function tableLayout(t: TableData): { layout: TableLayout; content: Conte
   };
 }
 
+/**
+ * Ajusta `stretchX/Y` para que la tabla ocupe exactamente `width × height` (px del SVG, con el margen del trazo).
+ * Sirve para cambiar el tamaño de letra sin cambiar la caja exterior: solo cambia el texto dentro de las celdas.
+ * Los estiramientos se limitan a `TABLE_LIMITS.stretch`; si un límite actúa, la caja se acerca al tamaño pedido.
+ */
+export function keepTableSize(t: TableData, width: number, height: number): TableData {
+  const { layout } = tableLayout({ ...t, stretchX: 1, stretchY: 1 });
+  const L = TABLE_LIMITS.stretch;
+  const fit = (target: number, natural: number, fallback: number) => (natural > 0 && target > 2 * layout.pad ? clamp((target - 2 * layout.pad) / natural, L.min, L.max) : fallback);
+  return {
+    ...t,
+    stretchX: fit(width, layout.width - 2 * layout.pad, t.stretchX),
+    stretchY: fit(height, layout.height - 2 * layout.pad, t.stretchY),
+  };
+}
+
+export interface TableRect { x: number; y: number; w: number; h: number }
+
+/**
+ * Geometría exacta de la tabla renderizada, en las mismas coordenadas del SVG (`0 … width`, `0 … height`):
+ * rectángulo de cada celda `(r, c)`, de cada fila (todo el ancho de la rejilla) y de cada columna (todo su alto).
+ * Índices base 0; los fuera de rango se acotan.
+ */
+export interface TableGeometry {
+  width: number; height: number;
+  cell: (r: number, c: number) => TableRect;
+  row: (r: number) => TableRect;
+  col: (c: number) => TableRect;
+}
+
+export function tableGeometry(t: TableData): TableGeometry {
+  const { xs, ys, width, height } = tableLayout(t).layout;
+  const ci = (c: number) => Math.min(t.cols - 1, Math.max(0, Math.round(c)));
+  const ri = (r: number) => Math.min(t.rows - 1, Math.max(0, Math.round(r)));
+  const x0 = xs[0];
+  const y0 = ys[0];
+  const gridW = xs[xs.length - 1] - x0;
+  const gridH = ys[ys.length - 1] - y0;
+  return {
+    width, height,
+    cell: (r, c) => ({ x: xs[ci(c)], y: ys[ri(r)], w: xs[ci(c) + 1] - xs[ci(c)], h: ys[ri(r) + 1] - ys[ri(r)] }),
+    row: (r) => ({ x: x0, y: ys[ri(r)], w: gridW, h: ys[ri(r) + 1] - ys[ri(r)] }),
+    col: (c) => ({ x: xs[ci(c)], y: y0, w: xs[ci(c) + 1] - xs[ci(c)], h: gridH }),
+  };
+}
+
 // ------------------------------------------------------------------ SVG
 
 export interface TableBuild { svg: string; width: number; height: number }
@@ -346,7 +392,7 @@ export function tableSvg(input: TableData): TableBuild {
       const x = align === 'left' ? left : align === 'right' ? right : cx0 + cw / 2;
       body = `<text x="${f(x)}" y="${f(cy + t.fontSize * 0.35)}" text-anchor="${anchor}" font-size="${f(t.fontSize)}" font-family="${family}" font-weight="${item.weight}" fill="${escapeXml(paint)}">${escapeXml(item.text)}</text>`;
     }
-    cells.push(`<g data-mm-cell="${r},${c}">${body}</g>`);
+    cells.push(`<g data-mm-cell="${r},${c}" data-cell-r="${r}" data-cell-c="${c}">${body}</g>`);
   }));
   const cellGroup = cells.length ? `<g data-mm-phase="cells">${cells.join('')}</g>` : '';
 
