@@ -10,11 +10,13 @@ import {
   TABLE_LIMITS, TABLE_HIGHLIGHT_COLORS, TABLE_HIGHLIGHT_LIMITS, TABLE_HIGHLIGHT_SCOPES, tableHighlightOf, TABLE_REVEAL_AXES, tableRevealOf, type TableRevealAxis,
   BOOLEAN_OP_LABEL,
   type BooleanOp,
+  VECTOR_FIELD_LIMITS, VECTOR_FIELD_MAX, VECTOR_FIELD_PALETTES, VECTOR_FIELD_PALETTE_LABELS,
+  type VectorFieldConfig, type VectorFieldPalette,
 } from '../types';
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
-import { CURVE3D_EXAMPLES, resolveSurface, compileExpression, compileExpression2, compileParametric, newCurve3d, newPlot, newPoint, newSurface } from '../engine/cartesianPlane';
+import { CURVE3D_EXAMPLES, VECTOR_FIELD_PRESETS, resolveSurface, compileExpression, compileExpression2, compileExpression3, compileParametric, newCurve3d, newPlot, newPoint, newSurface, newVectorField, vectorFieldGrid } from '../engine/cartesianPlane';
 import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
 import { TABLE_PRESETS, compileTableFormula, firstDataRow, looksLikeLatex, resizeTable, tableFromText } from '../engine/mathTable';
 import { Field, NumberInput, btn, btnPrimary, input } from './ui';
@@ -1355,6 +1357,163 @@ function PlaneShiftControls({ object, subElementId }: { object: Obj2D; subElemen
   );
 }
 
+/**
+ * «Campos Vectoriales»: lista de campos `F = (P, Q, R)` del plano (estilo `ArrowVectorField`), presets famosos con 1 clic,
+ * expresiones, densidad, longitud, normalización, color por magnitud (paleta) o sólido, grosor y animación por campo.
+ */
+function VectorFieldSection({ object, plane: p, show3D }: { object: Obj2D; plane: PlaneGeometry; show3D: boolean }) {
+  const [open, setOpen] = useState<{ owner: string; ids: string[] }>({ owner: '', ids: [] });
+  const openIds = open.owner === object.id ? open.ids : [];
+  const fields = p.vectorFields ?? [];
+  const full = fields.length >= VECTOR_FIELD_MAX;
+  const add = (preset?: Partial<VectorFieldConfig>, threeD = false) => {
+    const field = { ...newVectorField(p), ...preset };
+    // Un preset 3D activa el eje Z y, si la cámara está cenital, la inclina a la vista 3D clásica para ver la componente R.
+    const view = threeD && !((p.tiltAngle ?? 0) > 0) ? { tiltAngle: DEFAULT_CAMERA3D.targetTilt, yawAngle: DEFAULT_CAMERA3D.targetYaw } : {};
+    actions.editPlane(object, { vectorFields: [...fields, field], ...(threeD ? { enable3D: true, ...view } : {}) });
+    setOpen({ owner: object.id, ids: [...openIds, field.id] });
+  };
+  const toggle = (id: string) => setOpen({ owner: object.id, ids: openIds.includes(id) ? openIds.filter((entry) => entry !== id) : [...openIds, id] });
+  const L = VECTOR_FIELD_LIMITS;
+  const tilted = (p.tiltAngle ?? 0) > 0;
+  return (
+    <Section title="5. Campos Vectoriales F(x, y, z)">
+      <div className={PLANE_HEADING}>Campos vectoriales</div>
+      {fields.map((field) => {
+        const patch = (change: Partial<VectorFieldConfig>, group?: symbol) =>
+          actions.editPlane(object, { vectorFields: fields.map((entry) => (entry.id === field.id ? { ...entry, ...change } : entry)) }, group);
+        const valid = {
+          exprX: !!compileExpression3(field.exprX), exprY: !!compileExpression3(field.exprY), exprZ: !!compileExpression3(field.exprZ),
+        };
+        const ok = valid.exprX && valid.exprY && (!tilted || valid.exprZ);
+        const expanded = openIds.includes(field.id);
+        const grid = vectorFieldGrid(field, p, tilted);
+        const arrows = grid.xs.length * grid.ys.length * grid.zs.length;
+        const capped = grid.stepX !== field.stepX || grid.stepY !== field.stepY || (tilted && grid.stepZ !== field.stepZ);
+        const summary = `${field.label?.trim() || 'F'} = (${field.exprX || '…'}, ${field.exprY || '…'}${show3D ? `, ${field.exprZ || '…'}` : ''})`;
+        return (
+          <div key={field.id} className="space-y-1 rounded border border-bezel p-1">
+            <div className="flex items-center gap-1">
+              <input type="checkbox" aria-label={`Mostrar ${field.id}`} checked={field.visible} onChange={(event) => patch({ visible: event.target.checked })} />
+              <span className="shrink-0 font-mono text-[10px] text-slate-500">{field.id}</span>
+              <button type="button" className={`min-w-0 flex-1 truncate text-left text-[11px] ${ok ? 'text-slate-300' : 'text-rose-300'}`}
+                title={ok ? summary : `${summary} (expresión no válida)`} aria-label={`Expandir ${field.id}`} aria-expanded={expanded}
+                onClick={() => toggle(field.id)}>
+                {summary}
+              </button>
+              <button type="button" className="shrink-0 text-slate-400 hover:text-slate-100" aria-expanded={expanded}
+                aria-label={expanded ? `Contraer ${field.id}` : `Expandir ${field.id}`} title={expanded ? 'Minimizar' : 'Expandir para editar'}
+                onClick={() => toggle(field.id)}>
+                {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </button>
+              <button className="shrink-0 text-slate-400 hover:text-rose-300" title="Eliminar campo vectorial" aria-label={`Eliminar ${field.id}`}
+                onClick={() => {
+                  actions.editPlane(object, { vectorFields: fields.filter((entry) => entry.id !== field.id) });
+                  removePlaneClips(object, `vf:${field.id}`);
+                }}>
+                <Trash2 size={12} />
+              </button>
+            </div>
+            {expanded && (<>
+              <Mini label="Etiqueta">
+                <CommitInput label={`Etiqueta de ${field.id}`} value={field.label ?? ''} placeholder="F(x,y)"
+                  onCommit={(label) => patch({ label: label.trim() ? label.slice(0, 24) : undefined })} />
+              </Mini>
+              <div className="grid grid-cols-3 gap-1">
+                {([['P(x, y, z)', 'exprX', '-y'], ['Q(x, y, z)', 'exprY', 'x'], ['R(x, y, z)', 'exprZ', '0']] as const).map(([label, key, placeholder]) => (
+                  <label key={key} className={`flex min-w-0 flex-col gap-0.5 text-[10px] ${key === 'exprZ' ? (show3D ? 'text-accent-light' : 'text-slate-500') : 'text-slate-400'}`}
+                    title={key === 'exprZ' ? (show3D ? 'Componente Z: se usa al inclinar la cámara (modo 3D)' : 'Componente Z: solo se usa en modo 3D (inclinación > 0)') : undefined}>
+                    <span className="truncate">{label}</span>
+                    <CommitInput label={`${label} de ${field.id}`} value={field[key]} placeholder={placeholder} invalid={!valid[key]}
+                      onCommit={(text) => patch({ [key]: text })} />
+                  </label>
+                ))}
+              </div>
+              {!ok && (
+                <p className="text-[10px] text-rose-300">Expresión no válida (usa x, y, z, + - * / ^, sin, cos, tan, sqrt, abs, ln, log, exp, pi, e).</p>
+              )}
+              <div className={PLANE_HEADING}>Densidad / paso</div>
+              <div className="grid grid-cols-3 gap-1">
+                {([['Paso X', 'stepX'], ['Paso Y', 'stepY'], ['Paso Z', 'stepZ']] as const).map(([label, key]) => (
+                  <Mini key={key} label={label}>
+                    <NumberInput className={compact} ariaLabel={`${label} de ${field.id}`} value={field[key]} min={L.step.min} max={L.step.max} step={0.25}
+                      onChange={(value) => patch({ [key]: Math.min(L.step.max, Math.max(L.step.min, value)) })} />
+                  </Mini>
+                ))}
+              </div>
+              <p className={`text-[10px] ${capped ? 'text-amber-300' : 'text-slate-500'}`}>
+                {arrows} flechas{capped ? ` · paso ampliado a ${grid.stepX} × ${grid.stepY}${tilted ? ` × ${grid.stepZ}` : ''} para mantener 60 FPS` : ''}
+              </p>
+              <div className="grid grid-cols-2 gap-1">
+                <Mini label="Longitud máx.">
+                  <NumberInput className={compact} ariaLabel={`Longitud máxima de ${field.id}`} value={field.maxLength}
+                    min={L.maxLength.min} max={L.maxLength.max} step={0.05}
+                    onChange={(maxLength) => patch({ maxLength: Math.min(L.maxLength.max, Math.max(L.maxLength.min, maxLength)) })} />
+                </Mini>
+                <Mini label="Grosor">
+                  <NumberInput className={compact} ariaLabel={`Grosor de ${field.id}`} value={field.strokeWidth}
+                    min={L.strokeWidth.min} max={L.strokeWidth.max} step={0.5}
+                    onChange={(strokeWidth) => patch({ strokeWidth: Math.min(L.strokeWidth.max, Math.max(L.strokeWidth.min, strokeWidth)) })} />
+                </Mini>
+              </div>
+              <Toggle label="Normalizar longitud (magnitud solo en el color)" checked={field.normalize} onChange={(normalize) => patch({ normalize })} />
+              <div className="grid grid-cols-[1fr_1fr_3.5rem] items-end gap-1">
+                <Mini label="Modo de color">
+                  <select className={compact} aria-label={`Modo de color de ${field.id}`} value={field.colorMode}
+                    onChange={(event) => patch({ colorMode: event.target.value === 'solid' ? 'solid' : 'magnitude' })}>
+                    <option value="magnitude">Por magnitud</option>
+                    <option value="solid">Color sólido</option>
+                  </select>
+                </Mini>
+                {field.colorMode === 'magnitude' ? (
+                  <Mini label="Paleta">
+                    <select className={compact} aria-label={`Paleta de ${field.id}`} value={field.palette}
+                      onChange={(event) => patch({ palette: event.target.value as VectorFieldPalette })}>
+                      {(Object.keys(VECTOR_FIELD_PALETTES) as VectorFieldPalette[]).map((id) => <option key={id} value={id}>{VECTOR_FIELD_PALETTE_LABELS[id]}</option>)}
+                    </select>
+                  </Mini>
+                ) : (
+                  <Mini label="Color">
+                    <FrameColor label={`Color de ${field.id}`} value={field.color} onValue={(color, group) => patch({ color }, group)} />
+                  </Mini>
+                )}
+                <Mini label="Opac. %">
+                  <NumberInput className={compact} ariaLabel={`Opacidad de ${field.id}`} value={Math.round(field.opacity * 100)} min={0} max={100} step={5}
+                    onChange={(value) => patch({ opacity: Math.min(1, Math.max(0, value / 100)) })} />
+                </Mini>
+              </div>
+              {field.colorMode === 'magnitude' && (
+                <div className="h-1.5 rounded" aria-hidden="true" title="‖F‖ baja → alta"
+                  style={{ background: `linear-gradient(90deg, ${VECTOR_FIELD_PALETTES[field.palette].join(', ')})` }} />
+              )}
+              <div className="flex gap-1" role="group" aria-label={`Animar ${field.id}`}>
+                <button className={`${btn} flex-1`} title="Crea un clip Create del campo en el cabezal: las flechas crecen con una onda radial desde el origen"
+                  onClick={() => addPlaneClip(object, `vf:${field.id}`, 'draw', 1.5)}>Animar (Create)</button>
+                <button className={`${btn} flex-1`} title="Crea un clip Indicate del campo en el cabezal"
+                  onClick={() => addPlaneClip(object, `vf:${field.id}`, 'indicate', 1)}>Indicate</button>
+              </div>
+              <PlaneExitButtons object={object} subElementId={`vf:${field.id}`} />
+            </>)}
+          </div>
+        );
+      })}
+      <button className={btn} disabled={full} title="Campo clásico rotacional F = (−y, x, 0), coloreado por magnitud"
+        onClick={() => add()}>
+        + Agregar Campo Vectorial
+      </button>
+      <div className="grid grid-cols-2 gap-1" role="group" aria-label="Presets de campos vectoriales">
+        {VECTOR_FIELD_PRESETS.map((preset) => (
+          <button key={preset.id} className={btn} disabled={full}
+            title={`F = (${preset.exprX}, ${preset.exprY}, ${preset.exprZ})${preset.threeD ? ' · activa el eje Z' : ''}`}
+            onClick={() => add({ exprX: preset.exprX, exprY: preset.exprY, exprZ: preset.exprZ, label: preset.label.split(' (')[0] }, preset.threeD)}>
+            {preset.label}
+          </button>
+        ))}
+      </div>
+    </Section>
+  );
+}
+
 /** Inspector del plano cartesiano (`NumberPlane`): intervalos, ejes y flechas, cuadrícula, números y marcas. */
 function PlaneInspector() {
   const object = useStore((s) => {
@@ -1793,6 +1952,7 @@ function PlaneInspector() {
         ))}
       </div>
       </Section>
+      <VectorFieldSection object={object} plane={p} show3D={show3D} />
     </>
   );
 }

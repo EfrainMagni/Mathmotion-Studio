@@ -1,6 +1,8 @@
 import {
   DEFAULT_GUIDE_WIDTH, DEFAULT_PLANE, PARAMETRIC_3D_DEFAULTS, PLANE_3D_DEFAULTS, PLANE_STROKE_LIMITS, SURFACE_COLOR_MODES, SURFACE_DEFAULTS, SURFACE_LIMITS, clampTilt, clampYaw, planeIs3D,
+  VECTOR_FIELD_DEFAULTS, VECTOR_FIELD_LIMITS, VECTOR_FIELD_MAX, VECTOR_FIELD_MAX_ARROWS, VECTOR_FIELD_MAX_ARROWS_3D, VECTOR_FIELD_PALETTES,
   type PlaneDash, type PlaneGeometry, type PlanePlot, type SurfaceColorMode, type PlanePoint, type PlaneProjection, type PlaneShift, type PlaneView,
+  type VectorFieldConfig, type VectorFieldPalette,
 } from '../types';
 
 /** Límite de líneas por dirección (cuadrícula principal + subcuadrícula): protege el DOM de rangos absurdos. */
@@ -27,11 +29,14 @@ const shiftOf = (shifts: readonly PlaneShift[], key: string): Shift3 => {
  * Completa y sanea una geometría (archivos antiguos, entradas libres del inspector):
  * rangos con `max > min`, pasos positivos, subdivisiones enteras y colores hexadecimales válidos.
  */
-export function normalizePlane(input: Partial<PlaneGeometry> = {}): PlaneGeometry {
+/** Geometría de entrada aún sin sanear: los campos vectoriales pueden venir parciales (archivos editados a mano). */
+export type PlaneInput = Omit<Partial<PlaneGeometry>, 'vectorFields'> & { vectorFields?: readonly unknown[] };
+
+export function normalizePlane(input: PlaneInput = {}): PlaneGeometry {
   const d = DEFAULT_PLANE;
   const p = { ...d } as PlaneGeometry;
   for (const key of Object.keys(d) as (keyof PlaneGeometry)[]) {
-    const value = input[key];
+    const value = (input as Record<string, unknown>)[key];
     if (value !== undefined && typeof value === typeof d[key]) (p as unknown as Record<string, unknown>)[key] = value;
   }
   p.width = clamp(finite(p.width, d.width), 20, 20000);
@@ -62,6 +67,9 @@ export function normalizePlane(input: Partial<PlaneGeometry> = {}): PlaneGeometr
   else delete p.plots;
   if (points.length) p.points = points;
   else delete p.points;
+  const fields = normalizeVectorFields(input.vectorFields);
+  if (fields.length) p.vectorFields = fields;
+  else delete p.vectorFields;
   normalize3D(p, input);
   return p;
 }
@@ -70,7 +78,7 @@ export function normalizePlane(input: Partial<PlaneGeometry> = {}): PlaneGeometr
  * Campos del modo 3D: solo se conservan los que difieren del valor por defecto, de modo que un plano 2D
  * (o un archivo antiguo) sigue siendo idéntico tras normalizarlo.
  */
-function normalize3D(p: PlaneGeometry, input: Partial<PlaneGeometry>) {
+function normalize3D(p: PlaneGeometry, input: PlaneInput) {
   const dflt = PLANE_3D_DEFAULTS;
   delete p.enable3D; delete p.tiltAngle; delete p.yawAngle;
   delete p.zMin; delete p.zMax; delete p.zStep; delete p.zLabel; delete p.zColor;
@@ -234,6 +242,40 @@ function normalizePoints(input: unknown): PlanePoint[] {
   return out;
 }
 
+/**
+ * Campos vectoriales: ids únicos (`vf1`…), expresiones recortadas a 200 caracteres y números acotados a
+ * `VECTOR_FIELD_LIMITS`; lo que falte toma el valor de `VECTOR_FIELD_DEFAULTS` (archivos antiguos o parciales).
+ */
+function normalizeVectorFields(input: unknown): VectorFieldConfig[] {
+  if (!Array.isArray(input)) return [];
+  const d = VECTOR_FIELD_DEFAULTS;
+  const L = VECTOR_FIELD_LIMITS;
+  const taken = new Set<string>();
+  const out: VectorFieldConfig[] = [];
+  const text = (value: unknown, fallback: string) => (typeof value === 'string' ? value.slice(0, 200) : fallback);
+  const num = (value: unknown, fallback: number, limits: { min: number; max: number }) => clamp(finite(value, fallback), limits.min, limits.max);
+  for (const item of input.slice(0, VECTOR_FIELD_MAX)) {
+    if (!item || typeof item !== 'object') continue;
+    const id = uniqueId(item.id, 'vf', taken);
+    taken.add(id);
+    out.push({
+      id,
+      label: typeof item.label === 'string' && item.label.trim() ? item.label.slice(0, 24) : undefined,
+      visible: item.visible !== false,
+      exprX: text(item.exprX, d.exprX), exprY: text(item.exprY, d.exprY), exprZ: text(item.exprZ, d.exprZ),
+      stepX: num(item.stepX, d.stepX, L.step), stepY: num(item.stepY, d.stepY, L.step), stepZ: num(item.stepZ, d.stepZ, L.step),
+      maxLength: num(item.maxLength, d.maxLength, L.maxLength),
+      normalize: item.normalize === true,
+      colorMode: item.colorMode === 'solid' ? 'solid' : 'magnitude',
+      color: hexOr(item.color, d.color),
+      palette: item.palette === 'plasma' || item.palette === 'viridis' ? item.palette : 'manim',
+      strokeWidth: num(item.strokeWidth, d.strokeWidth, L.strokeWidth),
+      opacity: num(item.opacity, d.opacity, L.opacity),
+    });
+  }
+  return out;
+}
+
 const nextId = (items: { id: string }[] | undefined, prefix: string) =>
   `${prefix}${(items ?? []).reduce((max, item) => Math.max(max, Number(item.id.replace(/\D/g, '')) || 0), 0) + 1}`;
 
@@ -276,6 +318,26 @@ export function newPoint(plane: PlaneGeometry): PlanePoint {
   };
 }
 
+/** Presets de campos vectoriales famosos (inspector, 1 clic). */
+export const VECTOR_FIELD_PRESETS: readonly { id: string; label: string; exprX: string; exprY: string; exprZ: string; threeD?: boolean }[] = [
+  { id: 'rotational', label: 'Rotacional (−y, x)', exprX: '-y', exprY: 'x', exprZ: '0' },
+  { id: 'source', label: 'Radial / Fuente (x, y)', exprX: 'x', exprY: 'y', exprZ: '0' },
+  { id: 'saddle', label: 'Silla de montar (x, −y)', exprX: 'x', exprY: '-y', exprZ: '0' },
+  { id: 'waves', label: 'Ondas (sin y, cos x)', exprX: 'sin(y)', exprY: 'cos(x)', exprZ: '0' },
+  { id: 'spiral3d', label: 'Espiral 3D (−y, x, 0.3z)', exprX: '-y', exprY: 'x', exprZ: '0.3z', threeD: true },
+];
+
+/** Campo vectorial nuevo: rotacional clásico `F = (−y, x, 0)` con coloreado por magnitud (paleta Manim). */
+export function newVectorField(plane: PlaneGeometry, preset?: Partial<Pick<VectorFieldConfig, 'exprX' | 'exprY' | 'exprZ' | 'label'>>): VectorFieldConfig {
+  const d = VECTOR_FIELD_DEFAULTS;
+  return {
+    id: nextId(plane.vectorFields, 'vf'), label: 'F(x,y)', visible: true,
+    exprX: d.exprX, exprY: d.exprY, exprZ: d.exprZ, stepX: d.stepX, stepY: d.stepY, stepZ: d.stepZ,
+    maxLength: d.maxLength, normalize: d.normalize, colorMode: d.colorMode, color: d.color, palette: d.palette,
+    strokeWidth: d.strokeWidth, opacity: d.opacity, ...preset,
+  };
+}
+
 // ------------------------------------------------------------------ evaluador matemático seguro (sin eval)
 
 type Ast =
@@ -283,6 +345,7 @@ type Ast =
   | { t: 'const'; name: 'pi' | 'e' }
   | { t: 'x' }
   | { t: 'y' }
+  | { t: 'z' }
   | { t: 'param' }
   | { t: 'neg'; a: Ast }
   | { t: 'bin'; op: '+' | '-' | '*' | '/' | '^'; a: Ast; b: Ast }
@@ -296,7 +359,7 @@ const FUNCTIONS: Record<FnName, (value: number) => number> = {
 const PYTHON_FN: Record<FnName, string> = {
   sin: 'np.sin', cos: 'np.cos', tan: 'np.tan', sqrt: 'np.sqrt', abs: 'np.abs', ln: 'np.log', log: 'np.log10', exp: 'np.exp',
 };
-const KNOWN_NAMES = ['sqrt', 'sin', 'cos', 'tan', 'abs', 'exp', 'log', 'ln', 'pi', '\u03c0', 'e', 'x', 'y', 't'];
+const KNOWN_NAMES = ['sqrt', 'sin', 'cos', 'tan', 'abs', 'exp', 'log', 'ln', 'pi', '\u03c0', 'e', 'x', 'y', 'z', 't'];
 const MAX_EXPRESSION = 200;
 const MAX_DEPTH = 60;
 
@@ -335,10 +398,11 @@ function tokenize(source: string): Token[] | null {
 }
 
 /**
- * Analiza `expression` (modo `x`: variable `x`; `xy`: también `y`; `t`: solo el parámetro `t`); `null` si no es válida.
- * Admite multiplicación implícita (`2x`, `3(x+1)`, `x sin(x)`, `xy`). Fuera del modo `xy`, una `y` no es válida.
+ * Analiza `expression` (modo `x`: variable `x`; `xy`: también `y`; `xyz`: `x`, `y` y `z`; `t`: solo el parámetro `t`);
+ * `null` si no es válida. Admite multiplicación implícita (`2x`, `3(x+1)`, `x sin(x)`, `xy`). Fuera de los modos
+ * `xy`/`xyz` una `y` no es válida, y una `z` solo lo es en `xyz`.
  */
-function parseExpression(expression: string, mode: 'x' | 'xy' | 't' = 'x'): Ast | null {
+function parseExpression(expression: string, mode: 'x' | 'xy' | 'xyz' | 't' = 'x'): Ast | null {
   if (!expression.trim() || expression.length > MAX_EXPRESSION) return null;
   const tokens = tokenize(expression);
   if (!tokens?.length) return null;
@@ -393,7 +457,8 @@ function parseExpression(expression: string, mode: 'x' | 'xy' | 't' = 'x'): Ast 
     }
     if (token.k === 'id') {
       if (token.v === 'x' && mode !== 't') return { t: 'x' };
-      if (token.v === 'y' && mode === 'xy') return { t: 'y' };
+      if (token.v === 'y' && (mode === 'xy' || mode === 'xyz')) return { t: 'y' };
+      if (token.v === 'z' && mode === 'xyz') return { t: 'z' };
       if (token.v === 't' && mode === 't') return { t: 'param' };
       if (token.v === 'pi' || token.v === 'e') return { t: 'const', name: token.v };
       if (token.v in FUNCTIONS) {
@@ -414,18 +479,19 @@ function parseExpression(expression: string, mode: 'x' | 'xy' | 't' = 'x'): Ast 
   }
 }
 
-function evaluate(ast: Ast, x: number, y = 0): number {
+function evaluate(ast: Ast, x: number, y = 0, z = 0): number {
   switch (ast.t) {
     case 'num': return ast.v;
     case 'const': return ast.name === 'pi' ? Math.PI : Math.E;
     case 'x': return x;
     case 'y': return y;
+    case 'z': return z;
     case 'param': return x;
-    case 'neg': return -evaluate(ast.a, x, y);
-    case 'fn': return FUNCTIONS[ast.name](evaluate(ast.a, x, y));
+    case 'neg': return -evaluate(ast.a, x, y, z);
+    case 'fn': return FUNCTIONS[ast.name](evaluate(ast.a, x, y, z));
     case 'bin': {
-      const a = evaluate(ast.a, x, y);
-      const b = evaluate(ast.b, x, y);
+      const a = evaluate(ast.a, x, y, z);
+      const b = evaluate(ast.b, x, y, z);
       return ast.op === '+' ? a + b : ast.op === '-' ? a - b : ast.op === '*' ? a * b : ast.op === '/' ? a / b : Math.pow(a, b);
     }
   }
@@ -449,6 +515,7 @@ function toPython(ast: Ast): string {
     case 'const': return ast.name === 'pi' ? 'np.pi' : 'np.e';
     case 'x': return 'x';
     case 'y': return 'y';
+    case 'z': return 'z';
     case 'param': return 't';
     case 'neg': return `(-${toPython(ast.a)})`;
     case 'fn': return `${PYTHON_FN[ast.name]}(${toPython(ast.a)})`;
@@ -475,6 +542,18 @@ export function parametricToPython(plot: Pick<PlanePlot, 'xExpr' | 'yExpr' | 'zE
     return ast ? toPython(ast) : null;
   });
   return x && y && z ? { x, y, z } : null;
+}
+
+/** Función JavaScript de `(x, y, z)` (componente de un campo vectorial), o `null` si no es válida. Sin `eval`. */
+export function compileExpression3(expression: string): ((x: number, y: number, z: number) => number) | null {
+  const ast = parseExpression(expression, 'xyz');
+  return ast ? (x, y, z) => evaluate(ast, x, y, z) : null;
+}
+
+/** Cuerpo NumPy (variables `x`, `y`, `z`) de una componente de campo vectorial, o `null` si no es válida. */
+export function expressionToPython3(expression: string): string | null {
+  const ast = parseExpression(expression, 'xyz');
+  return ast ? toPython(ast) : null;
 }
 
 /** Cuerpo de `lambda x, y: ...` (NumPy) de una superficie `z = f(x, y)`, o `null` si no es válida. */
@@ -706,7 +785,9 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
     + clip + group('grid', 'subGrid', sub) + group('grid', 'grid', main) + group('plot', 'surfaces', surfacePaths)
     + group('axis', 'axes', axis) + group('label', 'labels', labels)
-    + group('plot', 'plots', plotPaths, ' clip-path="url(#plane-clip)"') + group('plot', 'projections', projected) + group('point', 'points', pointItems)
+    + group('plot', 'plots', plotPaths, ' clip-path="url(#plane-clip)"')
+    + group('vector-field', 'vectorFields', vectorFieldLayer(p, makeProjector(p, 0, 0), false))
+    + group('plot', 'projections', projected) + group('point', 'points', pointItems)
     + '</svg>';
 }
 
@@ -1447,8 +1528,160 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: re
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
     + phaseGroup('grid', 'subGrid', sub) + phaseGroup('grid', 'grid', main) + phaseGroup('plot', 'surfaces', surfacePaths)
     + phaseGroup('axis', 'axes', axis) + phaseGroup('label', 'labels', labels) + phaseGroup('plot', 'plots', plotPaths)
+    // Campos vectoriales: en 3D (inclinación > 0) se muestrea también en Z; con solo giro, la vista cenital usa z = 0.
+    + phaseGroup('vector-field', 'vectorFields', vectorFieldLayer(p, proj, tilt > 0))
     + phaseGroup('plot', 'projections', projectionsSvg(p, proj, projections, shifts)) + phaseGroup('point', 'points', pointItems)
     + '</svg>';
+}
+
+// ------------------------------------------------------------------ campos vectoriales (ArrowVectorField)
+
+/** Cantidad de múltiplos de `step` dentro de `[min, max]` (alineados al origen, como la cuadrícula). */
+function axisCount(min: number, max: number, step: number) {
+  return Math.max(0, Math.floor(max / step + 1e-9) - Math.ceil(min / step - 1e-9) + 1);
+}
+function axisSamples(min: number, max: number, step: number): number[] {
+  const out: number[] = [];
+  const last = Math.floor(max / step + 1e-9);
+  for (let k = Math.ceil(min / step - 1e-9); k <= last && out.length < 4000; k++) out.push(clean(k * step));
+  return out;
+}
+
+/** Rejilla de muestreo efectiva de un campo vectorial (pasos ya ampliados si hacía falta). */
+export interface VectorFieldGrid { xs: number[]; ys: number[]; zs: number[]; stepX: number; stepY: number; stepZ: number; threeD: boolean }
+
+/**
+ * Rejilla de muestreo de un campo: múltiplos de `(stepX, stepY[, stepZ])` dentro del rango visible. Si el total supera
+ * el tope (`VECTOR_FIELD_MAX_ARROWS` en 2D, `VECTOR_FIELD_MAX_ARROWS_3D` en 3D) todos los pasos se amplían por el
+ * mismo factor, de modo que la densidad baja de forma uniforme y el render sigue siendo instantáneo.
+ * En 2D (`threeD = false`) solo se muestrea `z = 0` (acotado a `[zMin, zMax]`).
+ */
+export function vectorFieldGrid(field: Pick<VectorFieldConfig, 'stepX' | 'stepY' | 'stepZ'>, p: PlaneGeometry, threeD: boolean): VectorFieldGrid {
+  const { zMin, zMax } = zAxisOf(p);
+  const L = VECTOR_FIELD_LIMITS.step;
+  const sx = clamp(finite(field.stepX, 1), L.min, L.max);
+  const sy = clamp(finite(field.stepY, 1), L.min, L.max);
+  const sz = clamp(finite(field.stepZ, 2), L.min, L.max);
+  const cap = threeD ? VECTOR_FIELD_MAX_ARROWS_3D : VECTOR_FIELD_MAX_ARROWS;
+  const count = (a: number, b: number, c: number) => axisCount(p.xMin, p.xMax, a) * axisCount(p.yMin, p.yMax, b) * (threeD ? axisCount(zMin, zMax, c) : 1);
+  const total = (k: number) => count(sx * k, sy * k, sz * k);
+  let k = 1;
+  if (total(1) > cap) {
+    // Búsqueda binaria del menor factor que respeta el tope (el conteo es escalonado: la estimación directa se queda corta).
+    let lo = 1;
+    let hi = Math.max(2, 2 * (total(1) / cap) ** (1 / (threeD ? 3 : 2)));
+    while (total(hi) > cap) hi *= 2;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) / 2;
+      if (total(mid) > cap) lo = mid;
+      else hi = mid;
+    }
+    k = hi;
+  }
+  // Pasos ampliados redondeados hacia arriba a milésimas: valores limpios (también en Python) y siempre dentro del tope.
+  const up = (step: number) => (k === 1 ? step : Math.ceil(step * 1000 - 1e-6) / 1000);
+  let [stepX, stepY, stepZ] = [up(sx * k), up(sy * k), up(sz * k)];
+  // El redondeo puede devolver justo un paso «exacto» que vuelve a incluir los extremos: se corrige al alza.
+  for (let i = 0; i < 400 && count(stepX, stepY, stepZ) > cap; i++) [stepX, stepY, stepZ] = [up(stepX * 1.002), up(stepY * 1.002), up(stepZ * 1.002)];
+  return {
+    xs: axisSamples(p.xMin, p.xMax, stepX), ys: axisSamples(p.yMin, p.yMax, stepY),
+    zs: threeD ? axisSamples(zMin, zMax, stepZ) : [clamp(0, zMin, zMax)],
+    stepX, stepY, stepZ, threeD,
+  };
+}
+
+/** Color de la paleta para `t` ∈ [0, 1] (interpolación lineal entre paradas). */
+export function vectorFieldColor(palette: VectorFieldPalette, t: number): string {
+  const stops = VECTOR_FIELD_PALETTES[palette] ?? VECTOR_FIELD_PALETTES.manim;
+  const u = clamp(Number.isFinite(t) ? t : 0, 0, 1) * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(u));
+  return mixHex(stops[i], hexRgb(stops[i + 1]), u - i);
+}
+
+/** Vector muestreado: base `(x, y, z)`, componentes y magnitud. */
+export interface VectorSample { x: number; y: number; z: number; vx: number; vy: number; vz: number; m: number }
+
+/**
+ * Muestras finitas y no nulas de un campo (las componentes `NaN` / `±Infinity` se omiten) y su magnitud máxima.
+ * `null` si alguna expresión necesaria no es válida. En 2D `R` no se evalúa (`vz = 0`).
+ */
+export function vectorFieldSamples(field: VectorFieldConfig, p: PlaneGeometry, threeD: boolean): { grid: VectorFieldGrid; samples: VectorSample[]; maxMag: number } | null {
+  const fx = compileExpression3(field.exprX);
+  const fy = compileExpression3(field.exprY);
+  const fz = threeD ? compileExpression3(field.exprZ) : () => 0;
+  if (!fx || !fy || !fz) return null;
+  const grid = vectorFieldGrid(field, p, threeD);
+  const samples: VectorSample[] = [];
+  let maxMag = 0;
+  for (const z of grid.zs) for (const y of grid.ys) for (const x of grid.xs) {
+    const ez = threeD ? z : 0;
+    const vx = fx(x, y, ez);
+    const vy = fy(x, y, ez);
+    const vz = fz(x, y, ez);
+    if (!Number.isFinite(vx) || !Number.isFinite(vy) || !Number.isFinite(vz)) continue;
+    const m = Math.sqrt(vx * vx + vy * vy + vz * vz);
+    if (!Number.isFinite(m) || m < 1e-12) continue;
+    samples.push({ x, y, z, vx, vy, vz, m });
+    if (m > maxMag) maxMag = m;
+  }
+  return { grid, samples, maxMag };
+}
+
+/** Curva de longitud: `tanh` suave normalizada (la magnitud máxima mide exactamente `maxLength`). */
+const VF_CURVE = 1.5;
+export function vectorFieldLength(field: Pick<VectorFieldConfig, 'maxLength' | 'normalize'>, m: number, maxMag: number) {
+  if (field.normalize || maxMag <= 0) return field.maxLength;
+  return (field.maxLength * Math.tanh((VF_CURVE * m) / maxMag)) / Math.tanh(VF_CURVE);
+}
+
+/**
+ * Campos vectoriales del plano como flechas SVG (asta `<line>` + punta triangular `<polygon>` orientada según el
+ * vector proyectado). Cada campo vive en su grupo animable `data-mm-sub="vf:<id>"`; cada flecha lleva `data-vf-dist`
+ * (distancia normalizada 0–1 al origen, para la onda radial de `Create`) y `data-vf-origin` (base en px, desde donde
+ * crece). En 3D las flechas de cada campo se ordenan de lejos a cerca (algoritmo del pintor).
+ */
+function vectorFieldLayer(p: PlaneGeometry, proj: PlaneProjector, threeD: boolean): string[] {
+  const out: string[] = [];
+  const { zMin, zMax } = zAxisOf(p);
+  const ox = clamp(0, p.xMin, p.xMax);
+  const oy = clamp(0, p.yMin, p.yMax);
+  const oz = clamp(0, zMin, zMax);
+  for (const field of p.vectorFields ?? []) {
+    if (!field.visible || field.opacity <= 0) continue;
+    const data = vectorFieldSamples(field, p, threeD);
+    if (!data || !data.samples.length) continue;
+    const { samples, maxMag } = data;
+    const dist = samples.map((s) => Math.hypot((s.x - ox) / (p.xMax - p.xMin), (s.y - oy) / (p.yMax - p.yMin), threeD ? (s.z - oz) / (zMax - zMin) : 0));
+    const maxDist = Math.max(1e-9, ...dist);
+    const sw = field.strokeWidth;
+    const op = f(field.opacity);
+    const arrows: { depth: number; svg: string }[] = [];
+    samples.forEach((s, index) => {
+      const L = vectorFieldLength(field, s.m, maxMag);
+      const a = proj.at(s.x, s.y, s.z);
+      const b = proj.at(s.x + (L * s.vx) / s.m, s.y + (L * s.vy) / s.m, s.z + (L * s.vz) / s.m);
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (!Number.isFinite(len) || len < 0.5) return;
+      const ux = (b.x - a.x) / len;
+      const uy = (b.y - a.y) / len;
+      const tip = Math.min(len * 0.45, 5 + 2.4 * sw);
+      const half = tip * 0.42;
+      const color = field.colorMode === 'solid' ? field.color : vectorFieldColor(field.palette, s.m / maxMag);
+      const base = { x: b.x - ux * tip, y: b.y - uy * tip };
+      const shaftEnd = { x: b.x - ux * tip * 0.85, y: b.y - uy * tip * 0.85 };
+      const points = `${f(b.x)},${f(b.y)} ${f(base.x - uy * half)},${f(base.y + ux * half)} ${f(base.x + uy * half)},${f(base.y - ux * half)}`;
+      arrows.push({
+        depth: (a.depth + b.depth) / 2,
+        svg: `<g data-vf-id="${field.id}" data-vf-dist="${f(dist[index] / maxDist)}" data-vf-origin="${f(a.x)},${f(a.y)}">`
+          + `<line x1="${f(a.x)}" y1="${f(a.y)}" x2="${f(shaftEnd.x)}" y2="${f(shaftEnd.y)}" stroke="${color}" stroke-width="${f(sw)}" stroke-opacity="${op}" stroke-linecap="round" fill="none"/>`
+          + `<polygon points="${points}" fill="${color}" fill-opacity="${op}" stroke="none"/></g>`,
+      });
+    });
+    if (!arrows.length) continue;
+    if (threeD) arrows.sort((u, v) => u.depth - v.depth);
+    out.push(`<g data-mm-sub="vf:${field.id}">${arrows.map((arrow) => arrow.svg).join('')}</g>`);
+  }
+  return out;
 }
 
 /**

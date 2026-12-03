@@ -903,6 +903,55 @@ export interface PlanePoint {
   visible: boolean;
 }
 
+/** Coloreado de un campo vectorial: por magnitud ‖F‖ (paleta) o color sólido. */
+export type VectorFieldColorMode = 'magnitude' | 'solid';
+/** Paletas de magnitud: `manim` (azul → cian → verde → amarillo → coral), `plasma` y `viridis`. */
+export type VectorFieldPalette = 'manim' | 'plasma' | 'viridis';
+export const VECTOR_FIELD_PALETTES: Record<VectorFieldPalette, readonly string[]> = {
+  manim: ['#3B82F6', '#58C4DD', '#83C167', '#F4D03F', '#FC6255'],
+  plasma: ['#0D0887', '#6A00A8', '#B12A90', '#E16462', '#FCA636', '#F0F921'],
+  viridis: ['#440154', '#3B528B', '#21918C', '#5EC962', '#FDE725'],
+};
+export const VECTOR_FIELD_PALETTE_LABELS: Record<VectorFieldPalette, string> = { manim: 'Manim', plasma: 'Plasma', viridis: 'Viridis' };
+
+/**
+ * Campo vectorial `F(x, y, z) = (P, Q, R)` dentro de un plano (estilo `ArrowVectorField` de Manim). En 2D se evalúa
+ * `(P, Q)` con `z = 0`; en 3D (inclinación > 0) se muestrea también en Z y se usa `R`. Las expresiones usan `x`, `y`, `z`.
+ */
+export interface VectorFieldConfig {
+  id: string;
+  label?: string;
+  visible: boolean;
+  exprX: string;
+  exprY: string;
+  exprZ: string;
+  /** Espaciado de muestreo en unidades de cada eje (se amplía solo si el total supera `VECTOR_FIELD_MAX_ARROWS`). */
+  stepX: number;
+  stepY: number;
+  stepZ: number;
+  /** Longitud visual máxima de cada flecha, en unidades del plano. */
+  maxLength: number;
+  /** `true`: todas las flechas miden `maxLength` y la magnitud se lee solo en el color. */
+  normalize: boolean;
+  colorMode: VectorFieldColorMode;
+  /** Color de las flechas con `colorMode === 'solid'`. */
+  color: string;
+  palette: VectorFieldPalette;
+  strokeWidth: number;
+  opacity: number;
+}
+export const VECTOR_FIELD_DEFAULTS = {
+  exprX: '-y', exprY: 'x', exprZ: '0', stepX: 1, stepY: 1, stepZ: 2, maxLength: 0.85, normalize: false,
+  colorMode: 'magnitude' as VectorFieldColorMode, color: '#58C4DD', palette: 'manim' as VectorFieldPalette, strokeWidth: 2, opacity: 0.95,
+} as const;
+export const VECTOR_FIELD_LIMITS = {
+  step: { min: 0.05, max: 50 }, maxLength: { min: 0.05, max: 10 }, strokeWidth: { min: 0.5, max: 8 }, opacity: { min: 0, max: 1 },
+} as const;
+/** Tope de flechas por campo (2D) y en 3D: el paso se amplía automáticamente para mantener 60 FPS. */
+export const VECTOR_FIELD_MAX_ARROWS = 600;
+export const VECTOR_FIELD_MAX_ARROWS_3D = 500;
+export const VECTOR_FIELD_MAX = 20;
+
 /**
  * Geometría de un plano cartesiano estilo Manim `NumberPlane` (objeto nativo `cartesianPlane`).
  * `width`/`height` son px lógicos del escenario antes de aplicar `scale` del objeto; posición, rotación
@@ -938,6 +987,8 @@ export interface PlaneGeometry {
   showOriginZero: boolean;
   plots?: PlanePlot[];
   points?: PlanePoint[];
+  /** Campos vectoriales 2D / 3D (opcional: los archivos antiguos no los tienen). */
+  vectorFields?: VectorFieldConfig[];
   /**
    * Modo 3D (`ThreeDAxes`), todo opcional y retrocompatible: un plano sin estos campos se dibuja exactamente igual
    * que antes. `enable3D` o una inclinación > 0 habilitan el eje Z y la proyección 3D.
@@ -951,6 +1002,9 @@ export interface PlaneGeometry {
   zLabel?: string;
   zColor?: string;
 }
+
+/** Alias: configuración del plano cartesiano (`object.plane`). */
+export type CartesianPlaneConfig = PlaneGeometry;
 
 /** Valores por defecto y límites del modo 3D de un plano. */
 export const PLANE_3D_DEFAULTS = { zMin: -3, zMax: 3, zStep: 1, zLabel: 'z', zColor: '#83C167' } as const;
@@ -1087,10 +1141,11 @@ export function planeProjectionsAt(clips: readonly Clip[], objectId: string, t: 
 
 /**
  * Sub-elemento de un plano al que apunta un clip (`parameters.subElementId`): `plot:<id>`, `point:<id>` o
- * `guide:<pointId>` (las líneas guía de un punto, animables con independencia del propio punto).
+ * `guide:<pointId>` (las líneas guía de un punto, animables con independencia del propio punto) o `vf:<fieldId>`
+ * (un campo vectorial completo).
  */
-export const PLANE_SUB_ID = /^(plot|point|guide):([a-z]{1,3}\d{1,6})$/;
-export type PlaneSubKind = 'plot' | 'point' | 'guide';
+export const PLANE_SUB_ID = /^(plot|point|guide|vf):([a-z]{1,3}\d{1,6})$/;
+export type PlaneSubKind = 'plot' | 'point' | 'guide' | 'vf';
 
 export function planeSubElementOf(clip: Pick<Clip, 'parameters'>): { kind: PlaneSubKind; id: string } | null {
   const raw = clip.parameters.subElementId;
@@ -1108,7 +1163,7 @@ export const SHIFT3D_LIMIT = 1000;
  */
 export function shift3dSpecOf(clip: Pick<Clip, 'parameters'>): { key: string; dx: number; dy: number; dz: number; revert: boolean } | null {
   const sub = planeSubElementOf(clip);
-  if (!sub || sub.kind === 'guide') return null;
+  if (!sub || sub.kind === 'guide' || sub.kind === 'vf') return null;
   const read = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? clampNumber(v, -SHIFT3D_LIMIT, SHIFT3D_LIMIT) : 0);
   const par = clip.parameters;
   return { key: `${sub.kind}:${sub.id}`, dx: read(par.dx), dy: read(par.dy), dz: read(par.dz), revert: par.revertOnEnd === true };
@@ -1146,6 +1201,10 @@ export function planeSubLabel(plane: PlaneGeometry | undefined, sub: { kind: Pla
     if (plot?.kind === 'z_of_xy') return `z = ${plot.expression.trim() || '…'}`;
     if (plot?.kind === 'parametric_3d') return `(${[plot.xExpr, plot.yExpr, plot.zExpr].map((e) => e?.trim() || '…').join(', ')})`;
     return plot ? `f(x) = ${plot.expression.trim() || '…'}` : 'f(x) (eliminada)';
+  }
+  if (sub.kind === 'vf') {
+    const field = plane?.vectorFields?.find((entry) => entry.id === sub.id);
+    return field ? `${field.label?.trim() || 'Campo F'} = (${field.exprX.trim() || '…'}, ${field.exprY.trim() || '…'})` : 'Campo vectorial (eliminado)';
   }
   const point = plane?.points?.find((entry) => entry.id === sub.id);
   const name = sub.kind === 'guide' ? 'Guías' : 'Punto';

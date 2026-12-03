@@ -48,6 +48,14 @@ const planePoint = z.object({
   guideColor: hex.optional(), guideWidth: positive.optional(), guideDash: planeDash.optional(),
   visible: z.boolean(),
 });
+/** Campo vectorial `F = (P, Q, R)`: campos opcionales salvo id/expresiones; `normalizePlane` acota y completa al abrir. */
+const planeVectorField = z.object({
+  id: planeItemId, label: z.string().max(24).optional(), visible: z.boolean().optional(),
+  exprX: z.string().max(200), exprY: z.string().max(200), exprZ: z.string().max(200).optional(),
+  stepX: positive.optional(), stepY: positive.optional(), stepZ: positive.optional(), maxLength: positive.optional(),
+  normalize: z.boolean().optional(), colorMode: z.enum(['magnitude', 'solid']).optional(), color: hex.optional(),
+  palette: z.enum(['manim', 'plasma', 'viridis']).optional(), strokeWidth: positive.optional(), opacity: number.min(0).max(1).optional(),
+});
 /** Plano cartesiano: todos los campos son opcionales; `normalizePlane` completa y sanea al abrir. */
 const plane = z.object({
   width: positive, height: positive,
@@ -60,6 +68,8 @@ const plane = z.object({
   showTicks: z.boolean(), tickLength: nonnegative, showNumbers: z.boolean(), numberColor: hex,
   numberSize: positive, showOriginZero: z.boolean(),
   plots: z.array(planePlot).max(50), points: z.array(planePoint).max(200),
+  // Campos vectoriales 2D / 3D: opcionales (archivos antiguos no los tienen).
+  vectorFields: z.array(planeVectorField).max(20),
   // Modo 3D (ThreeDAxes): opcional; `normalizePlane` acota ángulos y rango Z y descarta lo que sea el valor por defecto.
   enable3D: z.boolean(), tiltAngle: number, yawAngle: number,
   zMin: number, zMax: number, zStep: positive, zLabel: z.string().max(12), zColor: hex,

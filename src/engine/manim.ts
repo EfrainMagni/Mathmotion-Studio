@@ -1,10 +1,10 @@
 import {
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground,
-  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlanePlot, type Project, type SceneObject,
+  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
 } from '../types';
 import { svgWithVertices } from './vertices';
 import { cellTex } from './mathTable';
-import { dashPattern, expressionToPython, expressionToPython2, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, zAxisOf } from './cartesianPlane';
+import { dashPattern, expressionToPython, expressionToPython2, expressionToPython3, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, vectorFieldSamples, zAxisOf } from './cartesianPlane';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
 
@@ -153,6 +153,63 @@ function manimDash(dash: PlaneDash | undefined, width: number, pxUnit: number) {
 }
 
 /**
+ * Campo vectorial → `ArrowVectorField` de Manim. `coords` es el objeto con `c2p` / `p2c` (el `NumberPlane` en 2D o los
+ * `ThreeDAxes` en 3D): la función recibe la posición en la escena, la pasa a coordenadas del plano, evalúa
+ * `(P, Q[, R])` y devuelve el vector otra vez en unidades de escena. Los rangos se calculan con `c2p` para que las
+ * flechas caigan exactamente en la rejilla del editor (mismos pasos, ya ampliados si superaban el tope). La longitud
+ * replica la curva `tanh` del editor (o longitud fija con «Normalizar») y el color usa la misma paleta por magnitud.
+ * `null` si alguna componente no es válida o no queda ninguna flecha.
+ */
+function vectorFieldCode(field: VectorFieldConfig, plane: PlaneGeometry, coords: string, dims: 2 | 3, threeD: boolean, variable: string): string[] | null {
+  const P = expressionToPython3(field.exprX);
+  const Q = expressionToPython3(field.exprY);
+  const R = threeD ? expressionToPython3(field.exprZ) : '0';
+  const data = field.visible ? vectorFieldSamples(field, plane, threeD) : null;
+  if (!P || !Q || !R || !data || !data.samples.length) return null;
+  const { grid, maxMag } = data;
+  const color = (value: string) => quoted(cssColor(value) ?? '#ffffff');
+  const origin = dims === 3 ? `${coords}.c2p(0, 0, 0)` : `${coords}.c2p(0, 0)`;
+  const at = (x: string, y: string, z: string) => (dims === 3 ? `${coords}.c2p(${x}, ${y}, ${z})` : `${coords}.c2p(${x}, ${y})`);
+  const range = (values: number[], step: number, axis: 0 | 1 | 2) => {
+    const pick = (v: number) => at(axis === 0 ? n(v) : '0', axis === 1 ? n(v) : '0', axis === 2 ? n(v) : '0');
+    return `[${pick(values[0])}[${axis}], ${pick(values[values.length - 1])}[${axis}] + 0.5 * ${n(step)} * ${variable}_u${'xyz'[axis]}, ${n(step)} * ${variable}_u${'xyz'[axis]}]`;
+  };
+  const lines = [
+    `${variable}_ux = ${at('1', '0', '0')}[0] - ${origin}[0]`,
+    `${variable}_uy = ${at('0', '1', '0')}[1] - ${origin}[1]`,
+    ...(threeD ? [`${variable}_uz = ${at('0', '0', '1')}[2] - ${origin}[2]`] : []),
+    `${variable}_unit = (${variable}_ux + ${variable}_uy) / 2`,
+    `def ${variable}_func(pos):`,
+    threeD ? `    x, y, z = ${coords}.p2c(pos)[:3]` : `    x, y = ${coords}.p2c(pos)[:2]`,
+    ...(threeD ? [] : ['    z = 0']),
+    '    with np.errstate(all="ignore"):',
+    `        v = np.array([${P}, ${Q}, ${R}], dtype=float)`,
+    '    if not np.all(np.isfinite(v)):',
+    '        return np.zeros(3)',
+    `    return ${dims === 3 ? `${coords}.c2p(*v)` : `${coords}.c2p(v[0], v[1])`} - ${origin}`,
+  ];
+  const maxScene = `${n(maxMag)} * ${variable}_unit`;
+  const length = field.normalize
+    ? `lambda norm: ${n(field.maxLength)} * ${variable}_unit`
+    : `lambda norm: ${n(field.maxLength)} * ${variable}_unit * np.tanh(1.5 * norm / (${maxScene})) / np.tanh(1.5)`;
+  const paint = field.colorMode === 'solid'
+    ? `color=${color(field.color)},`
+    : `colors=[${VECTOR_FIELD_PALETTES[field.palette].map((entry) => quoted(entry)).join(', ')}], min_color_scheme_value=0, max_color_scheme_value=${maxScene},`;
+  lines.push(
+    `${variable} = ArrowVectorField(`,
+    `    ${variable}_func,`,
+    `    x_range=${range(grid.xs, grid.stepX, 0)},`,
+    `    y_range=${range(grid.ys, grid.stepY, 1)},`,
+    ...(threeD ? [`    z_range=${range(grid.zs, grid.stepZ, 2)}, three_dimensions=True,`] : []),
+    `    length_func=${length},`,
+    `    ${paint}`,
+    `    opacity=${n(field.opacity)}, vector_config={"stroke_width": ${n(field.strokeWidth)}},`,
+    ')',
+  );
+  return lines;
+}
+
+/**
  * Plano cartesiano → `NumberPlane` de Manim (cuadrícula, subcuadrícula, ejes con punta Stealth, coordenadas).
  * `ownGuides`: puntos cuyas líneas guía tienen clip propio (`guide:<id>`); sus líneas se añaden aparte del
  * VGroup del punto para que `Create(...)` las trace en su propio momento.
@@ -214,6 +271,12 @@ function planeCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
       commands.push(`${id}.set_stroke(color=${color(plot.outlineColor ?? '#000000')}, width=${n(plot.width + 2 * plot.outlineWidth)}, opacity=1, background=True)`);
     }
     commands.push(`${name}.add(${id})`);
+  }
+  // Campos vectoriales (ArrowVectorField): forman parte del plano y crecen con `Create(plano)`.
+  for (const field of plane.vectorFields ?? []) {
+    const id = `${name}_${field.id}`;
+    const code = vectorFieldCode(field, plane, name, 2, false, id);
+    if (code) commands.push(...code, `${name}.add(${id})`);
   }
   for (const point of plane.points ?? []) {
     // Igual que en el editor, los puntos fuera del rango del plano no se dibujan.
@@ -427,6 +490,13 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
     if (!spec || !plot || !body) continue;
     const id = projectionVar(name, clip.id);
     commands.push(...curve3d(id, plot, body, spec.plane), `${name}.add(${id})`);
+  }
+  // Campos vectoriales: con la cámara inclinada (o animada) se muestrean también en Z, como en el editor.
+  const fieldsIn3D = (plane.tiltAngle ?? 0) > 0 || clips.some((clip) => clip.type === 'camera3d' && clip.targetId === object.id);
+  for (const field of plane.vectorFields ?? []) {
+    const id = `${name}_${field.id}`;
+    const code = vectorFieldCode(field, plane, axes, 3, fieldsIn3D, id);
+    if (code) commands.push(...code, `${name}.add(${id})`);
   }
   for (const dot of plane.points ?? []) {
     const z = dot.z ?? 0;
@@ -694,9 +764,20 @@ function colorChangeCode(clip: Clip, variable: string, defaultStrokeWidth?: numb
  * líneas guía y etiqueta) o a las líneas guía de un punto (`o1_pt1_lines`) de un plano.
  * `null` si el elemento no existe o no se exportó.
  */
-function planeSubAnimation(clip: Clip, plane: NonNullable<Obj2D['plane']>, variable: string, kind: 'plot' | 'point' | 'guide', id: string) {
+function planeSubAnimation(clip: Clip, plane: NonNullable<Obj2D['plane']>, variable: string, kind: PlaneSubKind, id: string) {
   const geometry = normalizePlane(plane);
   const duration = `run_time=${n(clip.duration)}`;
+  if (kind === 'vf') {
+    // Campo vectorial completo (`ArrowVectorField`): Create hace crecer sus flechas con un leve escalonado.
+    const field = geometry.vectorFields?.find((entry) => entry.id === id);
+    if (!field?.visible || !expressionToPython3(field.exprX) || !expressionToPython3(field.exprY)) return null;
+    if (clip.type === 'draw') return `Create(${variable}, lag_ratio=0.02, ${duration})`;
+    if (clip.type === 'appear') return `FadeIn(${variable}, ${duration})`;
+    if (clip.type === 'indicate') return `Indicate(${variable}, scale_factor=1, color=${quoted(cssColor(String(clip.parameters.color)) ?? '#ffff00')}, ${duration})`;
+    if (clip.type === 'colorChange') return colorChangeCode(clip, variable);
+    if (clip.type === 'disappear') return disappearCode(clip, variable);
+    return null;
+  }
   if (kind === 'guide') {
     const point = geometry.points?.find((entry) => entry.id === id);
     if (!point?.visible || !point.showGuideLines || point.x < geometry.xMin || point.x > geometry.xMax
@@ -1292,6 +1373,9 @@ export function generateManim(project: Project): { script: string; notes: string
     if (project.objects.some((object) => threeDIds.has(object.id) && object.plane?.points?.some((entry) => entry.strokeWidth))) notes.add('Modo 3D: los puntos son Dot3D (esferas) y no tienen contorno.');
   }
   if (project.objects.some((object) => object.tableData)) notes.add('Tablas: se exportan como MathTable (celdas en MathTex; el texto plano se envuelve en \\text{}). Los rellenos de encabezado, filas alternas y celdas usan add_highlighted_cell, y los tamaños y espaciados se aproximan a las unidades de Manim.');
+  if (project.objects.some((object) => object.plane?.vectorFields?.some((field) => field.visible))) {
+    notes.add('Campos vectoriales: se exportan como ArrowVectorField sobre la misma rejilla; el grosor de las puntas y la escala de longitud/color se aproximan a las unidades de Manim.');
+  }
   if (project.objects.some((object) => object.plane)) notes.add('Planos cartesianos: se exportan como NumberPlane; el tamaño de los números, los grosores y los guiones (DashedLine / DashedVMobject) se aproximan a las unidades de Manim.');
   if (svg) notes.add('Los SVG se incrustan. Manim interpreta sus estilos y filtros según su compatibilidad.');
   if (project.voice || project.clips.some((clip) => clip.sound)) notes.add('El audio queda fuera del script.');

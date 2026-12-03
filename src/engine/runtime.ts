@@ -22,7 +22,9 @@ const PAINT_SEL = 'path,line,circle,ellipse,rect,polyline,polygon,text';
 const NON_RENDERED_SEL = 'defs,clipPath,mask,pattern,symbol,marker';
 const GEOM_TAGS = new Set(['path', 'line', 'circle', 'ellipse', 'rect', 'polyline', 'polygon']);
 /** Ventanas de `Create` de un plano cartesiano (fracción del clip): cuadrícula → ejes → números → gráficas → puntos. */
-const PLANE_PHASES: Record<string, [number, number]> = { grid: [0, 0.5], axis: [0.3, 0.75], label: [0.55, 0.9], plot: [0.5, 1], point: [0.75, 1] };
+const PLANE_PHASES: Record<string, [number, number]> = { grid: [0, 0.5], axis: [0.3, 0.75], label: [0.55, 0.9], plot: [0.5, 1], 'vector-field': [0.55, 1], point: [0.75, 1] };
+/** Fracción del clip que tarda la onda radial de un campo vectorial en llegar del centro a la flecha más lejana. */
+const VF_WAVE = 0.55;
 
 type Props = Record<string, string>;
 
@@ -1496,6 +1498,24 @@ export class SceneRuntime {
           const lag = 0.12;
           const slice = 1 / (1 + (planeCounts[phase] - 1) * lag);
           ps = clamp01((clamp01((st.draw! - from) / (to - from)) - index * lag * slice) / slice);
+        }
+        // Campo vectorial (`vf:<id>`): cada flecha crece desde su base con una onda radial desde el origen
+        // (`data-vf-dist`), igual con `Create` del plano completo que con un clip propio del campo.
+        const arrow = el.closest('[data-vf-dist]');
+        if (arrow) {
+          const [from, to] = planeSlots ? PLANE_PHASES['vector-field'] : [0, 1];
+          const local = clamp01((st.draw! - from) / (to - from));
+          const dist = Number(arrow.getAttribute('data-vf-dist')) || 0;
+          const grow = clamp01((local - dist * VF_WAVE) / (1 - VF_WAVE));
+          const eased = grow * grow * (3 - 2 * grow);
+          const pr = P(el);
+          if (grow <= 0) { mul(el, 'opacity', 0, this.baseOpacity(el)); return; }
+          if (grow >= 1) return;
+          const [x0, y0] = (arrow.getAttribute('data-vf-origin') ?? '0,0').split(',').map(Number);
+          pr['transform-box'] = 'view-box';
+          pr['transform-origin'] = `${x0}px ${y0}px`;
+          pr.transform = `scale(${eased.toFixed(4)})`;
+          return;
         }
         const pf = clamp01((st.draw! - 0.8) / 0.2);
         const pr = P(el);
