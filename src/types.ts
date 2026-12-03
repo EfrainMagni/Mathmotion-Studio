@@ -685,6 +685,15 @@ export function clipLabel(clip: Pick<Clip, 'type' | 'targetId' | 'parameters'>):
   return CLIP_LABEL[clip.type];
 }
 
+/**
+ * Operaciones del Buscatrazos (estilo Illustrator) sobre 2 o más figuras cerradas: unir, intersecar, restar las
+ * figuras superiores a la del fondo, excluir (regiones cubiertas un número impar de veces) y dividir en pedazos.
+ */
+export type BooleanOp = 'union' | 'intersect' | 'subtract' | 'exclude' | 'divide';
+export const BOOLEAN_OP_LABEL: Record<BooleanOp, string> = {
+  union: 'Unir', intersect: 'Intersecar', subtract: 'Restar', exclude: 'Excluir', divide: 'Dividir',
+};
+
 export type VectorTool = 'rectangle' | 'ellipse' | 'line' | 'arrow' | 'text' | 'polygon' | 'pen' | 'curve' | 'arc';
 /** Herramientas que producen un trazado Bézier (`VectorGeometry.nodes`). */
 export const isPathTool = (tool: VectorTool | null | undefined) => tool === 'pen' || tool === 'curve';
