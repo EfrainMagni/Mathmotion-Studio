@@ -2,7 +2,7 @@ import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
-import { ensureTableLatex, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
+import { ensureTableLatex, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
 import {
   STAGE_SIZES,
@@ -33,6 +33,7 @@ import {
   type SceneBackground,
   type SceneBackgroundType,
   type TableData,
+  TABLE_HIGHLIGHT_DEFAULTS,
   GRID_BG_COLOR,
   normalizeSceneBackground,
   resolveSceneBackground,
@@ -288,6 +289,11 @@ export function defaultClipParams(type: ClipType): ClipParams {
       return { keepSource: false };
     case 'disappear':
       return { mode: 'fade' };
+    case 'highlightTable':
+      return {
+        tableHighlightScope: 'cell', tableRow: 0, tableCol: 0, highlightColor: TABLE_HIGHLIGHT_DEFAULTS.color,
+        highlightFillOpacity: TABLE_HIGHLIGHT_DEFAULTS.fillOpacity, highlightStrokeWidth: TABLE_HIGHLIGHT_DEFAULTS.strokeWidth, revertOnEnd: true,
+      };
     default:
       return {};
   }
@@ -546,12 +552,17 @@ export const actions = {
   editTable(object: Obj2D, patch: Partial<TableData>, group?: symbol, extra?: Partial<SceneObject>) {
     if (!object.tableData) return;
     const gesture = group ?? Symbol('table');
-    const build = (base: TableData) => {
-      const tableData = normalizeTable({ ...base, ...patch });
-      const built = tableSvg(tableData);
-      return { tableData, built };
+    // Cambiar solo el tamaño de letra no agranda ni encoge la tabla: se conserva su caja exterior (ancho y alto) y
+    // los estiramientos de columnas y filas absorben la diferencia. «Ajustar tabla al texto» envía `stretchX/Y = 1`.
+    const keysChanged = Object.keys(patch);
+    const keepBox = patch.fontSize !== undefined && patch.fontSize !== object.tableData.fontSize
+      && !keysChanged.some((key) => key === 'rows' || key === 'cols' || key === 'cells' || key === 'stretchX' || key === 'stretchY');
+    const build = (base: TableData, box: { w: number; h: number }) => {
+      const next = normalizeTable({ ...base, ...patch });
+      const tableData = keepBox ? keepTableSize(next, box.w, box.h) : next;
+      return { tableData, built: tableSvg(tableData) };
     };
-    const { tableData, built } = build(object.tableData);
+    const { tableData, built } = build(object.tableData, { w: object.bw, h: object.bh });
     actions.updateObject(object.id, {
       ...extra, tableData, sourceSvg: built.svg, bw: built.width, bh: built.height, markup: prepareSvg(built.svg, object.id).markup,
     }, gesture);
@@ -560,8 +571,9 @@ export const actions = {
       const current = state.project.objects.find((entry) => entry.id === object.id);
       // Si entretanto se editó otra cosa, esa edición ya regenerará la tabla con la caché completa.
       if (!current || current.tableData !== tableData) return;
-      const next = tableSvg(tableData);
-      actions.updateObject(object.id, { sourceSvg: next.svg, bw: next.width, bh: next.height, markup: prepareSvg(next.svg, object.id).markup }, gesture);
+      const finalData = keepBox ? keepTableSize(tableData, object.bw, object.bh) : tableData;
+      const next = tableSvg(finalData);
+      actions.updateObject(object.id, { tableData: finalData, sourceSvg: next.svg, bw: next.width, bh: next.height, markup: prepareSvg(next.svg, object.id).markup }, gesture);
     }).catch(() => undefined);
   },
 

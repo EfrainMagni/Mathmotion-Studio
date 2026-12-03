@@ -1,8 +1,9 @@
-import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSubElementOf, planeViewAt, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
+import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSubElementOf, planeViewAt, tableHighlightOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
 import { planeSvg } from './cartesianPlane';
+import { tableGeometry } from './mathTable';
 import {
   clipGlyphs, connectorPlan, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphChar, glyphKey, glyphRuns, matchGlyphs, mixColor,
   type DirectedGlyphClip,
@@ -190,12 +191,14 @@ interface GState {
 
 /** Marco de Circumscribe o foco de FocusOn, dibujados en la capa de efectos. */
 interface Frame {
-  kind: 'circumscribe' | 'focus';
+  kind: 'circumscribe' | 'focus' | 'table';
   targetId: string;
   glyphs: number[] | null;
   p: number;
   color: string;
   opacity: number;
+  /** Resaltado de celda / fila / columna de una tabla (`highlightTable`): `e` es la envolvente de brillo (0–1). */
+  table?: { spec: ReturnType<typeof tableHighlightOf>; e: number };
 }
 
 interface Ring {
@@ -2078,6 +2081,22 @@ export class SceneRuntime {
           });
           break;
         }
+        case 'highlightTable': {
+          // Celda / fila / columna de una tabla: entra 0–25 % (relleno + marco trazado + pulso), se mantiene hasta 75 %
+          // y se desvanece 75–100 %; con `revertOnEnd: false` queda activo hasta que otro resaltado de la misma tabla empiece.
+          const data = this.project!.objects.find((o) => o.id === c.targetId)?.tableData;
+          if (!data || raw < 0) break;
+          const spec = tableHighlightOf(par, data.rows, data.cols);
+          if (raw > 1) {
+            if (spec.revertOnEnd) break;
+            const next = sorted.find((o) => o !== c && o.type === 'highlightTable' && o.targetId === c.targetId && o.start > c.start && o.start <= t);
+            if (next) break;
+          }
+          const enter = smooth(clamp01(p / 0.25));
+          const exit = spec.revertOnEnd ? smooth(clamp01((p - 0.75) / 0.25)) : 0;
+          frames.push({ kind: 'table', targetId: c.targetId, glyphs: null, p, color: spec.color, opacity: 1, table: { spec, e: enter * (1 - exit) } });
+          break;
+        }
         case 'transform': {
           const dg = directedOf.get(c);
           if (dg) {
@@ -2547,12 +2566,64 @@ export class SceneRuntime {
     }
   }
 
+  /**
+   * Resaltado estilo Manim (`SurroundingRectangle` / `add_highlighted_cell`) de una celda, fila o columna: relleno
+   * translúcido (sin tapar el texto), marco que se traza al entrar y un pulso de escala 1,04 → 1. La caja de la tabla
+   * en el escenario se obtiene del DOM, así que la grabación `.mp4` dibuja exactamente lo mismo que la vista previa.
+   */
+  private drawTableHighlight(fx: SVGSVGElement, f: Frame, box: Box) {
+    const data = this.project?.objects.find((o) => o.id === f.targetId)?.tableData;
+    if (!data || !f.table) return;
+    const { spec, e } = f.table;
+    if (e <= 0) return;
+    const geometry = tableGeometry(data);
+    const local = spec.scope === 'row' ? geometry.row(spec.row) : spec.scope === 'col' ? geometry.col(spec.col) : geometry.cell(spec.row, spec.col);
+    // El SVG de la tabla ocupa exactamente `box`: las coordenadas locales se escalan de forma lineal.
+    const kx = box.w / (geometry.width || 1);
+    const ky = box.h / (geometry.height || 1);
+    const x0 = box.x + local.x * kx;
+    const y0 = box.y + local.y * ky;
+    const w = local.w * kx;
+    const h = local.h * ky;
+    const k = 1 + 0.04 * (1 - easeOut(clamp01(f.p / 0.25)));
+    const rw = w * k;
+    const rh = h * k;
+    const NS = 'http://www.w3.org/2000/svg';
+    const fill = document.createElementNS(NS, 'rect');
+    const frame = document.createElementNS(NS, 'rect');
+    for (const r of [fill, frame]) {
+      r.setAttribute('x', (x0 + w / 2 - rw / 2).toFixed(2));
+      r.setAttribute('y', (y0 + h / 2 - rh / 2).toFixed(2));
+      r.setAttribute('width', rw.toFixed(2));
+      r.setAttribute('height', rh.toFixed(2));
+    }
+    fill.setAttribute('fill', spec.color);
+    fill.setAttribute('fill-opacity', (spec.fillOpacity * e).toFixed(3));
+    fx.appendChild(fill);
+    if (spec.strokeWidth <= 0) return;
+    // Marco: se traza durante la entrada (`pathLength = 1`) y queda completo en la fase sostenida.
+    const trace = easeOut(clamp01(f.p / 0.25));
+    frame.setAttribute('pathLength', '1');
+    frame.setAttribute('fill', 'none');
+    frame.setAttribute('stroke', spec.color);
+    frame.setAttribute('stroke-width', spec.strokeWidth.toFixed(2));
+    frame.setAttribute('stroke-linejoin', 'round');
+    frame.setAttribute('stroke-opacity', e.toFixed(3));
+    frame.setAttribute('stroke-dasharray', trace >= 1 ? 'none' : `${trace.toFixed(4)} 2`);
+    frame.setAttribute('style', `filter:drop-shadow(0 0 ${(4 * e).toFixed(1)}px ${spec.color})`);
+    fx.appendChild(frame);
+  }
+
   /** Marco luminoso (Circumscribe) o foco que se encoge (FocusOn) sobre un objeto o sus glifos. */
   private drawFrame(fx: SVGSVGElement, f: Frame) {
     const b = this.selectionBox(f.targetId, f.glyphs);
     if (!b || !this.project) return;
     const NS = 'http://www.w3.org/2000/svg';
     const { w, h } = STAGE_SIZES[this.project.format];
+    if (f.kind === 'table' && f.table) {
+      this.drawTableHighlight(fx, f, b);
+      return;
+    }
     if (f.kind === 'focus') {
       const e = easeInOut(f.p);
       const c = document.createElementNS(NS, 'circle');

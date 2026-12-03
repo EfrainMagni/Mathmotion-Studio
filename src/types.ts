@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d';
+  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -258,6 +258,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   camera3d: 'Cámara 3D (move_camera)',
   projectCurve3d: 'Proyectar Curva',
   shift3d: 'Desplazar 3D',
+  highlightTable: 'Resaltar celda / fila / columna',
 };
 
 /**
@@ -318,6 +319,49 @@ export function indicateSpecOf(params: ClipParams): { useFill: boolean; strokeCo
     useFill: params.useFill !== false,
     strokeColor: typeof params.strokeColor === 'string' && params.strokeColor ? params.strokeColor : null,
     strokeWidth: clampStrokeWidth(params.strokeWidth, DEFAULT_INDICATE_STROKE_WIDTH),
+  };
+}
+
+/**
+ * Parámetros del clip `highlightTable` (viajan dentro de `ClipParams`): resalta una celda, una fila o una columna de
+ * una tabla. `tableRow` / `tableCol` son índices base 0 (la interfaz los muestra desde 1). Con `revertOnEnd` (por
+ * defecto `true`): 0–25 % entra, 25–75 % se mantiene y 75–100 % se desvanece; si es `false`, queda activo tras el clip.
+ */
+export type TableHighlightScope = 'cell' | 'row' | 'col';
+export const TABLE_HIGHLIGHT_SCOPES: { id: TableHighlightScope; label: string }[] = [
+  { id: 'cell', label: 'Celda' }, { id: 'row', label: 'Fila' }, { id: 'col', label: 'Columna' },
+];
+export const TABLE_HIGHLIGHT_COLORS: { id: string; label: string }[] = [
+  { id: '#F4D03F', label: 'Amarillo' }, { id: '#58C4DD', label: 'Cian' }, { id: '#83C167', label: 'Verde' }, { id: '#FC6255', label: 'Coral' },
+];
+export const TABLE_HIGHLIGHT_DEFAULTS = { color: '#F4D03F', fillOpacity: 0.24, strokeWidth: 3 } as const;
+export const TABLE_HIGHLIGHT_LIMITS = { fillOpacity: { min: 0, max: 1 }, strokeWidth: { min: 0, max: 20 } } as const;
+
+export interface TableHighlightSpec {
+  scope: TableHighlightScope;
+  /** Índices base 0 ya acotados a `rows` / `cols`. */
+  row: number;
+  col: number;
+  color: string;
+  fillOpacity: number;
+  strokeWidth: number;
+  revertOnEnd: boolean;
+}
+
+/** Lectura normalizada de un clip `highlightTable` para una tabla de `rows × cols` (valores ausentes o inválidos → defecto). */
+export function tableHighlightOf(params: ClipParams, rows: number, cols: number): TableHighlightSpec {
+  const index = (value: unknown, count: number) => (typeof value === 'number' && Number.isFinite(value) ? Math.min(Math.max(0, count - 1), Math.max(0, Math.round(value))) : 0);
+  const limit = (value: unknown, fallback: number, lim: { min: number; max: number }) =>
+    (typeof value === 'number' && Number.isFinite(value) ? Math.min(lim.max, Math.max(lim.min, value)) : fallback);
+  const scope = params.tableHighlightScope;
+  return {
+    scope: scope === 'row' || scope === 'col' ? scope : 'cell',
+    row: index(params.tableRow, rows),
+    col: index(params.tableCol, cols),
+    color: typeof params.highlightColor === 'string' && params.highlightColor ? params.highlightColor : TABLE_HIGHLIGHT_DEFAULTS.color,
+    fillOpacity: limit(params.highlightFillOpacity, TABLE_HIGHLIGHT_DEFAULTS.fillOpacity, TABLE_HIGHLIGHT_LIMITS.fillOpacity),
+    strokeWidth: limit(params.highlightStrokeWidth, TABLE_HIGHLIGHT_DEFAULTS.strokeWidth, TABLE_HIGHLIGHT_LIMITS.strokeWidth),
+    revertOnEnd: params.revertOnEnd !== false,
   };
 }
 
