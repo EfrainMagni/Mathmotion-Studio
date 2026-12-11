@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep' | 'rotate3d';
+  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep' | 'rotate3d' | 'sweepSlice';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -261,6 +261,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   highlightTable: 'Resaltar celda / fila / columna',
   revealTableStep: 'Revelar fila / columna',
   rotate3d: 'Rotar 3D',
+  sweepSlice: 'Barrido de sección',
 };
 
 /**
@@ -990,6 +991,8 @@ export interface PlaneGeometry {
   points?: PlanePoint[];
   /** Campos vectoriales 2D / 3D (opcional: los archivos antiguos no los tienen). */
   vectorFields?: VectorFieldConfig[];
+  /** Sólidos de revolución (opcional: los archivos antiguos no los tienen). */
+  revolutions?: PlaneRevolution[];
   /**
    * Modo 3D (`ThreeDAxes`), todo opcional y retrocompatible: un plano sin estos campos se dibuja exactamente igual
    * que antes. `enable3D` o una inclinación > 0 habilitan el eje Z y la proyección 3D.
@@ -1003,6 +1006,31 @@ export interface PlaneGeometry {
   zLabel?: string;
   zColor?: string;
 }
+
+/** Eje de revolución: `x` (horizontal) o `z` (vertical). */
+export type RevolutionAxis = 'x' | 'z';
+
+/** Sólido de revolución del perfil `f(x)` en `[uMin, uMax]`, con un disco de sección transversal en `slice`. */
+export interface PlaneRevolution {
+  id: string;
+  expression: string;
+  uMin: number;
+  uMax: number;
+  axis: RevolutionAxis;
+  color: string;
+  opacity: number;
+  showProfile: boolean;
+  showRings: boolean;
+  showSlice: boolean;
+  slice: number;
+  sliceColor: string;
+  visible: boolean;
+}
+
+export const REVOLUTION_DEFAULTS = {
+  expression: '1.1 + 0.45*sin(1.2*x) - 0.25*cos(0.7*x)', uMin: -3.5, uMax: 3.5, color: '#58C4DD', opacity: 0.22, sliceColor: '#facc15',
+} as const;
+export const REVOLUTION_LIMITS = { count: 8, u: 1000, opacity: { min: 0.02, max: 1 } } as const;
 
 /** Alias: configuración del plano cartesiano (`object.plane`). */
 export type CartesianPlaneConfig = PlaneGeometry;
@@ -1143,10 +1171,10 @@ export function planeProjectionsAt(clips: readonly Clip[], objectId: string, t: 
 /**
  * Sub-elemento de un plano al que apunta un clip (`parameters.subElementId`): `plot:<id>`, `point:<id>` o
  * `guide:<pointId>` (las líneas guía de un punto, animables con independencia del propio punto) o `vf:<fieldId>`
- * (un campo vectorial completo).
+ * (un campo vectorial completo), `rev:<id>` (un sólido de revolución) o `rev-slice:<id>` (su disco transversal).
  */
-export const PLANE_SUB_ID = /^(plot|point|guide|vf):([a-z]{1,3}\d{1,6})$/;
-export type PlaneSubKind = 'plot' | 'point' | 'guide' | 'vf';
+export const PLANE_SUB_ID = /^(plot|point|guide|vf|rev|rev-slice):([a-z]{1,3}\d{1,6})$/;
+export type PlaneSubKind = 'plot' | 'point' | 'guide' | 'vf' | 'rev' | 'rev-slice';
 
 export function planeSubElementOf(clip: Pick<Clip, 'parameters'>): { kind: PlaneSubKind; id: string } | null {
   const raw = clip.parameters.subElementId;
@@ -1182,7 +1210,7 @@ export const SHIFT3D_LIMIT = 1000;
  */
 export function shift3dSpecOf(clip: Pick<Clip, 'parameters'>): { key: string; dx: number; dy: number; dz: number; revert: boolean } | null {
   const sub = planeSubElementOf(clip);
-  if (!sub || sub.kind === 'guide' || sub.kind === 'vf') return null;
+  if (!sub || (sub.kind !== 'plot' && sub.kind !== 'point')) return null;
   const read = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? clampNumber(v, -SHIFT3D_LIMIT, SHIFT3D_LIMIT) : 0);
   const par = clip.parameters;
   return { key: `${sub.kind}:${sub.id}`, dx: read(par.dx), dy: read(par.dy), dz: read(par.dz), revert: par.revertOnEnd === true };
@@ -1212,6 +1240,30 @@ export function planeShiftsAt(clips: readonly Clip[], objectId: string, t: numbe
   return [...sums.values()].filter((s) => Math.abs(s.dx) > 1e-9 || Math.abs(s.dy) > 1e-9 || Math.abs(s.dz) > 1e-9);
 }
 
+/** Parámetros del clip `sweepSlice` (`subElementId` = `rev-slice:<id>`): el disco va de `sliceFrom` a `sliceTo`. */
+export function sweepSpecOf(clip: Pick<Clip, 'parameters'>): { id: string; from: number; to: number } | null {
+  const sub = planeSubElementOf(clip);
+  const { sliceFrom: from, sliceTo: to } = clip.parameters;
+  if (sub?.kind !== 'rev-slice' || typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from + to)) return null;
+  return { id: sub.id, from, to };
+}
+
+/**
+ * Posición de cada disco barrido en el instante `t`: función pura de (clips `sweepSlice`, t). Antes de su primer clip
+ * un disco no aparece en el mapa (manda el deslizador); después avanza con `smooth` y se queda en `sliceTo`.
+ */
+export function planeSlicesAt(clips: readonly Clip[], objectId: string, t: number): Map<string, number> {
+  const out = new Map<string, number>();
+  const list = clips.filter((c) => c.type === 'sweepSlice' && c.targetId === objectId).sort((a, b) => a.start - b.start);
+  for (const clip of list) {
+    const spec = sweepSpecOf(clip);
+    const raw = (t - clip.start) / clip.duration;
+    if (!spec || raw < 0) continue;
+    out.set(spec.id, spec.from + (spec.to - spec.from) * smoothProgress(Math.min(1, raw)));
+  }
+  return out;
+}
+
 /** Nombre legible del sub-elemento de un plano (para la línea de tiempo): `f(x) = x^2`, `Punto (2, 2)` o `Guías (2, 2)`. */
 export function planeSubLabel(plane: PlaneGeometry | undefined, sub: { kind: PlaneSubKind; id: string }): string {
   const round = (value: number) => String(Number(value.toFixed(2)));
@@ -1220,6 +1272,11 @@ export function planeSubLabel(plane: PlaneGeometry | undefined, sub: { kind: Pla
     if (plot?.kind === 'z_of_xy') return `z = ${plot.expression.trim() || '…'}`;
     if (plot?.kind === 'parametric_3d') return `(${[plot.xExpr, plot.yExpr, plot.zExpr].map((e) => e?.trim() || '…').join(', ')})`;
     return plot ? `f(x) = ${plot.expression.trim() || '…'}` : 'f(x) (eliminada)';
+  }
+  if (sub.kind === 'rev' || sub.kind === 'rev-slice') {
+    const solid = plane?.revolutions?.find((entry) => entry.id === sub.id);
+    const name = sub.kind === 'rev' ? 'Sólido' : 'Sección';
+    return solid ? `${name} r = ${solid.expression.trim() || '…'}` : `${name} (eliminado)`;
   }
   if (sub.kind === 'vf') {
     const field = plane?.vectorFields?.find((entry) => entry.id === sub.id);

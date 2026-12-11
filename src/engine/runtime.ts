@@ -1,8 +1,8 @@
-import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSubElementOf, planeViewAt, tableHighlightOf, tableRevealOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type TableRevealSpec, type Vertex } from '../types';
+import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSlicesAt, planeSubElementOf, planeViewAt, tableHighlightOf, tableRevealOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type TableRevealSpec, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
-import { planeSvg } from './cartesianPlane';
+import { applySliceSectors, planeSvg, revolutionSlice } from './cartesianPlane';
 import { solidAnglesAt, solidFacePaint, solidPartEntrance, solidPartPulse, solidPartsAt, solidSvg, type SolidPartState } from './solids3d';
 import { tableGeometry } from './mathTable';
 import {
@@ -1187,15 +1187,37 @@ export class SceneRuntime {
       if (shifts.length) {
         key += `~${shifts.map((q) => `${q.key}:${Math.round(q.dx * 1000)}:${Math.round(q.dy * 1000)}:${Math.round(q.dz * 1000)}`).join(',')}`;
       }
-      if (rec.view === key) return;
-      const markup = key ? prepareSvg(planeSvg(o.plane, view, projections, shifts), o.id).markup : o.markup;
-      this.unmount(rec);
-      const next = this.mount(o, markup, key);
-      this.objs.set(o.id, next);
-      next.wrapper.style.width = `${o.bw}px`;
-      next.wrapper.style.height = `${o.bh}px`;
-      this.els.layer.insertBefore(next.wrapper, this.els.layer.children[index] ?? null);
+      if (rec.view !== key) {
+        const markup = key ? prepareSvg(planeSvg(o.plane, view, projections, shifts), o.id).markup : o.markup;
+        this.unmount(rec);
+        const next = this.mount(o, markup, key);
+        this.objs.set(o.id, next);
+        next.wrapper.style.width = `${o.bw}px`;
+        next.wrapper.style.height = `${o.bh}px`;
+        this.els.layer.insertBefore(next.wrapper, this.els.layer.children[index] ?? null);
+      }
+      this.syncSlices(p, o, view, t);
     });
+  }
+
+  /**
+   * Barrido de sección (`sweepSlice`): mueve solo los sectores del disco del SVG montado, sin volver a montar el
+   * plano. `data-mm-at` recuerda la posición dibujada; un SVG recién montado trae la del deslizador.
+   */
+  private syncSlices(p: Project, o: Obj2D, view: { tilt: number; yaw: number }, t: number) {
+    if (!o.plane?.revolutions) return;
+    const svg = this.objs.get(o.id)?.svg;
+    const swept = planeSlicesAt(p.clips, o.id, t);
+    for (const solid of o.plane.revolutions) {
+      if (!solid.visible || !solid.showSlice) continue;
+      const group = svg?.querySelector(`[data-mm-sub="rev:${solid.id}"]`);
+      if (!group) continue;
+      const stamp = (x: number) => String(Math.round(x * 1000));
+      const x = swept.get(solid.id) ?? solid.slice;
+      if ((group.getAttribute('data-mm-at') ?? stamp(solid.slice)) === stamp(x)) continue;
+      applySliceSectors(group, revolutionSlice(o.plane, view, solid, x));
+      group.setAttribute('data-mm-at', stamp(x));
+    }
   }
 
   /**
@@ -1902,8 +1924,8 @@ export class SceneRuntime {
     if (!clips.some((c) => c.parameters.subElementId !== undefined)) return clips;
     const out: Clip[] = [];
     for (const clip of clips) {
-      // `shift3d` no anima el grupo SVG: regenera la geometría del plano (`syncPlaneCameras`).
-      if (clip.type === 'shift3d') { out.push(clip); continue; }
+      // `shift3d` y `sweepSlice` no animan el grupo SVG: cambian la geometría del plano (`syncPlaneCameras`).
+      if (clip.type === 'shift3d' || clip.type === 'sweepSlice') { out.push(clip); continue; }
       const sub = planeSubElementOf(clip);
       if (!sub) {
         if (clip.parameters.subElementId === undefined) out.push(clip);

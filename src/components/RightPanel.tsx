@@ -6,7 +6,7 @@ import {
   PROJECTION_PLANES, SHIFT3D_LIMIT, type ProjectionPlaneId,
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
-  type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
+  type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type PlaneRevolution, REVOLUTION_LIMITS, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
   SOLID_BASE_SIDES, SOLID_LIMITS, SOLID_TYPES, rotate3dSpecOf, type SolidAngle3D, type SolidGeometry, type SolidType,
   TABLE_LIMITS, TABLE_HIGHLIGHT_COLORS, TABLE_HIGHLIGHT_LIMITS, TABLE_HIGHLIGHT_SCOPES, tableHighlightOf, TABLE_REVEAL_AXES, tableRevealOf, type TableRevealAxis,
   BOOLEAN_OP_LABEL,
@@ -17,7 +17,7 @@ import {
 import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
-import { CURVE3D_EXAMPLES, VECTOR_FIELD_PRESETS, resolveSurface, compileExpression, compileExpression2, compileExpression3, compileParametric, newCurve3d, newPlot, newPoint, newSurface, newVectorField, vectorFieldGrid } from '../engine/cartesianPlane';
+import { CURVE3D_EXAMPLES, VECTOR_FIELD_PRESETS, resolveSurface, compileExpression, compileExpression2, compileExpression3, compileParametric, newCurve3d, newPlot, newPoint, newRevolution, newSurface, revolutionRadius, newVectorField, vectorFieldGrid } from '../engine/cartesianPlane';
 import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
 import { TABLE_PRESETS, compileTableFormula, firstDataRow, looksLikeLatex, resizeTable, tableFromText } from '../engine/mathTable';
 import { Field, NumberInput, btn, btnPrimary, input } from './ui';
@@ -1190,6 +1190,98 @@ function FrameSlider({ label, value, min, max, step, onValue }: {
   );
 }
 
+/** Sólidos de revolución del plano: perfil, malla, disco transversal y barrido en la línea de tiempo. */
+function RevolutionControls({ object }: { object: Obj2D }) {
+  const p = object.plane!;
+  const solids = p.revolutions ?? [];
+  const [sweeps, setSweeps] = useState<Record<string, { from?: number; to?: number }>>({});
+  const add = () => {
+    // Con la cámara cenital se pasa a la vista 3D clásica para que el sólido se vea como tal.
+    const view = (p.tiltAngle ?? 0) > 0 ? {} : { tiltAngle: DEFAULT_CAMERA3D.targetTilt, yawAngle: DEFAULT_CAMERA3D.targetYaw };
+    actions.editPlane(object, { revolutions: [...solids, newRevolution(p)], enable3D: true, ...view });
+  };
+  return (
+    <>
+      <div className={PLANE_HEADING}>Sólidos de revolución</div>
+      {solids.map((solid) => {
+        const patch = (change: Partial<PlaneRevolution>, group?: symbol) =>
+          actions.editPlane(object, { revolutions: solids.map((entry) => (entry.id === solid.id ? { ...entry, ...change } : entry)) }, group);
+        const from = sweeps[`${object.id}:${solid.id}`]?.from ?? solid.uMin;
+        const to = sweeps[`${object.id}:${solid.id}`]?.to ?? solid.uMax;
+        const setSweep = (change: { from?: number; to?: number }) =>
+          setSweeps({ ...sweeps, [`${object.id}:${solid.id}`]: { ...sweeps[`${object.id}:${solid.id}`], ...change } });
+        const number = (label: string, value: number, onChange: (value: number) => void) => (
+          <Mini label={label}>
+            <NumberInput className={compact} ariaLabel={`${label} de ${solid.id}`} value={value} step={0.1}
+              min={-REVOLUTION_LIMITS.u} max={REVOLUTION_LIMITS.u} onChange={onChange} />
+          </Mini>
+        );
+        const valid = !!compileExpression(solid.expression);
+        return (
+          <div key={solid.id} className="space-y-1 rounded border border-bezel p-1">
+            <div className="flex items-center gap-1">
+              <input type="checkbox" aria-label={`Mostrar ${solid.id}`} checked={solid.visible} onChange={(event) => patch({ visible: event.target.checked })} />
+              <span className="shrink-0 font-mono text-[10px] text-slate-500">{solid.id}</span>
+              <CommitInput label={`Perfil f(x) de ${solid.id}`} value={solid.expression} invalid={!valid} onCommit={(expression) => patch({ expression })} />
+              <button className={btn} aria-label={`Eliminar ${solid.id}`} title="Eliminar este sólido y sus clips"
+                onClick={() => actions.editPlane(object, { revolutions: solids.filter((entry) => entry.id !== solid.id) })}>✕</button>
+            </div>
+            {!valid && <p className="text-[10px] text-rose-300">Expresión no válida (usa x, + - * / ^, sin, cos, tan, sqrt, abs, ln, log, exp, pi, e).</p>}
+            <div className="grid grid-cols-3 gap-1">
+              {number('x mín', solid.uMin, (uMin) => patch({ uMin }))}
+              {number('x máx', solid.uMax, (uMax) => patch({ uMax }))}
+              <Mini label="Eje">
+                <select className={compact} aria-label={`Eje de revolución de ${solid.id}`} value={solid.axis}
+                  onChange={(event) => patch({ axis: event.target.value === 'z' ? 'z' : 'x' })}>
+                  <option value="x">X (horizontal)</option>
+                  <option value="z">Z (vertical)</option>
+                </select>
+              </Mini>
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-slate-300">
+              Malla <FrameColor value={solid.color} label={`Color de malla de ${solid.id}`} onValue={(color, group) => patch({ color }, group)} />
+              <div className="min-w-0 flex-1">
+                <FrameSlider label={`Opacidad de ${solid.id}`} value={solid.opacity} min={REVOLUTION_LIMITS.opacity.min} max={REVOLUTION_LIMITS.opacity.max}
+                  step={0.02} onValue={(opacity, group) => patch({ opacity }, group)} />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-x-2">
+              <Toggle label="Curva perfil" checked={solid.showProfile} onChange={(showProfile) => patch({ showProfile })} />
+              <Toggle label="Anillos internos" checked={solid.showRings} onChange={(showRings) => patch({ showRings })} />
+              <Toggle label="Disco transversal" checked={solid.showSlice} onChange={(showSlice) => patch({ showSlice })} />
+              <FrameColor value={solid.sliceColor} label={`Color del disco de ${solid.id}`} onValue={(sliceColor, group) => patch({ sliceColor }, group)} />
+            </div>
+            {solid.showSlice && (
+              <Mini label={`x del disco · r = ${Number(revolutionRadius(solid, solid.slice).toFixed(3))}`}>
+                <FrameSlider label={`Posición del disco de ${solid.id}`} value={solid.slice} min={solid.uMin} max={solid.uMax}
+                  step={(solid.uMax - solid.uMin) / 200} onValue={(slice, group) => patch({ slice }, group)} />
+              </Mini>
+            )}
+            <div className="grid grid-cols-2 gap-1">
+              {number('Barrido desde', from, (value) => setSweep({ from: value }))}
+              {number('Barrido hasta', to, (value) => setSweep({ to: value }))}
+            </div>
+            <button className={`${btn} w-full`} disabled={!valid || !solid.visible || !solid.showSlice}
+              title="Crea en el cabezal un clip que desplaza el disco entre ambos valores (requiere el disco activado)"
+              onClick={() => addPlaneClip(object, `rev-slice:${solid.id}`, 'sweepSlice', 4, { sliceFrom: from, sliceTo: to })}>
+              Animar barrido de sección en Timeline
+            </button>
+            <div className="flex gap-1" role="group" aria-label={`Animar ${solid.id}`}>
+              <button className={`${btn} flex-1`} onClick={() => addPlaneClip(object, `rev:${solid.id}`, 'draw', 2)}>Animar (Create)</button>
+              <button className={`${btn} flex-1`} onClick={() => addPlaneClip(object, `rev:${solid.id}`, 'appear', 1)}>FadeIn</button>
+            </div>
+            <PlaneExitButtons object={object} subElementId={`rev:${solid.id}`} />
+          </div>
+        );
+      })}
+      <button className={btn} disabled={solids.length >= REVOLUTION_LIMITS.count}
+        title="Sólido de revolución del perfil f(x) alrededor del eje X o Z, con disco de sección transversal" onClick={add}>
+        + Sólido de Revolución
+      </button>
+    </>
+  );
+}
+
 /**
  * Controles compactos de una superficie `z = f(x, y)`: apariencia, malla (wireframe), contorno y dominio propio. Cada
  * cambio pasa por `actions.editPlane` (reversible con Ctrl+Z); un arrastre de deslizador o de color es una sola entrada.
@@ -1817,6 +1909,7 @@ function PlaneInspector() {
         <option value="">Ejemplos rápidos de curva 3D…</option>
         {CURVE3D_EXAMPLES.map((example) => <option key={example.id} value={example.id}>{example.label}</option>)}
       </select>
+      <RevolutionControls object={object} />
       </Section>
       <Section title="3. Puntos y Líneas Guía (x, y, z)">
       <div className={PLANE_HEADING}>{showZ ? 'Puntos (x, y, z)' : 'Puntos (x, y)'}</div>

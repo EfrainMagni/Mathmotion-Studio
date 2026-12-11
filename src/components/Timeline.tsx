@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Magnet, Minus, Music2, Pause, Play, Plus, RotateCcw, StepBack, StepForward, Trash2, Volume2 } from 'lucide-react';
 import { actions, store, useStore } from '../store';
-import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, REVOLUTION_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
 import { solidSubName } from '../engine/solids3d';
 import { formatGlyphList } from '../engine/glyphs';
 import { audio, engine } from '../engine';
@@ -178,13 +178,16 @@ const fmt = (n: number) => n.toFixed(2);
 const FOCUS_LANE = '__focus__';
 /** Pista de un clip: los ángulos y etiquetas de un sólido tienen la suya, hija de la del sólido (`o1|solid-angle:ang1`). */
 const laneOf = (clip: Clip) => (focusSpecOf(clip) ? FOCUS_LANE
-  : solidSubElementOf(clip) ? `${clip.targetId}|${clip.parameters.subElementId}` : clip.targetId);
+  : solidSubElementOf(clip) || clip.type === 'sweepSlice' ? `${clip.targetId}|${clip.parameters.subElementId}` : clip.targetId);
 
 /** Nombre de una pista; las hijas se muestran como `↳ Ángulo 1`. */
 function laneLabel(id: string, clips: Clip[], objects: Project['objects']): string {
   if (id === FOCUS_LANE) return '✦ Enfoque / Spotlight';
   const [objectId, subElementId] = id.split('|');
   if (!subElementId) return engine.runtime?.nameOf(id) ?? id;
+  // Barrido del disco de un sólido de revolución: `↳ Sección rv1`.
+  const swept = planeSubElementOf(clips[0]);
+  if (swept?.kind === 'rev-slice') return `↳ Sección ${swept.id}`;
   const sub = solidSubElementOf(clips[0]);
   return sub ? `↳ ${solidSubName(objects.find((o) => o.id === objectId)?.solid, sub)}` : id;
 }
@@ -416,6 +419,14 @@ function ClipEditor() {
           {DISAPPEAR_MODES.map((mode) => <option key={mode.id} value={mode.id}>{mode.label}</option>)}
         </select>
       )}
+      {clip.type === 'sweepSlice' && (['sliceFrom', 'sliceTo'] as const).map((key) => (
+        <label key={key} className="flex items-center gap-1">
+          {key === 'sliceFrom' ? 'x inicial' : 'x final'}
+          <NumberInput className={`${input} w-16`} value={Number(clip.parameters[key] ?? 0)} min={-REVOLUTION_LIMITS.u} max={REVOLUTION_LIMITS.u} step={0.1}
+            onChange={(v) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, [key]: v } })}
+            ariaLabel={key === 'sliceFrom' ? 'Posición inicial del disco' : 'Posición final del disco'} />
+        </label>
+      ))}
       {clip.type === 'projectCurve3d' && (
         <>
           <select className={`${input} w-16`} aria-label="Plano destino de la proyección" title="Plano coordenado donde aterriza la curva proyectada"
@@ -915,7 +926,7 @@ function Lane({
       <div className="relative border-b border-bezel" style={{ width }}>
         {clips.map((c) => {
           const spotlight = !!focusSpecOf(c);
-          const resizable = spotlight || !!solidSubElementOf(c);
+          const resizable = spotlight || !!solidSubElementOf(c) || c.type === 'sweepSlice';
           return (
           <div
             key={c.id}

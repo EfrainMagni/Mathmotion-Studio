@@ -3,6 +3,7 @@ import {
   VECTOR_FIELD_DEFAULTS, VECTOR_FIELD_LIMITS, VECTOR_FIELD_MAX, VECTOR_FIELD_MAX_ARROWS, VECTOR_FIELD_MAX_ARROWS_3D, VECTOR_FIELD_PALETTES,
   type PlaneDash, type PlaneGeometry, type PlanePlot, type SurfaceColorMode, type PlanePoint, type PlaneProjection, type PlaneShift, type PlaneView,
   type VectorFieldConfig, type VectorFieldPalette,
+  REVOLUTION_DEFAULTS, REVOLUTION_LIMITS, type PlaneRevolution, type RevolutionAxis,
 } from '../types';
 
 /** Límite de líneas por dirección (cuadrícula principal + subcuadrícula): protege el DOM de rangos absurdos. */
@@ -70,6 +71,9 @@ export function normalizePlane(input: PlaneInput = {}): PlaneGeometry {
   const fields = normalizeVectorFields(input.vectorFields);
   if (fields.length) p.vectorFields = fields;
   else delete p.vectorFields;
+  const revolutions = normalizeRevolutions(input.revolutions);
+  if (revolutions.length) p.revolutions = revolutions;
+  else delete p.revolutions;
   normalize3D(p, input);
   return p;
 }
@@ -781,6 +785,7 @@ function planeSvg2D(p: PlaneGeometry, projections: readonly PlaneProjection[] = 
   const group = (phase: string, layer: string, items: string[], extra = '') =>
     items.length ? `<g data-mm-phase="${phase}" data-mm-layer="${layer}"${extra}>${items.join('')}</g>` : '';
   const projected = projectionsSvg(p, makeProjector(p, 0, 0), projections, shifts);
+  surfacePaths.push(...revolutionLayer(p, makeProjector(p, 0, 0), '0|0'));
   const clip = plotPaths.length ? `<defs><clipPath id="plane-clip" clipPathUnits="userSpaceOnUse"><rect x="0" y="0" width="${f(W)}" height="${f(H)}"/></clipPath></defs>` : '';
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
     + clip + group('grid', 'subGrid', sub) + group('grid', 'grid', main) + group('plot', 'surfaces', surfacePaths)
@@ -1139,6 +1144,235 @@ function surfaceLayer(plots: readonly PlanePlot[], p: PlaneGeometry, proj: Plane
     seen.add(run.id);
     return `<g ${attr}="plot:${run.id}">${run.items.join('')}</g>`;
   });
+}
+
+// ------------------------------------------------------------------ sólidos de revolución y su sección transversal
+
+/** Divisiones de la malla a lo largo del eje (`u`) y alrededor de él (`v`); el disco usa las mismas en `v`. */
+export const REVOLUTION_RES = { u: 40, v: 32 } as const;
+const REVOLUTION_MERIDIAN_EVERY = 2;
+const REVOLUTION_PARALLEL_EVERY = 4;
+const REVOLUTION_RINGS = 9;
+const REVOLUTION_MAX_RADIUS = 1000;
+
+function normalizeRevolutions(input: unknown): PlaneRevolution[] {
+  if (!Array.isArray(input)) return [];
+  const d = REVOLUTION_DEFAULTS;
+  const L = REVOLUTION_LIMITS;
+  const taken = new Set<string>();
+  const out: PlaneRevolution[] = [];
+  for (const item of input.slice(0, L.count)) {
+    if (!item || typeof item !== 'object') continue;
+    const id = uniqueId(item.id, 'rv', taken);
+    taken.add(id);
+    const uMin = clamp(finite(item.uMin, d.uMin), -L.u, L.u);
+    const uMax = clamp(finite(item.uMax, d.uMax), -L.u, L.u) > uMin ? clamp(finite(item.uMax, d.uMax), -L.u, L.u) : uMin + 1;
+    out.push({
+      id, uMin, uMax,
+      expression: typeof item.expression === 'string' ? item.expression.slice(0, 200) : d.expression,
+      axis: item.axis === 'z' ? 'z' : 'x',
+      color: hexOr(item.color, d.color), opacity: clamp(finite(item.opacity, d.opacity), L.opacity.min, L.opacity.max),
+      showProfile: item.showProfile !== false, showRings: item.showRings === true, showSlice: item.showSlice !== false,
+      slice: clamp(finite(item.slice, (uMin + uMax) / 2), uMin, uMax), sliceColor: hexOr(item.sliceColor, d.sliceColor),
+      visible: item.visible !== false,
+    });
+  }
+  return out;
+}
+
+/** Sólido de revolución nuevo con el perfil de ejemplo. */
+export function newRevolution(plane: PlaneGeometry): PlaneRevolution {
+  return normalizeRevolutions([{ id: nextId(plane.revolutions, 'rv') }])[0];
+}
+
+/** Punto del sólido para la altura `u`, el radio `r` (con signo) y el ángulo `v`, en unidades de datos. */
+export function revolutionPoint(axis: RevolutionAxis, u: number, r: number, v: number): Vec3 {
+  const a = r * Math.cos(v);
+  const b = r * Math.sin(v);
+  return axis === 'x' ? { x: u, y: a, z: b } : { x: a, y: b, z: u };
+}
+
+/** `f(u)` acotada; 0 donde no está definida (así nunca llega un `NaN` al SVG). */
+function profileValue(fn: (x: number) => number, u: number): number {
+  const value = fn(u);
+  return Number.isFinite(value) ? clamp(value, -REVOLUTION_MAX_RADIUS, REVOLUTION_MAX_RADIUS) : 0;
+}
+
+/** Radio `r = |f(x_slice)|` del disco transversal, con `x_slice` acotado al intervalo del sólido. */
+export function revolutionRadius(solid: Pick<PlaneRevolution, 'expression' | 'uMin' | 'uMax'>, x: number): number {
+  const fn = compileExpression(solid.expression);
+  return fn ? Math.abs(profileValue(fn, clamp(x, solid.uMin, solid.uMax))) : 0;
+}
+
+/** Rejilla `[i en u][j en v]` de vértices del sólido, o `null` si la expresión no es válida. */
+export function revolutionVertices(solid: Pick<PlaneRevolution, 'expression' | 'uMin' | 'uMax' | 'axis'>): Vec3[][] | null {
+  const fn = compileExpression(solid.expression);
+  if (!fn) return null;
+  const { u: NU, v: NV } = REVOLUTION_RES;
+  return Array.from({ length: NU + 1 }, (_, i) => {
+    const u = solid.uMin + ((solid.uMax - solid.uMin) * i) / NU;
+    const r = profileValue(fn, u);
+    return Array.from({ length: NV + 1 }, (_, j) => revolutionPoint(solid.axis, u, r, (2 * Math.PI * j) / NV));
+  });
+}
+
+const pointList = (pts: readonly Projected[]) => pts.map((q) => `${f(q.x)},${f(q.y)}`).join(' ');
+const meanDepth = (pts: readonly Projected[]) => pts.reduce((sum, q) => sum + q.depth, 0) / pts.length;
+
+/** Un sector del disco: relleno (`points`), arco de contorno (`d`) y profundidad para ordenarlo con la malla. */
+export interface SliceSector { points: string; d: string; depth: number }
+
+function sliceSectors(solid: PlaneRevolution, x: number, proj: PlaneProjector): SliceSector[] {
+  const u = clamp(x, solid.uMin, solid.uMax);
+  const r = revolutionRadius(solid, u);
+  const at = (radius: number, v: number) => {
+    const c = revolutionPoint(solid.axis, u, radius, v);
+    return proj.at(c.x, c.y, c.z);
+  };
+  const center = at(0, 0);
+  const NV = REVOLUTION_RES.v;
+  const rim = Array.from({ length: NV + 1 }, (_, j) => at(r, (2 * Math.PI * j) / NV));
+  return Array.from({ length: NV }, (_, j) => {
+    const pts = [center, rim[j], rim[j + 1]];
+    return {
+      points: pointList(pts), depth: meanDepth(pts),
+      d: r > 0 ? `M${f(rim[j].x)} ${f(rim[j].y)}L${f(rim[j + 1].x)} ${f(rim[j + 1].y)}` : '',
+    };
+  });
+}
+
+/** Sectores del disco de un sólido para la cámara `view`: lo usa el reproductor para moverlo sin volver a montar el SVG. */
+export function revolutionSlice(plane: PlaneGeometry, view: PlaneView, solid: PlaneRevolution, x: number): SliceSector[] {
+  return sliceSectors(solid, x, makeProjector(plane, clampTilt(view.tilt), clampYaw(view.yaw)));
+}
+
+/**
+ * Mueve el disco de un grupo `rev:<id>` ya montado: actualiza sus sectores y los recoloca por profundidad entre los
+ * trozos de la malla (que no se tocan).
+ */
+export function applySliceSectors(group: Element, sectors: readonly SliceSector[]) {
+  const children = Array.from(group.children);
+  const cells = children.filter((el) => el.hasAttribute('data-mm-depth'));
+  const depths = cells.map((el) => Number(el.getAttribute('data-mm-depth')));
+  const top = children.find((el) => el.hasAttribute('data-mm-top')) ?? null;
+  for (const el of children) {
+    const sector = sectors[Number(el.getAttribute('data-mm-slice') ?? NaN)];
+    if (!sector) continue;
+    el.querySelector('polygon')?.setAttribute('points', sector.points);
+    el.querySelector('path')?.setAttribute('d', sector.d);
+    // Primer trozo de malla más cercano que el sector (búsqueda binaria: las profundidades van en orden creciente).
+    let lo = 0;
+    let hi = depths.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (depths[mid] > sector.depth) hi = mid;
+      else lo = mid + 1;
+    }
+    group.insertBefore(el, cells[lo] ?? top);
+  }
+}
+
+interface RevolutionMesh { items: { depth: number; svg: string }[]; profile: string }
+
+/** Caché LRU de la malla ya serializada: mover el disco no recalcula ni reproyecta el sólido. */
+const REVOLUTION_CACHE_SIZE = 12;
+const revolutionCache = new Map<string, RevolutionMesh>();
+
+function revolutionMesh(solid: PlaneRevolution, p: PlaneGeometry, proj: PlaneProjector, view: string): RevolutionMesh | null {
+  const { zMin, zMax } = zAxisOf(p);
+  const key = JSON.stringify([view, p.width, p.height, p.xMin, p.xMax, p.yMin, p.yMax, zMin, zMax,
+    solid.id, solid.expression, solid.uMin, solid.uMax, solid.axis, solid.color, solid.opacity, solid.showProfile, solid.showRings]);
+  const hit = revolutionCache.get(key);
+  if (hit) {
+    revolutionCache.delete(key);
+    revolutionCache.set(key, hit);
+    return hit;
+  }
+  const grid = revolutionVertices(solid);
+  if (!grid) return null;
+  const fn = compileExpression(solid.expression) as (x: number) => number;
+  const { u: NU, v: NV } = REVOLUTION_RES;
+  const screen = grid.map((row) => row.map((c) => proj.at(c.x, c.y, c.z)));
+  // Un hueco del perfil (valor no definido) no genera celdas.
+  const defined = Array.from({ length: NU + 1 }, (_, i) => Number.isFinite(fn(solid.uMin + ((solid.uMax - solid.uMin) * i) / NU)));
+  const items: RevolutionMesh['items'] = [];
+  // Cada trozo lleva su profundidad en el propio elemento (sin grupos extra: menos nodos que montar).
+  const add = (depth: number, ...shapes: string[]) =>
+    items.push({ depth, svg: shapes.map((shape) => shape.replace(' ', ` data-mm-depth="${f(depth)}" `)).join('') });
+  for (let i = 0; i < NU; i++) {
+    if (!defined[i] || !defined[i + 1]) continue;
+    for (let j = 0; j < NV; j++) {
+      const q = [screen[i][j], screen[i + 1][j], screen[i + 1][j + 1], screen[i][j + 1]];
+      const line = (a: Projected, b: Projected) => `M${f(a.x)},${f(a.y)}L${f(b.x)},${f(b.y)}`;
+      let d = '';
+      if (j % REVOLUTION_MERIDIAN_EVERY === 0) d += line(q[0], q[1]);
+      if (i % REVOLUTION_PARALLEL_EVERY === 0) d += line(q[0], q[3]);
+      if (i === NU - 1) d += line(q[1], q[2]);
+      add(meanDepth(q), `<polygon points="${pointList(q)}" fill="${solid.color}" fill-opacity="${f(solid.opacity)}" stroke="none"/>`,
+        ...(d ? [`<path d="${d}" fill="none" stroke="${solid.color}" stroke-opacity="0.65" stroke-width="1" stroke-linecap="round"/>`] : []));
+    }
+  }
+  if (solid.showRings) {
+    for (let k = 1; k <= REVOLUTION_RINGS; k++) {
+      const u = solid.uMin + ((solid.uMax - solid.uMin) * k) / (REVOLUTION_RINGS + 1);
+      if (!Number.isFinite(fn(u))) continue;
+      const r = profileValue(fn, u);
+      const ring = Array.from({ length: NV + 1 }, (_, j) => {
+        const c = revolutionPoint(solid.axis, u, r, (2 * Math.PI * j) / NV);
+        return proj.at(c.x, c.y, c.z);
+      });
+      for (let j = 0; j < NV; j++) {
+        const [a, b] = [ring[j], ring[j + 1]];
+        add(meanDepth([a, b]), `<path d="M${f(a.x)} ${f(a.y)}L${f(b.x)} ${f(b.y)}" fill="none" stroke="#E5E7EB" stroke-opacity="0.45" stroke-width="1.2"/>`);
+      }
+    }
+  }
+  items.sort((a, b) => a.depth - b.depth);
+  // Curva generatriz (v = π/2), encima de la malla para que f(x) se lea con claridad.
+  let profile = '';
+  if (solid.showProfile) {
+    const d = curvePath(Array.from({ length: PLOT_SAMPLES + 1 }, (_, i) => {
+      const u = solid.uMin + ((solid.uMax - solid.uMin) * i) / PLOT_SAMPLES;
+      if (!Number.isFinite(fn(u))) return null;
+      const c = revolutionPoint(solid.axis, u, profileValue(fn, u), Math.PI / 2);
+      return proj.at(c.x, c.y, c.z);
+    }));
+    if (d) {
+      profile = `<g data-mm-top="">`
+        + `<path d="${d}" fill="none" stroke="${solid.color}" stroke-opacity="0.35" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>`
+        + `<path d="${d}" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></g>`;
+    }
+  }
+  const mesh = { items, profile };
+  revolutionCache.set(key, mesh);
+  while (revolutionCache.size > REVOLUTION_CACHE_SIZE) revolutionCache.delete(revolutionCache.keys().next().value as string);
+  return mesh;
+}
+
+/** Un grupo `rev:<id>` por sólido: celdas, anillos y sectores del disco intercalados de lejos a cerca. */
+function revolutionLayer(p: PlaneGeometry, proj: PlaneProjector, view: string): string[] {
+  const out: string[] = [];
+  for (const solid of p.revolutions ?? []) {
+    if (!solid.visible) continue;
+    const mesh = revolutionMesh(solid, p, proj, view);
+    if (!mesh) continue;
+    const sectors = solid.showSlice
+      ? sliceSectors(solid, solid.slice, proj).map((s, k) => ({
+        depth: s.depth,
+        svg: `<g data-mm-slice="${k}"><polygon points="${s.points}" fill="${solid.sliceColor}" fill-opacity="0.45" stroke="none"/>`
+          + `<path d="${s.d}" fill="none" stroke="${solid.sliceColor}" stroke-width="3" stroke-linecap="round"/></g>`,
+      })).sort((a, b) => a.depth - b.depth)
+      : [];
+    let body = '';
+    let next = 0;
+    for (const item of mesh.items) {
+      while (next < sectors.length && sectors[next].depth < item.depth) body += sectors[next++].svg;
+      body += item.svg;
+    }
+    while (next < sectors.length) body += sectors[next++].svg;
+    out.push(`<g data-mm-sub="rev:${solid.id}">${body}${mesh.profile}</g>`);
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ curvas paramétricas 3D y su proyección
@@ -1525,6 +1759,7 @@ function planeSvg3D(p: PlaneGeometry, tilt: number, yaw: number, projections: re
     pointItems.push(`<g data-mm-sub="point:${point.id}" data-mm-pivot="${f(c.x)},${f(c.y)}">${parts.join('')}</g>`);
   }
 
+  surfacePaths.push(...revolutionLayer(p, proj, `${tilt}|${yaw}`));
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${f(W)} ${f(H)}" overflow="visible">`
     + phaseGroup('grid', 'subGrid', sub) + phaseGroup('grid', 'grid', main) + phaseGroup('plot', 'surfaces', surfacePaths)
     + phaseGroup('axis', 'axes', axis) + phaseGroup('label', 'labels', labels) + phaseGroup('plot', 'plots', plotPaths)
