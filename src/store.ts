@@ -1,6 +1,7 @@
 import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
+import { ensureShapeLatex, hasMarks, shapeSvg } from './engine/angles2d';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
 import { ensureSolidLatex, newSolid, normalizeSolid, solidBoxSize, solidFaces, solidSvg } from './engine/solids3d';
 import { booleanOp, bridgeHoles, isBooleanCompatible, objectRings, simplifyRing, SIMPLIFY_TOLERANCE } from './engine/booleanOps';
@@ -18,6 +19,7 @@ import {
   stageToCentered,
   type Placement,
   type SolidGeometry,
+  type ShapeMarks,
   type SolidType,
   SAVED_GROUP_NAME_MAX,
   DEFAULT_FOCUS,
@@ -198,6 +200,24 @@ export function selectedObjectIds(ui: Pick<UIState, 'selection' | 'multiSelectio
   return root ? [root] : [];
 }
 
+/**
+ * Redibuja las figuras con ángulos o etiquetas que hayan cambiado (vértices, tamaño o giro): sus marcas se calculan a
+ * partir de la geometría. Un solo punto cubre todas las vías de edición.
+ */
+function syncShapeMarks(previous: Project, next: Project): Project {
+  if (previous.objects === next.objects) return next;
+  const unchanged = new Set(previous.objects);
+  let changed = false;
+  const objects = next.objects.map((object) => {
+    if (unchanged.has(object) || !object.vector?.marks) return object;
+    const sourceSvg = shapeSvg(object.vector, object.bw, object.bh, object.rotation);
+    if (sourceSvg === object.sourceSvg) return object;
+    changed = true;
+    return { ...object, sourceSvg, markup: prepareSvg(sourceSvg, object.id).markup };
+  });
+  return changed ? { ...next, objects } : next;
+}
+
 function restoreHistory(direction: 'undo' | 'redo') {
   const project = history[direction](state.project);
   if (!project) return;
@@ -244,15 +264,15 @@ export const store = {
     const next = fn(state.project);
     if (next === state.project) return;
     history.record(state.project, group);
-    state = { ...state, project: next };
+    state = { ...state, project: syncShapeMarks(state.project, next) };
     listeners.forEach((l) => l());
   },
-  /** Regenera el dibujo de los sólidos indicados sin tocar el historial (solo si cambia). */
+  /** Regenera el dibujo de los sólidos y figuras anotadas indicados sin tocar el historial (solo si cambia). */
   redrawSolids(filter: (object: Obj2D) => boolean) {
     let changed = false;
     const objects = state.project.objects.map((object) => {
-      if (!object.solid || !filter(object)) return object;
-      const sourceSvg = solidSvg(object.solid);
+      if (!(object.solid || object.vector?.marks) || !filter(object)) return object;
+      const sourceSvg = object.solid ? solidSvg(object.solid) : shapeSvg(object.vector!, object.bw, object.bh, object.rotation);
       if (sourceSvg === object.sourceSvg) return object;
       changed = true;
       return { ...object, sourceSvg, markup: prepareSvg(sourceSvg, object.id).markup };
@@ -686,6 +706,21 @@ export const actions = {
     if (!state.project.clips.some((clip) => clip.id === state.ui.selectedClip)) store.setUi({ selectedClip: null });
   },
 
+  /** Edita los ángulos y etiquetas de una figura plana. Un ángulo eliminado arrastra sus clips (su id se reutiliza). */
+  editMarks(objectId: string, marks: ShapeMarks, group?: symbol) {
+    const object = state.project.objects.find((entry) => entry.id === objectId);
+    if (!object?.vector || JSON.stringify(object.vector.marks) === JSON.stringify(marks)) return;
+    const kept = new Set(marks.angles.map((angle) => `angle2d:${angle.id}`));
+    const orphan = (clip: Clip) => clip.targetId === objectId
+      && String(clip.parameters.subElementId ?? '').startsWith('angle2d:') && !kept.has(String(clip.parameters.subElementId));
+    const prune = state.project.clips.some(orphan);
+    const step = group ?? (prune ? Symbol('marks-edit') : undefined);
+    actions.editVector(object, { marks }, step);
+    if (!prune) return;
+    store.setProject((p) => ({ ...p, clips: p.clips.filter((clip) => !orphan(clip)) }), step);
+    if (!state.project.clips.some((clip) => clip.id === state.ui.selectedClip)) store.setUi({ selectedClip: null });
+  },
+
   /**
    * Entrada propia (Create / FadeIn) de un ángulo o etiqueta de un sólido: la crea, le cambia el efecto conservando
    * inicio y duración, o la quita si ya tenía ese mismo efecto. Siempre es una sola entrada de historial.
@@ -713,8 +748,9 @@ export const actions = {
    * contenido no cambia, solo su dibujo (al editar, abrir un archivo o deshacer).
    */
   async refreshSolidLatex() {
-    const annotated = (o: Obj2D) => !!(o.solid?.labels?.length || o.solid?.angles?.length);
-    await Promise.all(state.project.objects.filter(annotated).map((o) => ensureSolidLatex(o.solid!).catch(() => false)));
+    const annotated = (o: Obj2D) => !!(o.solid?.labels?.length || o.solid?.angles?.length) || hasMarks(o.vector);
+    await Promise.all(state.project.objects.filter(annotated).map((o) =>
+      (o.solid ? ensureSolidLatex(o.solid) : ensureShapeLatex(o.vector!, o.bw, o.bh)).catch(() => false)));
     store.redrawSolids(annotated);
   },
 

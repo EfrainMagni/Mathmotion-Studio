@@ -7,7 +7,7 @@ import { activeMoveClip, placementOf, stageToCentered,
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type PlaneRevolution, REVOLUTION_LIMITS, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
-  SOLID_BASE_SIDES, SOLID_LIMITS, SOLID_TYPES, rotate3dSpecOf, type SolidAngle3D, type SolidGeometry, type SolidType,
+  SOLID_BASE_SIDES, SOLID_LIMITS, SOLID_TYPES, rotate3dSpecOf, type SolidAngle3D, type ShapeAngle2D, type ShapeMarks, type SolidGeometry, type SolidType,
   TABLE_LIMITS, TABLE_HIGHLIGHT_COLORS, TABLE_HIGHLIGHT_LIMITS, TABLE_HIGHLIGHT_SCOPES, tableHighlightOf, TABLE_REVEAL_AXES, tableRevealOf, type TableRevealAxis,
   BOOLEAN_OP_LABEL,
   type BooleanOp,
@@ -25,6 +25,9 @@ import {
   solidFaces,
   angle3d, newSolidAngle, normalizeSolid, solidAnglePresets, solidDimensions, solidEdgePairs, solidPointRefs, withSolidLabel,
 } from '../engine/solids3d';
+import {
+  SHAPE_EXTENSION_LIMITS, angleGeometry, emptyMarks, isClosedShape, newShapeAngle, shapeVertices, sideName, supportsMarks, vertexName, withShapeLabel,
+} from '../engine/angles2d';
 
 // ------------------------------------------------------------------ acordeones del Inspector
 
@@ -2328,12 +2331,138 @@ function SolidPartControls({ objectId, subElementId, name }: { objectId: string;
     <div className="flex gap-1" role="group" aria-label={`Animar ${name} en el Timeline`}>
       {([['draw', 'Create', 1.5], ['appear', 'FadeIn', 0.8]] as const).map(([type, label, duration]) => (
         <button key={type} className={button(entrance?.type === type)} aria-pressed={entrance?.type === type} aria-label={`${label} de ${name}`}
-          title={entrance?.type === type ? 'Quitar su entrada propia (vuelve a entrar con el sólido)' : 'Entrada propia: oculto hasta que empiece el clip'}
+          title={entrance?.type === type ? 'Quitar su entrada propia (vuelve a entrar con la figura)' : 'Entrada propia: oculto hasta que empiece el clip'}
           onClick={() => actions.toggleSolidPartEntrance(objectId, subElementId, type, now(), duration)}>{label}</button>
       ))}
       <button className={button(false)} aria-label={`Indicate de ${name}`} title="Añade un pulso que resalta el elemento en el cabezal"
         onClick={() => actions.addClip({ targetId: objectId, type: 'indicate', start: now(), duration: 1, parameters: { subElementId } })}>Indicate</button>
     </div>
+  );
+}
+
+/** Ángulos 2D y etiquetas LaTeX de rectángulos, polígonos, líneas y flechas seleccionados. */
+function ShapeMarksInspector() {
+  const object = useStore((s) => {
+    const id = s.ui.selection;
+    return id ? s.project.objects.find((o) => o.id === id && supportsMarks(o.vector)) ?? null : null;
+  });
+  if (!object?.vector) return null;
+  const vector = object.vector;
+  const marks = vector.marks ?? emptyMarks();
+  const points = shapeVertices(vector, object.bw, object.bh);
+  const closed = isClosedShape(vector);
+  const patch = (change: Partial<ShapeMarks>, group?: symbol) => actions.editMarks(object.id, { ...marks, ...change }, group);
+  const edit = (id: string, change: Partial<ShapeAngle2D>, group?: symbol) =>
+    patch({ angles: marks.angles.map((a) => (a.id === id ? { ...a, ...change } : a)) }, group);
+  const targets = [
+    ...(closed ? points.map((_, i) => ({ target: `side:${i}`, label: `Lado ${sideName(i, points.length)}`, example: vertexName(i).toLowerCase() }))
+      : [{ target: 'side:0', label: 'Lado AB', example: 'a' }]),
+    ...points.map((_, i) => ({ target: `vertex:${i}`, label: `Vértice ${vertexName(i)}`, example: vertexName(i) })),
+  ];
+  return (
+    <>
+      {closed && (
+        <Section title="Ángulos 2D">
+          <button className={`${btn} w-full`} disabled={marks.angles.length >= SOLID_LIMITS.angles}
+            onClick={() => patch({ angles: [...marks.angles, newShapeAngle(marks, marks.angles.length % points.length)] })}>
+            <Plus size={14} /> Añadir ángulo 2D
+          </button>
+          {marks.angles.map((angle, index) => {
+            const name = `Ángulo ${index + 1}`;
+            const g = angleGeometry(points, angle);
+            const right = angle.rightAngle ?? (!!g && Math.abs(g.degrees - 90) <= 0.5);
+            return (
+              <div key={angle.id} className="space-y-1 rounded border border-bezel p-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-300">
+                  <span>{name} · {g ? `${Math.round(g.degrees * 10) / 10}°` : 'no definido'}</span>
+                  <button className={btn} aria-label={`Quitar ${name}`} onClick={() => patch({ angles: marks.angles.filter((a) => a.id !== angle.id) })}>
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+                <Field label="Vértice">
+                  <select className={`${input} w-36`} aria-label={`Vértice de ${name}`} value={angle.vertex}
+                    onChange={(event) => edit(angle.id, { vertex: Number(event.target.value) })}>
+                    {points.map((_, i) => <option key={i} value={i}>{vertexName(i)}</option>)}
+                  </select>
+                </Field>
+                <Field label="Tipo">
+                  <select className={`${input} w-36`} aria-label={`Tipo de ${name}`} value={angle.mode}
+                    onChange={(event) => edit(angle.id, { mode: event.target.value === 'exterior' ? 'exterior' : 'interior' })}>
+                    <option value="interior">Interior</option>
+                    <option value="exterior">Exterior</option>
+                  </select>
+                </Field>
+                {angle.mode === 'exterior' && (
+                  <>
+                    <Toggle label={`Invertir lado prolongado (ahora ${vertexName((angle.vertex + (angle.flip ? 1 : points.length - 1)) % points.length)}${vertexName(angle.vertex)})`}
+                      checked={angle.flip} onChange={(flip) => edit(angle.id, { flip })} />
+                    <Toggle label="Prolongación punteada" checked={angle.dashed} onChange={(dashed) => edit(angle.id, { dashed })} />
+                    <Field label="Longitud">
+                      <NumberInput className={`${input} w-20`} ariaLabel={`Longitud de la prolongación de ${name}`} value={angle.extension}
+                        min={SHAPE_EXTENSION_LIMITS.min} max={SHAPE_EXTENSION_LIMITS.max} step={10} onChange={(extension) => edit(angle.id, { extension })} />
+                    </Field>
+                    {g?.concave && <p className="text-[10px] text-amber-300">Vértice cóncavo: se muestra |180° − interior|.</p>}
+                  </>
+                )}
+                <Toggle label="Ángulo recto (90°)" checked={right} onChange={(rightAngle) => edit(angle.id, { rightAngle })} />
+                {right && g && Math.abs(g.degrees - 90) > 0.5 && <p className="text-[10px] text-amber-300">El ángulo real no mide 90°.</p>}
+                <Field label="Radio">
+                  <NumberInput className={`${input} w-20`} ariaLabel={`Radio de ${name}`} value={angle.radius}
+                    min={SOLID_LIMITS.angleRadius.min} max={SOLID_LIMITS.angleRadius.max} step={5} onChange={(radius) => edit(angle.id, { radius })} />
+                </Field>
+                <Field label="Color y grosor">
+                  <div className="flex items-center gap-1">
+                    <FrameColor value={angle.color} label={`Color de ${name}`} onValue={(color, group) => edit(angle.id, { color }, group)} />
+                    <NumberInput className={`${input} w-14`} ariaLabel={`Grosor de ${name}`} value={angle.width}
+                      min={SOLID_LIMITS.angleWidth.min} max={SOLID_LIMITS.angleWidth.max} step={0.5} onChange={(width) => edit(angle.id, { width })} />
+                  </div>
+                </Field>
+                <Mini label="Etiqueta LaTeX">
+                  <CommitInput label={`Etiqueta de ${name}`} placeholder="\alpha" value={angle.label} onCommit={(label) => edit(angle.id, { label: label.slice(0, SOLID_LIMITS.tex) })} />
+                </Mini>
+                <Toggle label="Mostrar valor en grados" checked={angle.showValue} onChange={(showValue) => edit(angle.id, { showValue })} />
+                <Field label="Separación">
+                  <NumberInput className={`${input} w-20`} ariaLabel={`Separación de la etiqueta de ${name} (px)`} value={angle.offset}
+                    min={SOLID_LIMITS.labelOffset.min} max={SOLID_LIMITS.labelOffset.max} step={2} onChange={(offset) => edit(angle.id, { offset })} />
+                </Field>
+                <SolidPartControls objectId={object.id} subElementId={`angle2d:${angle.id}`} name={name} />
+              </div>
+            );
+          })}
+        </Section>
+      )}
+      <Section title="Etiquetas de lados / vértices">
+        {targets.map(({ target, label, example }) => {
+          const found = marks.labels.find((l) => l.target === target);
+          return (
+            <div key={`${object.id}-${target}`} className="space-y-0.5">
+              <span className="block text-[10px] text-slate-400">{label}</span>
+              <div className="flex items-center gap-1">
+                <div className="min-w-0 flex-1">
+                  <LiveTexInput label={`LaTeX de ${label}`} placeholder={`Ej: ${example}`} value={found?.tex ?? ''} onFocus={() => {}}
+                    onValue={(tex, group) => patch({ labels: withShapeLabel(marks.labels, target, { tex }) }, group)} />
+                </div>
+                {found && (
+                  <div className="w-14 shrink-0" title="Separación (px)">
+                    <NumberInput className={compact} ariaLabel={`Separación de ${label} (px)`} value={found.offset}
+                      min={SOLID_LIMITS.labelOffset.min} max={SOLID_LIMITS.labelOffset.max} step={2}
+                      onChange={(offset) => patch({ labels: withShapeLabel(marks.labels, target, { offset }) })} />
+                  </div>
+                )}
+              </div>
+              {found && <SolidPartControls objectId={object.id} subElementId={`label2d:${target}`} name={label} />}
+            </div>
+          );
+        })}
+        <Field label="Letra y color">
+          <div className="flex items-center gap-1">
+            <FrameColor value={marks.labelColor} label="Color de las etiquetas" onValue={(labelColor, group) => patch({ labelColor }, group)} />
+            <NumberInput className={`${input} w-14`} ariaLabel="Tamaño de letra de las etiquetas" value={marks.labelSize}
+              min={SOLID_LIMITS.labelSize.min} max={SOLID_LIMITS.labelSize.max} step={2} onChange={(labelSize) => patch({ labelSize })} />
+          </div>
+        </Field>
+      </Section>
+    </>
   );
 }
 
@@ -3659,6 +3788,7 @@ export function RightPanel() {
             <>
               <Inspector />
               <SolidInspector />
+              <ShapeMarksInspector />
               <SolidRotationClipInspector />
               <TableInspector />
               <TableHighlightClipInspector />

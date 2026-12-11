@@ -787,6 +787,42 @@ export interface VectorGeometry {
   closed?: boolean;
   /** Solo `arc`: arco circular inscrito en la caja. Ángulos en grados (0° = derecha, positivo = antihorario). */
   arc?: ArcGeometry;
+  /** Ángulos y etiquetas LaTeX de rectángulos, polígonos y líneas (`angles2d.ts`). */
+  marks?: ShapeMarks;
+}
+
+/** Ángulo 2D en un vértice de una figura cerrada (`vertex` = índice del vértice: 0 = A, 1 = B…). */
+export interface ShapeAngle2D {
+  id: string;
+  vertex: number;
+  mode: 'interior' | 'exterior';
+  /** Exterior: `false` prolonga el lado que llega desde el vértice anterior; `true`, el que viene del siguiente. */
+  flip: boolean;
+  /** Prolongación punteada (`true`) o continua, y su longitud (px del objeto). */
+  dashed: boolean;
+  extension: number;
+  radius: number;
+  color: string;
+  width: number;
+  /** `undefined` = automático (cuadradito si el ángulo mide 90° ± 0,5°). */
+  rightAngle?: boolean;
+  label: string;
+  showValue: boolean;
+  offset: number;
+}
+
+/** Etiqueta LaTeX de un lado (`side:i`, del vértice i al siguiente) o de un vértice (`vertex:i`). */
+export interface ShapeLabel2D {
+  target: string;
+  tex: string;
+  offset: number;
+}
+
+export interface ShapeMarks {
+  angles: ShapeAngle2D[];
+  labels: ShapeLabel2D[];
+  labelSize: number;
+  labelColor: string;
 }
 
 export interface ArcGeometry {
@@ -1198,6 +1234,22 @@ export function solidSubElementOf(clip: Pick<Clip, 'parameters'>): SolidSubEleme
   if (!match) return null;
   const kind = match[1] !== undefined ? 'angle' : match[2] !== undefined ? 'label' : 'face';
   const id = match[1] ?? match[2] ?? match[3];
+  return { kind, id, part: `${kind}:${id}` };
+}
+
+/**
+ * Sub-elemento de una figura plana: `angle2d:<angleId>` o `label2d:<side|vertex>:<i>`. La figura es siempre `targetId`,
+ * así que al duplicarla los clips de la copia apuntan a la copia. `part` es la clave del SVG, el runtime y Manim.
+ */
+export const SHAPE_SUB_ID = /^(?:angle2d:([A-Za-z0-9_-]{1,40})|label2d:((?:side|vertex):\d{1,2}))$/;
+export type ShapeSubElement = { kind: 'angle' | 'label'; id: string; part: string };
+
+export function shapeSubElementOf(clip: Pick<Clip, 'parameters'>): ShapeSubElement | null {
+  const raw = clip.parameters.subElementId;
+  const match = typeof raw === 'string' ? SHAPE_SUB_ID.exec(raw) : null;
+  if (!match) return null;
+  const kind = match[1] !== undefined ? 'angle' : 'label';
+  const id = match[1] ?? match[2];
   return { kind, id, part: `${kind}:${id}` };
 }
 

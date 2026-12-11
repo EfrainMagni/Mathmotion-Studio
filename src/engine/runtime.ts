@@ -1,4 +1,4 @@
-import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSlicesAt, planeSubElementOf, planeViewAt, positionAt, tableHighlightOf, tableRevealOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type TableRevealSpec, type Vertex } from '../types';
+import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSlicesAt, planeSubElementOf, planeViewAt, positionAt, shapeSubElementOf, tableHighlightOf, tableRevealOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type TableRevealSpec, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
@@ -523,6 +523,8 @@ export class SceneRuntime {
     // Un sólido 3D es una sola pieza: sus caras y aristas se regeneran al girar y no son nodos seleccionables.
     if (o.kind === 'svg' && !o.solid) {
       svg.querySelectorAll('[data-mm-id]').forEach((el) => {
+        // Las marcas de una figura plana se redibujan solas y no son nodos seleccionables.
+        if (el.closest('[data-shape-marks]')) return;
         const id = el.getAttribute('data-mm-id')!;
         const parentEl = el.parentElement?.closest('[data-mm-id]') ?? null;
         const parent = parentEl ? parentEl.getAttribute('data-mm-id')! : o.id;
@@ -965,7 +967,8 @@ export class SceneRuntime {
   private geomsOf(n: NodeRec): Element[] {
     const base = n.isRoot ? this.objs.get(n.id)!.svg : n.el;
     const list = base.matches(PAINT_SEL) ? [base] : Array.from(base.querySelectorAll(PAINT_SEL));
-    return list.filter((e) => !e.closest(NON_RENDERED_SEL) && !e.hasAttribute('data-mm-tip') && !e.hasAttribute('data-mm-hit'));
+    // Los ángulos y etiquetas 2D conservan su pintura y se animan aparte (`animateSolidParts`).
+    return list.filter((e) => !e.closest(NON_RENDERED_SEL) && !e.closest('[data-shape-marks]') && !e.hasAttribute('data-mm-tip') && !e.hasAttribute('data-mm-hit'));
   }
 
   /**
@@ -1629,7 +1632,8 @@ export class SceneRuntime {
 
     // 4) Escribir / Dibujar
     const solidParts = new Map(p.objects.filter((o) => o.solid).map((o) => [o.id, solidPartsAt(p.clips, o.id, t)]));
-    for (const [id, parts] of solidParts) {
+    const shapeParts = new Map(p.objects.filter((o) => o.vector?.marks).map((o) => [o.id, solidPartsAt(p.clips, o.id, t, shapeSubElementOf)]));
+    for (const [id, parts] of [...solidParts, ...shapeParts]) {
       const svg = this.objs.get(id)?.svg;
       if (svg && parts.size) this.animateSolidParts(svg, parts, P, mul);
     }
@@ -1647,6 +1651,11 @@ export class SceneRuntime {
         const svg = this.objs.get(id)?.svg;
         if (svg) this.animateSolid(svg, st.draw, P, mul, solidParts.get(id)!);
         continue;
+      }
+      // `Create` de una figura anotada: sus marcas sin entrada propia se trazan con ella.
+      if (n.isRoot && shapeParts.has(id)) {
+        const svg = this.objs.get(id)?.svg;
+        if (svg) this.animateSolid(svg, st.draw, P, mul, shapeParts.get(id)!);
       }
       // Las gráficas y puntos con clip de entrada propio no siguen el `Create` del plano base.
       // Se comprueban todos los sub-elementos ancestros: las guías (`guide:<id>`) van anidadas en su punto.

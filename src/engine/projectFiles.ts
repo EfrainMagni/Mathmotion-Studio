@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { MOVE_EASINGS, MOVE_LIMIT,
-  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, REVOLUTION_LIMITS, SOLID_SUB_ID, planeSubElementOf, solidSubElementOf, sweepSpecOf, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
-  pruneSavedGroups, type Obj2D, type Project, type TableData,
+  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, REVOLUTION_LIMITS, SHAPE_SUB_ID, shapeSubElementOf, SOLID_SUB_ID, planeSubElementOf, solidSubElementOf, sweepSpecOf, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
+  pruneSavedGroups, type Obj2D, type Project, type TableData, type VectorGeometry,
 } from '../types';
 import { prepareSvg } from './svgImport';
 import { normalizePlane, planeSvg } from './cartesianPlane';
 import { solidFaces, normalizeSolid, solidBoxSize, solidSvg } from './solids3d';
+import { normalizeMarks, shapeSvg, supportsMarks } from './angles2d';
 import { normalizeTable } from './mathTable';
 
 const number = z.number();
@@ -118,6 +119,16 @@ const solid = z.object({
   labelSize: positive.optional(),
   faceColors: z.record(z.string().max(10), hex).optional(),
 });
+// Ángulos y etiquetas de figuras planas (opcionales: los archivos antiguos no los tienen).
+const shapeMarks = z.object({
+  angles: z.array(z.object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/), vertex: z.int().min(0).max(19), mode: z.enum(['interior', 'exterior']),
+    flip: z.boolean(), dashed: z.boolean(), extension: positive, radius: positive, color: hex, width: positive,
+    rightAngle: z.boolean().optional(), label: z.string().max(200), showValue: z.boolean(), offset: nonnegative,
+  })).max(24),
+  labels: z.array(z.object({ target: z.string().regex(/^(side|vertex):\d{1,2}$/), tex: z.string().max(200), offset: nonnegative })).max(60),
+  labelSize: positive, labelColor: hex,
+});
 const object2D = z.object({
   ...baseObject, kind: z.enum(['svg', 'formula']), sourceSvg: z.string(),
   vector: z.object({
@@ -140,6 +151,7 @@ const object2D = z.object({
     closed: z.boolean().optional(),
     // Arco circular / flecha curva.
     arc: z.object({ startAngle: number.min(0).max(360), sweep: number.min(-360).max(360) }).optional(),
+    marks: shapeMarks.optional(),
   }).refine((vector) => vector.tool !== 'polygon' || !!vector.vertices)
     .refine((vector) => (vector.tool !== 'pen' && vector.tool !== 'curve') || !!vector.nodes)
     .refine((vector) => vector.tool !== 'arc' || !!vector.arc).optional(),
@@ -179,7 +191,7 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
     (input.term !== undefined && !/^t[1-9]\d*$/.test(String(input.term))) ||
     (input.toTerm !== undefined && !/^t[1-9]\d*$/.test(String(input.toTerm))) ||
     (input.glyphs !== undefined && !/^[\d,\s-]*$/.test(String(input.glyphs))) ||
-    (input.subElementId !== undefined && !PLANE_SUB_ID.test(String(input.subElementId)) && !SOLID_SUB_ID.test(String(input.subElementId))) ||
+    (input.subElementId !== undefined && !PLANE_SUB_ID.test(String(input.subElementId)) && !SOLID_SUB_ID.test(String(input.subElementId)) && !SHAPE_SUB_ID.test(String(input.subElementId))) ||
     // Desplazamiento 3D: `dx`/`dy`/`dz` numéricos y acotados.
     (['dx', 'dy', 'dz'] as const).some((key) => input[key] !== undefined &&
       (typeof input[key] !== 'number' || Math.abs(input[key] as number) > SHIFT3D_LIMIT)) ||
@@ -277,6 +289,8 @@ const project = z.object({
       const own = sub.kind === 'face' ? 'colorChange' : 'draw';
       return !clip.targetId.includes('.') && (clip.type === own || clip.type === 'appear' || clip.type === 'indicate');
     }, { message: 'Animación de ángulo, etiqueta o cara no válida.' })
+    .refine((clip) => !shapeSubElementOf(clip) || (!clip.targetId.includes('.') && ['draw', 'appear', 'indicate'].includes(clip.type)),
+      { message: 'Animación de ángulo o etiqueta 2D no válida.' })
     // Desplazamiento 3D: sobre un plano completo y apuntando a `plot:<id>` o `point:<id>`.
     .refine((clip) => clip.type !== 'shift3d' || (!clip.targetId.includes('.') && /^(plot|point):/.test(String(clip.parameters.subElementId ?? ''))),
     { message: 'El desplazamiento 3D se aplica a una gráfica o un punto de un plano.' })
@@ -356,6 +370,12 @@ export function parseProject(text: string): Project {
       const { markup } = prepareSvg(object.sourceSvg, object.id);
       return [{ ...object, plane: undefined, tableData, solid: undefined, markup }];
     }
+    if (object.vector?.marks && supportsMarks(object.vector)) {
+      // Figura con ángulos o etiquetas: el SVG se regenera desde su geometría.
+      const vector = { ...object.vector, marks: normalizeMarks(object.vector.marks) };
+      const sourceSvg = shapeSvg(vector, object.bw, object.bh, object.rotation);
+      return [{ ...object, plane: undefined, tableData: undefined, solid: undefined, vector, sourceSvg, markup: prepareSvg(sourceSvg, object.id).markup }];
+    }
     // El archivo nunca se monta directamente. Se reconstruyen los mismos IDs de nodo.
     const { markup } = prepareSvg(object.sourceSvg, object.id);
     return [{ ...object, plane: undefined, tableData: undefined, solid: undefined, markup }];
@@ -376,6 +396,14 @@ export function parseProject(text: string): Project {
     if (!solid) return false;
     if (sub.kind === 'face') return solidFaces(solid).some((face) => face.id === sub.id);
     return sub.kind === 'label' || !!solid.angles?.some((angle) => angle.id === sub.id);
+  });
+  // Ángulos y etiquetas 2D: solo sobre una figura que los admita; los de un ángulo que ya no existe se descartan.
+  p.clips = p.clips.filter((clip) => {
+    const sub = shapeSubElementOf(clip);
+    if (!sub) return true;
+    const vector = objects.find((object) => object.id === clip.targetId)?.vector;
+    if (!vector || !supportsMarks(vector as VectorGeometry)) return false;
+    return sub.kind === 'label' || !!vector.marks?.angles.some((angle) => angle.id === sub.id);
   });
   // Desplazamiento 3D: solo sobre un plano cuyo sub-elemento (gráfica o punto) exista.
   p.clips = p.clips.filter((clip) => {
