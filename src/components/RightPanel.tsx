@@ -2192,37 +2192,65 @@ function SolidInspector() {
 
 type SolidPatch = (change: Partial<SolidGeometry>, group?: symbol) => void;
 
+/** Campo LaTeX que aplica cada pulsación; una sesión de escritura es una sola entrada de historial. */
+function LiveTexInput({ value, label, placeholder, onFocus, onValue }: {
+  value: string; label: string; placeholder: string; onFocus: () => void; onValue: (tex: string, group?: symbol) => void;
+}) {
+  // El borrador conserva lo escrito aunque el sólido no lo guarde (p. ej. solo espacios).
+  const [draft, setDraft] = useState<string | null>(null);
+  const group = useRef<symbol | undefined>(undefined);
+  return (
+    <input className={compact} aria-label={label} placeholder={placeholder} value={draft ?? value} spellCheck={false} maxLength={SOLID_LIMITS.tex}
+      onFocus={() => { group.current = Symbol('solid-tex'); onFocus(); }}
+      onChange={(event) => { setDraft(event.target.value); onValue(event.target.value, group.current); }}
+      onBlur={() => setDraft(null)}
+      onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
+  );
+}
+
 /** Etiquetas LaTeX de dimensiones principales, otras aristas y vértices. Vaciar el campo quita la etiqueta. */
 function SolidLabelsSection({ solid, patch }: { solid: SolidGeometry; patch: SolidPatch }) {
-  const [extra, setExtra] = useState('');
+  // Filas añadidas a mano o en edición: siguen visibles aunque se vacíe su texto.
+  const [kept, setKept] = useState<string[]>([]);
+  const keep = (target: string) => setKept((current) => (!target || current.includes(target) ? current : [...current, target]));
   const points = solidPointRefs(solid);
   const nameOf = (ref: string) => points.find((p) => p.ref === ref)?.label ?? ref;
   const letter = (i: number) => nameOf(`v${i}`).replace('Vértice ', '');
-  const others = [
-    ...solidEdgePairs(solid).map(([i, j]) => ({ target: `edge:${i}-${j}`, label: `Arista ${letter(i)}${letter(j)}` })),
-    ...points.filter((p) => !p.ref.startsWith('m')).map((p) => ({ target: `point:${p.ref}`, label: p.label })),
+  const apex = solid.type === 'cone' ? 'apex' : solid.type === 'pyramid' ? `v${solid.sides}` : null;
+  const main = [
+    ...solidDimensions(solid).map((d) => ({ target: `dim:${d.key}`, label: d.label, example: d.key === 'diag' ? '\\sqrt{2}' : d.key === 'ap' ? 'a_p' : d.key })),
+    ...(apex ? [{ target: `point:${apex}`, label: 'Ápice', example: 'V' }] : []),
   ];
-  const dimensions = solidDimensions(solid).map((d) => ({ target: `dim:${d.key}`, label: d.label }));
-  const used = others.filter((o) => o.target === extra || solid.labels.some((l) => l.target === o.target));
+  const others = [
+    ...solidEdgePairs(solid).map(([i, j]) => ({ target: `edge:${i}-${j}`, label: `Arista ${letter(i)}${letter(j)}`, example: 'x^2' })),
+    ...points.filter((p) => !p.ref.startsWith('m') && p.ref !== apex).map((p) => ({ target: `point:${p.ref}`, label: p.label, example: 'P' })),
+  ];
+  const used = others.filter((o) => kept.includes(o.target) || solid.labels.some((l) => l.target === o.target));
   return (
     <Section title="Etiquetas de aristas y vértices">
-      {[...dimensions, ...used].map(({ target, label }) => {
+      {[...main, ...used].map(({ target, label, example }) => {
         const found = solid.labels.find((l) => l.target === target);
         return (
-          <div key={target} className="flex items-end gap-1">
-            <div className="min-w-0 flex-1">
-              <Mini label={label}>
-                <CommitInput label={`LaTeX de ${label}`} placeholder="LaTeX, p. ej. x^2" value={found?.tex ?? ''}
-                  onCommit={(tex) => patch({ labels: withSolidLabel(solid.labels, target, { tex }) })} />
-              </Mini>
+          <div key={target} className="space-y-0.5">
+            <span className="block text-[10px] text-slate-400">{label}</span>
+            <div className="flex items-center gap-1">
+              <div className="min-w-0 flex-1">
+                <LiveTexInput label={`LaTeX de ${label}`} placeholder={`Ej: ${example}`} value={found?.tex ?? ''} onFocus={() => keep(target)}
+                  onValue={(tex, group) => patch({ labels: withSolidLabel(solid.labels, target, { tex }) }, group)} />
+              </div>
+              {/* El ancho va en el contenedor: la clase del campo ya trae `w-full`. */}
+              {found && (
+                <div className="w-14 shrink-0" title="Separación (px)">
+                  <NumberInput className={compact} ariaLabel={`Separación de ${label} (px)`} value={found.offset}
+                    min={SOLID_LIMITS.labelOffset.min} max={SOLID_LIMITS.labelOffset.max} step={2}
+                    onChange={(offset) => patch({ labels: withSolidLabel(solid.labels, target, { offset }) })} />
+                </div>
+              )}
             </div>
-            <NumberInput className={`${input} w-14`} ariaLabel={`Separación de ${label} (px)`} value={found?.offset ?? 8} disabled={!found}
-              min={SOLID_LIMITS.labelOffset.min} max={SOLID_LIMITS.labelOffset.max} step={2}
-              onChange={(offset) => patch({ labels: withSolidLabel(solid.labels, target, { offset }) })} />
           </div>
         );
       })}
-      <select className={input} value="" aria-label="Añadir etiqueta a otra arista o vértice" onChange={(event) => setExtra(event.target.value)}>
+      <select className={input} value="" aria-label="Añadir etiqueta a otra arista o vértice" onChange={(event) => keep(event.target.value)}>
         <option value="">+ Otra arista o vértice…</option>
         {others.map((o) => <option key={o.target} value={o.target}>{o.label}</option>)}
       </select>
