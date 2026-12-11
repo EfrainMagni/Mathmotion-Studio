@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Magnet, Minus, Music2, Pause, Play, Plus, RotateCcw, StepBack, StepForward, Trash2, Volume2 } from 'lucide-react';
 import { actions, store, useStore } from '../store';
-import { MOVE_EASINGS, MOVE_LIMIT, moveSpecOf, DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, REVOLUTION_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, shapeSubElementOf, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { INK_EMOTIONS, INK_PEEK_EDGES, INK_PEEK_SIDES, inkGestureLabel, inkGestureOf, MOVE_EASINGS, MOVE_LIMIT, moveSpecOf, DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, REVOLUTION_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, shapeSubElementOf, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
 import { solidSubName } from '../engine/solids3d';
 import { shapeSubName } from '../engine/angles2d';
 import { formatGlyphList } from '../engine/glyphs';
@@ -175,11 +175,54 @@ const LANE_H = 30;
 const RULER_H = 20;
 const SPEEDS = [0.5, 1, 1.5] as const;
 const fmt = (n: number) => n.toFixed(2);
+/** Botón rápido: Ink se asoma por el borde izquierdo desde el cabezal. */
+function PeekButton({ objectId }: { objectId: string }) {
+  return (
+    <button type="button" className={btn} title="Añade un clip «Asomarse» en el cabezal (sub-pista ↳ Gesto)"
+      onClick={() => actions.addInkGesture(objectId, 'peek', store.getState().ui.time, 2, { peekSide: 'left' })}>
+      Asomarse (Peek)
+    </button>
+  );
+}
+
+/** Gesto de un clip de Ink y, si es `peek`, tras qué borde u objeto se asoma. */
+function InkGestureFields({ clip }: { clip: Clip }) {
+  const objects = useStore((s) => s.project.objects);
+  const spec = inkGestureOf(clip.parameters);
+  const patch = (next: ClipParams) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, ...next } });
+  const others = objects.filter((o) => o.id !== clip.targetId);
+  return (
+    <>
+      <select className={input} aria-label="Gesto de Ink" value={spec.gesture} onChange={(e) => patch({ gesture: e.target.value })}>
+        {INK_EMOTIONS.map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
+        <option value="peek">{inkGestureLabel('peek')}</option>
+      </select>
+      {spec.gesture === 'peek' && (
+        <select className={input} aria-label="Detrás de" value={spec.peek.side}
+          onChange={(e) => patch({ peekSide: e.target.value, ...(e.target.value === 'object' && !spec.peek.objectId && others[0] ? { peekObject: others[0].id } : {}) })}>
+          {INK_PEEK_SIDES.map((s) => <option key={s.id} value={s.id} disabled={s.id === 'object' && !others.length}>{s.label}</option>)}
+        </select>
+      )}
+      {spec.gesture === 'peek' && spec.peek.side === 'object' && (
+        <>
+          <select className={`${input} w-28`} aria-label="Objeto que lo oculta" value={spec.peek.objectId ?? ''} onChange={(e) => patch({ peekObject: e.target.value })}>
+            {others.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+          </select>
+          <select className={input} aria-label="Lado por el que se asoma" value={spec.peek.edge} onChange={(e) => patch({ peekEdge: e.target.value })}>
+            {INK_PEEK_EDGES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+          </select>
+        </>
+      )}
+    </>
+  );
+}
+
 /** Pista propia de los clips Enfoque / Spotlight (afectan a varios objetos y a toda la escena). */
 const FOCUS_LANE = '__focus__';
 /** Pista de un clip: los ángulos y etiquetas de un sólido tienen la suya, hija de la del sólido (`o1|solid-angle:ang1`). */
 const laneOf = (clip: Clip) => (focusSpecOf(clip) ? FOCUS_LANE
   : clip.type === 'move' ? `${clip.targetId}|move`
+  : clip.type === 'inkGesture' ? `${clip.targetId}|ink`
   : solidSubElementOf(clip) || shapeSubElementOf(clip) || clip.type === 'sweepSlice' ? `${clip.targetId}|${clip.parameters.subElementId}` : clip.targetId);
 
 /** Nombre de una pista; las hijas se muestran como `↳ Ángulo 1`. */
@@ -188,6 +231,7 @@ function laneLabel(id: string, clips: Clip[], objects: Project['objects']): stri
   const [objectId, subElementId] = id.split('|');
   if (!subElementId) return engine.runtime?.nameOf(id) ?? id;
   if (subElementId === 'move') return '↳ Mover';
+  if (subElementId === 'ink') return '↳ Gesto';
   // Barrido del disco de un sólido de revolución: `↳ Sección rv1`.
   const swept = planeSubElementOf(clips[0]);
   if (swept?.kind === 'rev-slice') return `↳ Sección ${swept.id}`;
@@ -200,6 +244,10 @@ function laneLabel(id: string, clips: Clip[], objects: Project['objects']): stri
 /** Alcance legible de un clip: término, glifos o destino (para bloques y descripciones). */
 function clipSubject(clip: Clip, objects: Project['objects']): string {
   const p = clip.parameters;
+  if (clip.type === 'inkGesture') {
+    const spec = inkGestureOf(p);
+    return spec.gesture === 'peek' ? `· ${INK_PEEK_SIDES.find((s) => s.id === spec.peek.side)?.label}` : `· ${inkGestureLabel(spec.gesture)}`;
+  }
   if (clip.type === 'move') {
     const to = moveSpecOf(p);
     return `→ (${Math.round(to.x)}, ${Math.round(to.y)})`;
@@ -306,12 +354,18 @@ function Transport() {
 function ClipEditor() {
   const clip = useStore((s) => s.project.clips.find((c) => c.id === s.ui.selectedClip) ?? null);
   const objects = useStore((s) => s.project.objects);
+  const inkSelected = useStore((s) => (s.project.objects.some((o) => o.id === s.ui.selection && o.ink) ? s.ui.selection : null));
   const runtimeName = (id: string) => engine.runtime?.nameOf(id) ?? id;
   // Un arrastre de deslizador o de selector de color = una sola entrada de historial (Ctrl+Z).
   const dragGroup = useRef<symbol>(Symbol('clip-param'));
   const startGroup = () => { dragGroup.current = Symbol('clip-param'); };
   if (!clip) {
-    return <div className="text-xs text-slate-500">Selecciona un bloque para editar inicio, duración y sonido.</div>;
+    return (
+      <div className="flex items-center gap-2 text-xs text-slate-500">
+        Selecciona un bloque para editar inicio, duración y sonido.
+        {inkSelected && <PeekButton objectId={inkSelected} />}
+      </div>
+    );
   }
   const focus = focusSpecOf(clip);
   const multi = !!groupTransformOf(clip) || !!focus;
@@ -441,6 +495,8 @@ function ClipEditor() {
           </label>
         </>
       )}
+      {clip.type === 'inkGesture' && <InkGestureFields clip={clip} />}
+      {objects.some((o) => o.id === clip.targetId && o.ink) && <PeekButton objectId={clip.targetId} />}
       {clip.type === 'disappear' && (
         <select className={`${input} w-40`} aria-label="Modo de salida" title="Desvanecer = FadeOut · Contraer = ShrinkToCenter"
           value={disappearModeOf(clip.parameters)}
@@ -955,7 +1011,7 @@ function Lane({
       <div className="relative border-b border-bezel" style={{ width }}>
         {clips.map((c) => {
           const spotlight = !!focusSpecOf(c);
-          const resizable = spotlight || !!solidSubElementOf(c) || !!shapeSubElementOf(c) || c.type === 'sweepSlice' || c.type === 'move';
+          const resizable = spotlight || !!solidSubElementOf(c) || !!shapeSubElementOf(c) || c.type === 'sweepSlice' || c.type === 'move' || c.type === 'inkGesture';
           return (
           <div
             key={c.id}

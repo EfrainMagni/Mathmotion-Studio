@@ -1,4 +1,5 @@
-import { ARC_FILL_OPACITY, centeredToStage, moveSpecOf, stageToCentered,
+import { inkShapes, peekAt } from './inkCharacter';
+import { inkGestureOf, normalizeInk, ARC_FILL_OPACITY, centeredToStage, moveSpecOf, stageToCentered,
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground, solidSubElementOf, shapeSubElementOf,
   sceneBackgroundGeometry, sceneDuration, sweepSpecOf, type PlaneRevolution, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, rotate3dSpecOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
 } from '../types';
@@ -1093,8 +1094,97 @@ function solidAnimation(clip: Clip, object: Obj2D, clips: readonly Clip[], width
   return undefined;
 }
 
+/** Ink: gota con `set_fill([inicio, fin])`, reflejos y ojos como polígonos (pose de reposo). */
+function inkCode(object: Obj2D, width: number, height: number): string[] {
+  const ink = normalizeInk(object.ink);
+  const unit = FRAME_HEIGHT / height;
+  const shapes = inkShapes(ink);
+  const name = object.id;
+  const corners = (points: { x: number; y: number }[]) => points.map((p) => `[${n(p.x * unit)}, ${n(-p.y * unit)}, 0]`).join(', ');
+  const part = (suffix: string, points: { x: number; y: number }[], color: string, opacity: number) =>
+    `${name}_${suffix} = Polygon(${corners(points)}).set_fill(${quoted(color)}, opacity=${n(opacity)}).set_stroke(width=0)`;
+  const angle = (ink.gradientAngle * Math.PI) / 180;
+  const direction = ink.gradientType === 'linear' ? [Math.cos(angle), -Math.sin(angle)] : [0.7, -0.7];
+  const fill = ink.fillMode === 'solid' ? quoted(ink.fillColorStart) : `[${quoted(ink.fillColorStart)}, ${quoted(ink.fillColorEnd)}]`;
+  const lines = [
+    `${name}_body = VMobject()`,
+    `${name}_body.set_points_as_corners([${corners([...shapes.body, shapes.body[0]])}])`,
+    ...(ink.fillMode === 'gradient' ? [`${name}_body.set_sheen_direction(np.array([${n(direction[0])}, ${n(direction[1])}, 0.0]))`] : []),
+    `${name}_body.set_fill(${fill}, opacity=1)`,
+    `${name}_body.set_stroke(color=${quoted(ink.strokeColor)}, width=${n(ink.strokeWidth)})`,
+    part('specular', shapes.specular, shapes.shine, 0.5),
+    part('spark', shapes.spark, shapes.shine, 0.8),
+    ...shapes.eyes.flatMap((eye, i) => [part(`eye${i}`, eye.white, '#FFFFFF', 1), part(`pupil${i}`, eye.pupil, '#07080D', 1)]),
+    `${name} = VGroup(${name}_body, ${name}_specular, ${name}_spark, ${name}_eye0, ${name}_pupil0, ${name}_eye1, ${name}_pupil1)`,
+    `${name}.scale(${n(object.scale)}, about_point=ORIGIN)`,
+  ];
+  if (object.rotation) lines.push(`${name}.rotate(${n(-object.rotation)} * DEGREES, about_point=ORIGIN)`);
+  lines.push(`${name}.shift(${stagePoint(object, width, height)})`);
+  return lines;
+}
+
+const INK_HELPER = `def ink_gesture(ink, kind, run_time):
+    # Aproximación de los estados de Ink: estiramiento con área constante, salto y temblor.
+    saved = ink.copy()
+
+    def update(mob, alpha):
+        mob.become(saved)
+        t = alpha * run_time
+        env = max(0.0, min(1.0, alpha * 5, (1 - alpha) * 5))
+        s, dx, dy, lean = 1.0, 0.0, 0.0, 0.0
+        if kind == "calm":
+            s = 1 + 0.025 * np.sin(TAU * 0.45 * t)
+        elif kind == "curiosity":
+            s, lean = 1.06, -8 * DEGREES
+        elif kind == "joy":
+            jumps = max(1, round(run_time / 1.2))
+            u = (t * jumps / run_time) % 1
+            if u < 0.18:
+                s = 1 - 0.24 * np.sin(u / 0.18 * PI / 2)
+            elif u < 0.66:
+                a = (u - 0.18) / 0.48
+                dy, s = 0.9 * 4 * a * (1 - a), 1 + 0.25 * abs(1 - 2 * a)
+            else:
+                q = (u - 0.66) / 0.34
+                s = 1 - 0.3 * np.sin(q * TAU) * (1 - q)
+        elif kind == "surprise":
+            s = 1.08 + 0.26 * np.exp(-t / 0.22) * np.cos(TAU * 3 * t)
+        elif kind == "confusion":
+            lean = 6 * DEGREES * np.sin(TAU * 0.55 * t)
+        elif kind == "fear":
+            s, dx = 0.74, 0.035 * np.sin(TAU * 13 * t)
+        elif kind == "anger":
+            s, dx = 0.94, 0.015 * np.sin(TAU * 17 * t)
+        elif kind == "sadness":
+            s = 0.86
+        s = 1 + (s - 1) * env
+        base = mob.get_bottom()
+        mob.stretch(1 / s, 0, about_point=base)
+        mob.stretch(s, 1, about_point=base)
+        mob.rotate(lean * env, about_point=base)
+        mob.shift([dx * env, dy * env, 0])
+
+    return UpdateFromAlphaFunc(ink, update, run_time=run_time, rate_func=linear)
+
+
+def ink_peek(ink, hidden, shown, run_time):
+    # Asomarse: entra desde el escondite, se queda y vuelve a ocultarse; al final regresa a su sitio.
+    saved = ink.copy()
+
+    def update(mob, alpha):
+        mob.become(saved)
+        if alpha >= 1:
+            return
+        ramp = min(0.45, run_time * 0.3) / run_time
+        q = smooth(max(0.0, min(1.0, alpha / ramp, (1 - alpha) / ramp)))
+        mob.shift(np.array(hidden) * (1 - q) + np.array(shown) * q)
+
+    return UpdateFromAlphaFunc(ink, update, run_time=run_time, rate_func=linear)
+`;
+
 function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>, threeD = false, clips: readonly Clip[] = []) {
   if (object.solid) return solidCode(object, style, width, height, clips);
+  if (object.ink) return inkCode(object, width, height);
   if (object.plane) return planeCode(object, style, width, height, ownGuides, threeD, clips);
   if (object.tableData) return tableCode(object, style, width, height, clips);
   const name = object.id;
@@ -1427,7 +1517,7 @@ function animation(clip: Clip, object: SceneObject, width: number, height: numbe
     case 'rotate': {
       const degrees = params.mode === 'spin' && typeof params.speed === 'number'
         ? params.speed * clip.duration : typeof params.angle === 'number' ? params.angle : 360;
-      const pivot = offCenter(object.vector)
+      const pivot = offCenter(object.vector) || object.ink
         ? `, about_point=${stagePoint(object, width, height)}` : '';
       return `Rotate(${id}, angle=${n(-degrees)} * DEGREES, axis=OUT${pivot}, ${duration})`;
     }
@@ -1722,7 +1812,7 @@ function focusEvent(
 
 export function generateManim(project: Project): { script: string; notes: string[] } {
   const { w, h } = STAGE_SIZES[project.format];
-  const svg = project.objects.some((object) => !object.vector && !object.plane && !object.tableData && !object.solid && (object.kind === 'svg' || !object.tex));
+  const svg = project.objects.some((object) => !object.vector && !object.plane && !object.tableData && !object.solid && !object.ink && (object.kind === 'svg' || !object.tex));
   // Planos en 3D (ThreeDAxes): la escena pasa a ser una ThreeDScene.
   const threeDIds = new Set(project.objects.filter((object) => planeNeeds3D(object, project.clips)).map((object) => object.id));
   const solids = project.objects.filter((object) => object.solid);
@@ -1747,9 +1837,40 @@ export function generateManim(project: Project): { script: string; notes: string
   // Centro vigente de cada objeto trasladado: los giros con pivote explícito usan el punto al que ya se movió.
   const placed = new Map<string, { x: number; y: number }>();
   const posed = (object: Obj2D): Obj2D => ({ ...object, ...placed.get(object.id) });
+  // Ink con peek fijo: nace ya colocado en su escondite (sin contar los clips de gesto).
+  const still = { ...project, clips: project.clips.filter((c) => c.type !== 'inkGesture') };
+  for (const object of project.objects) {
+    const peek = object.ink ? peekAt(still, object, 0) : null;
+    if (peek) placed.set(object.id, peek.center);
+  }
   for (const clip of [...project.clips].sort((a, b) => a.start - b.start)) {
     const object = byId.get(clip.targetId.split('.')[0]);
     if (!object) continue;
+    if (clip.type === 'inkGesture') {
+      if (!object.ink) continue;
+      const spec = inkGestureOf(clip.parameters);
+      const unit = FRAME_HEIGHT / h;
+      let code = `ink_gesture(${object.id}, ${quoted(spec.gesture)}, run_time=${n(clip.duration)})`;
+      if (spec.gesture === 'peek') {
+        const at = posed(object);
+        const offset = (time: number) => {
+          const peek = peekAt(project, object, time);
+          return peek ? `[${n((peek.center.x - at.x) * unit)}, ${n((at.y - peek.center.y) * unit)}, 0]` : null;
+        };
+        const hidden = offset(clip.start);
+        const shown = offset(clip.start + clip.duration / 2);
+        if (!hidden || !shown) {
+          notes.add('Se omitieron clips «Asomarse» sin objeto válido.');
+          continue;
+        }
+        code = `ink_peek(${object.id}, ${hidden}, ${shown}, run_time=${n(clip.duration)})`;
+      }
+      const start = Math.max(clip.start, ends.get(object.id) ?? 0);
+      if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+      ends.set(object.id, start + clip.duration);
+      events.push({ start, time: clip.duration, id: object.id, code, entrance: false, overlay: false, reveal: [] });
+      continue;
+    }
     if (clip.type === 'move') {
       const spec = moveSpecOf(clip.parameters);
       const unit = FRAME_HEIGHT / h;
@@ -1761,7 +1882,7 @@ export function generateManim(project: Project): { script: string; notes: string
       // Sólidos, polígonos, trazados, arcos y planos 3D se colocan con `shift` (el centro de su geometría no es el de
       // la caja del editor): se desplazan la diferencia. El resto usa `move_to` hacia el destino.
       const tool = object.vector?.tool;
-      const relative = !!object.solid || offCenter(object.vector) || tool === 'arc' || isPathTool(tool) || threeDIds.has(object.id);
+      const relative = !!object.solid || !!object.ink || offCenter(object.vector) || tool === 'arc' || isPathTool(tool) || threeDIds.has(object.id);
       const call = relative
         ? `shift([${n((spec.x - from.x) * unit)}, ${n((spec.y - from.y) * unit)}, 0])`
         : `move_to([${n(spec.x * unit)}, ${n(spec.y * unit)}, 0])`;
@@ -2046,7 +2167,28 @@ export function generateManim(project: Project): { script: string; notes: string
   if (project.objects.some((object) => object.plane?.revolutions?.some((solid) => solid.visible))) {
     notes.add('Sólidos de revolución: se exportan como Surface y el disco con ValueTracker + always_redraw; el orden de profundidad entre disco y malla lo decide Manim y puede diferir del editor.');
   }
+  // Duraciones de Ink: constantes agrupadas al inicio del script para ajustarlas en un solo sitio.
+  const durations: string[] = [];
+  const labels = new Map<(typeof events)[number], string>();
+  for (const object of project.objects.filter((o) => o.ink)) {
+    const own = project.clips.filter((c) => c.targetId === object.id).sort((a, b) => a.start - b.start);
+    for (const event of events.filter((e) => e.id === object.id)) {
+      const index = own.findIndex((c) => c.duration === event.time);
+      if (index < 0) continue;
+      const [clip] = own.splice(index, 1);
+      const name = `DUR_${object.id}_${clip.id}`;
+      durations.push(`${name} = ${n(clip.duration)}  # ${clip.type === 'inkGesture' ? inkGestureOf(clip.parameters).gesture : clip.type}`);
+      event.code = event.code.split(`run_time=${n(clip.duration)}`).join(`run_time=${name}`);
+      labels.set(event, name);
+    }
+  }
   events.sort((a, b) => a.start - b.start);
+  if (project.objects.some((object) => object.ink)) {
+    notes.add('Ink: el degradado radial se aproxima con uno lineal; las luces y los estados se simplifican (sin párpados animados, gotitas ni inercia de la punta).');
+    if (project.objects.some((object) => object.ink?.peek.side === 'object') || project.clips.some((c) => c.type === 'inkGesture' && c.parameters.peekSide === 'object')) {
+      notes.add('Ink asomado tras un objeto: Manim no aplica el recorte; ajusta el orden (z_index) si debe quedar oculto.');
+    }
+  }
   if (project.objects.some((object) => object.plane?.plots?.length)) notes.add('Gráficas f(x): Manim no recorta al área del plano; las funciones con dominio restringido o asíntotas pueden requerir ajustar x_range o discontinuities.');
   if (solids.length) notes.add('Sólidos 3D: las aristas visibles y ocultas se calculan para la vista inicial; durante una rotación giran con el sólido sin recalcularse, y el sombreado es el de Manim.');
   if (solids.some((object) => object.solid!.labels.length || object.solid!.angles.length)) {
@@ -2093,7 +2235,7 @@ export function generateManim(project: Project): { script: string; notes: string
     ...backgroundCode(background, w, h),
     ...(scene3d && (initialTilt || initialYaw) ? [`self.set_camera_orientation(phi=${n(initialTilt)} * DEGREES, theta=${n(-90 + initialYaw)} * DEGREES)`, ''] : []),
     ...project.objects.flatMap((object, index) =>
-      [...objectCode(object, project.styles[object.id] ?? {}, w, h, project.styles, ownGuides.get(object.id), threeDIds.has(object.id), project.clips), `${object.id}.set_z_index(${index})`, '']),
+      [...objectCode(object.ink ? { ...object, ...(peekAt(still, object, 0)?.center ?? {}) } : object, project.styles[object.id] ?? {}, w, h, project.styles, ownGuides.get(object.id), threeDIds.has(object.id), project.clips), `${object.id}.set_z_index(${index})`, '']),
   ];
   // Etiquetas de sólidos: siempre de frente. Va antes de fijar al marco para no separar los grupos en la escena.
   for (const object of solids) {
@@ -2118,7 +2260,7 @@ export function generateManim(project: Project): { script: string; notes: string
         event.reveal.length && `"reveal": [${event.reveal.join(', ')}]`].filter(Boolean);
       return `{${entries.join(', ')}}`;
     };
-    body.push('events = [', ...events.map((event) => `    (${n(event.start)}, ${n(event.time)}, ${event.id}, ${event.entrance ? 'True' : 'False'}, lambda: ${event.code}, ${options(event)}),`),
+    body.push('events = [', ...events.map((event) => `    (${n(event.start)}, ${labels.get(event) ?? n(event.time)}, ${event.id}, ${event.entrance ? 'True' : 'False'}, lambda: ${event.code}, ${options(event)}),`),
       ']', `play_timeline(self, [${ids.join(', ')}], events, ${n(length)})`);
   } else {
     if (ids.length) body.push(`self.add(${ids.join(', ')})`);
@@ -2136,6 +2278,8 @@ export function generateManim(project: Project): { script: string; notes: string
       `config.pixel_width = ${w}`, `config.pixel_height = ${h}`,
       `config.frame_width = ${n(FRAME_HEIGHT * w / h)}`, `config.frame_height = ${FRAME_HEIGHT}`,
       `config.background_color = ${quoted(cssColor(background.bgColor) ?? '#141414')}`, '',
+      ...(durations.length ? ['# Duraciones de Ink (s)', ...durations, ''] : []),
+      ...(project.clips.some((clip) => clip.type === 'inkGesture') ? [INK_HELPER] : []),
       ...(svg ? [SVG_HELPER] : []),
       ...(solids.length ? [SOLID_HELPER] : []),
       ...(project.clips.some((clip) => clip.type === 'draw' && !solidSubElementOf(clip) && solids.some((object) => object.id === clip.targetId)) ? [SOLID_CREATE_HELPER] : []),

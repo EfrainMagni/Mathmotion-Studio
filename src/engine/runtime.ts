@@ -2,6 +2,7 @@ import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransfor
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcHasTips, arcPathD, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
+import { inkCenterAt, inkFrame, inkInner } from './inkCharacter';
 import { applySliceSectors, planeSvg, revolutionSlice } from './cartesianPlane';
 import { solidAnglesAt, solidFacePaint, solidPartEntrance, solidPartPulse, solidPartsAt, solidSvg, type SolidPartState } from './solids3d';
 import { tableGeometry } from './mathTable';
@@ -521,7 +522,7 @@ export class SceneRuntime {
     };
     this.nodes.set(o.id, rootNode);
     // Un sólido 3D es una sola pieza: sus caras y aristas se regeneran al girar y no son nodos seleccionables.
-    if (o.kind === 'svg' && !o.solid) {
+    if (o.kind === 'svg' && !o.solid && !o.ink) {
       svg.querySelectorAll('[data-mm-id]').forEach((el) => {
         // Las marcas de una figura plana se redibujan solas y no son nodos seleccionables.
         if (el.closest('[data-shape-marks]')) return;
@@ -659,7 +660,7 @@ export class SceneRuntime {
     const node = this.nodes.get(id);
     if (!node) return null;
     const object = this.project?.objects.find((entry) => entry.id === node.objId);
-    if (!object || object.kind === 'formula' || object.solid) return null;
+    if (!object || object.kind === 'formula' || object.solid || object.ink) return null;
     const svg = this.objs.get(node.objId)?.svg;
     // Arco circular: manejadores de inicio y fin (con Selección y con Selección Directa).
     if (object.vector?.tool === 'arc' && object.vector.arc) {
@@ -757,6 +758,7 @@ export class SceneRuntime {
     const n = this.nodes.get(id);
     if (!n) return null;
     const root = n.isRoot ? this.objs.get(id)!.svg : n.el;
+    if (root.hasAttribute('data-ink-character')) return null;
     const el = root.matches(PAINT_SEL) ? root : root.querySelector(PAINT_SEL);
     if (!el) return null;
     const cs = getComputedStyle(el);
@@ -968,6 +970,8 @@ export class SceneRuntime {
 
   private geomsOf(n: NodeRec): Element[] {
     const base = n.isRoot ? this.objs.get(n.id)!.svg : n.el;
+    // Ink conserva su propia pintura: los efectos de color o trazo no tocan sus ojos ni sus luces.
+    if (base.hasAttribute('data-ink-character')) return [];
     const list = base.matches(PAINT_SEL) ? [base] : Array.from(base.querySelectorAll(PAINT_SEL));
     // Los ángulos y etiquetas 2D conservan su pintura y se animan aparte (`animateSolidParts`).
     return list.filter((e) => !e.closest(NON_RENDERED_SEL) && !e.closest('[data-shape-marks]') && !e.hasAttribute('data-mm-tip') && !e.hasAttribute('data-mm-hit'));
@@ -1229,6 +1233,18 @@ export class SceneRuntime {
    * Rotación 3D animada (`rotate3d`): el SVG del sólido se regenera con los ángulos de ese instante
    * (`solidAnglesAt`, función pura de t), así que la vista previa y la exportación MP4 coinciden.
    */
+  /** Ink se redibuja entero en cada `t` (estados, inercia y recorte son funciones puras del tiempo). */
+  private syncInk(p: Project, t: number) {
+    for (const o of p.objects) {
+      const rec = o.ink && this.objs.get(o.id);
+      if (!rec || !o.ink) continue;
+      const inner = inkInner(o.id, o.ink, inkFrame(p, o, t), o);
+      if (rec.view === inner) continue;
+      rec.svg.innerHTML = inner;
+      rec.view = inner;
+    }
+  }
+
   private syncSolids(p: Project, t: number) {
     p.objects.forEach((o, index) => {
       const rec = this.objs.get(o.id);
@@ -1374,6 +1390,7 @@ export class SceneRuntime {
     if (!p) return;
     this.syncPlaneCameras(p, t);
     this.syncSolids(p, t);
+    this.syncInk(p, t);
 
     // Invalida medidas cuando cambian estilos de pintura o clips de dibujo.
     const key =
@@ -2028,8 +2045,9 @@ export class SceneRuntime {
     const moved = new Map<string, Pt>();
     const movers = new Set(sorted.filter((c) => c.type === 'move').map((c) => c.targetId));
     for (const o of this.project!.objects) {
-      if (!movers.has(o.id) || !this.nodes.has(o.id)) continue;
-      const at = positionAt(this.project!, o, t);
+      if ((!movers.has(o.id) && !o.ink) || !this.nodes.has(o.id)) continue;
+      // Un Ink asomado se coloca en el borde (o tras el objeto) que lo oculta.
+      const at = o.ink ? inkCenterAt(this.project!, o, t) : positionAt(this.project!, o, t);
       const offset = { x: at.x - o.x, y: at.y - o.y };
       moved.set(o.id, offset);
       const s = get(o.id);
@@ -2088,7 +2106,7 @@ export class SceneRuntime {
       if (!group) continue;
       for (const id of group.targetObjectIds) {
         if (revealAt.has(id)) continue;
-        const earlier = sorted.some((k) => k !== c && k.type !== 'move' && k.start < c.start && (
+        const earlier = sorted.some((k) => k !== c && k.type !== 'move' && k.type !== 'inkGesture' && k.start < c.start && (
           k.targetId === id || k.parameters.to === id || (groupTransformOf(k)?.targetObjectIds.includes(id) ?? false)));
         if (!earlier) revealAt.set(id, c.start);
       }
