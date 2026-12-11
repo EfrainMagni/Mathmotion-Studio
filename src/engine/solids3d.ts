@@ -444,8 +444,16 @@ function parseLatexSvg(svgText: string): SolidLatex | null {
 }
 
 /** Compone con MathJax las fórmulas que falten. Devuelve `true` si había alguna pendiente. */
-export async function ensureSolidLatex(solid: SolidGeometry): Promise<boolean> {
-  const todo = solidTexList(solid).filter((tex) => !latexCache.has(tex));
+export function ensureSolidLatex(solid: SolidGeometry): Promise<boolean> {
+  return ensureLatex(solidTexList(solid));
+}
+
+/** Fórmula ya compuesta de la caché compartida: `undefined` = pendiente, `null` = LaTeX inválido. */
+export const latexEntry = (tex: string) => latexCache.get(tex);
+
+/** Compone las fórmulas (ya normalizadas con `cleanTex`) que falten en la caché compartida. */
+export async function ensureLatex(list: readonly string[]): Promise<boolean> {
+  const todo = list.filter((tex) => !latexCache.has(tex));
   if (!todo.length) return false;
   const { texToSvg } = await import('./mathjax');
   await Promise.all(todo.map((tex) => {
@@ -462,7 +470,7 @@ export async function ensureSolidLatex(solid: SolidGeometry): Promise<boolean> {
   return true;
 }
 
-function latexSize(tex: string, size: number): { w: number; h: number } {
+export function latexSize(tex: string, size: number): { w: number; h: number } {
   const entry = latexCache.get(tex);
   if (entry) return { w: entry.w * size * EX_EM, h: entry.h * size * EX_EM };
   return { w: Math.max(1, tex.length) * size * 0.5, h: size };
@@ -876,11 +884,14 @@ export interface SolidPartState { entrance: SolidPartEntrance | null; pulse: Sol
  * Estado en el instante `t` de los ángulos y etiquetas con clip propio: función pura de (clips, t), así que la vista
  * previa y la exportación MP4 coinciden. Manda la primera entrada (Create / FadeIn); `Indicate` va y vuelve.
  */
-export function solidPartsAt(clips: readonly Clip[], objectId: string, t: number): Map<string, SolidPartState> {
+export function solidPartsAt(
+  clips: readonly Clip[], objectId: string, t: number,
+  subOf: (clip: Clip) => { part: string } | null = solidSubElementOf,
+): Map<string, SolidPartState> {
   const parts = new Map<string, SolidPartState>();
   for (const clip of clips) {
     if (clip.targetId !== objectId) continue;
-    const sub = solidSubElementOf(clip);
+    const sub = subOf(clip);
     if (!sub) continue;
     const state = parts.get(sub.part) ?? { entrance: null, pulse: null };
     parts.set(sub.part, state);

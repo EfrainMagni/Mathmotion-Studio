@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Magnet, Minus, Music2, Pause, Play, Plus, RotateCcw, StepBack, StepForward, Trash2, Volume2 } from 'lucide-react';
 import { actions, store, useStore } from '../store';
-import { MOVE_EASINGS, MOVE_LIMIT, moveSpecOf, DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, REVOLUTION_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { MOVE_EASINGS, MOVE_LIMIT, moveSpecOf, DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, REVOLUTION_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, shapeSubElementOf, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
 import { solidSubName } from '../engine/solids3d';
+import { shapeSubName } from '../engine/angles2d';
 import { formatGlyphList } from '../engine/glyphs';
 import { audio, engine } from '../engine';
 
@@ -179,7 +180,7 @@ const FOCUS_LANE = '__focus__';
 /** Pista de un clip: los ángulos y etiquetas de un sólido tienen la suya, hija de la del sólido (`o1|solid-angle:ang1`). */
 const laneOf = (clip: Clip) => (focusSpecOf(clip) ? FOCUS_LANE
   : clip.type === 'move' ? `${clip.targetId}|move`
-  : solidSubElementOf(clip) || clip.type === 'sweepSlice' ? `${clip.targetId}|${clip.parameters.subElementId}` : clip.targetId);
+  : solidSubElementOf(clip) || shapeSubElementOf(clip) || clip.type === 'sweepSlice' ? `${clip.targetId}|${clip.parameters.subElementId}` : clip.targetId);
 
 /** Nombre de una pista; las hijas se muestran como `↳ Ángulo 1`. */
 function laneLabel(id: string, clips: Clip[], objects: Project['objects']): string {
@@ -190,6 +191,8 @@ function laneLabel(id: string, clips: Clip[], objects: Project['objects']): stri
   // Barrido del disco de un sólido de revolución: `↳ Sección rv1`.
   const swept = planeSubElementOf(clips[0]);
   if (swept?.kind === 'rev-slice') return `↳ Sección ${swept.id}`;
+  const shape = shapeSubElementOf(clips[0]);
+  if (shape) return `↳ ${shapeSubName(objects.find((o) => o.id === objectId)?.vector, shape)}`;
   const sub = solidSubElementOf(clips[0]);
   return sub ? `↳ ${solidSubName(objects.find((o) => o.id === objectId)?.solid, sub)}` : id;
 }
@@ -205,6 +208,8 @@ function clipSubject(clip: Clip, objects: Project['objects']): string {
   // «Plano · f(x) = x^2» / «Plano · Punto (2, 2)» / «Plano · Guías (2, 2)» (guías animadas aparte del punto).
   const sub = planeSubElementOf(clip);
   if (sub) return `Plano · ${planeSubLabel(objects.find((o) => o.id === clip.targetId.split('.')[0])?.plane, sub)}`;
+  const shape = shapeSubElementOf(clip);
+  if (shape) return `· ${shapeSubName(objects.find((o) => o.id === clip.targetId)?.vector, shape)}`;
   const part = solidSubElementOf(clip);
   if (part) return `· ${solidSubName(objects.find((o) => o.id === clip.targetId)?.solid, part)}`;
   if (clip.type === 'projectCurve3d') {
@@ -376,7 +381,7 @@ function ClipEditor() {
           Mantener origen
         </label>
       )}
-      {clip.type === 'draw' && !solidSubElementOf(clip) && (
+      {clip.type === 'draw' && !solidSubElementOf(clip) && !shapeSubElementOf(clip) && (
         <label className="flex items-center gap-1" title="lag_ratio de Write (vacío = automático)">
           Lag
           <input type="number" min={0} step={0.05} placeholder="auto" aria-label="lag_ratio" className={`${input} w-14`}
@@ -950,7 +955,7 @@ function Lane({
       <div className="relative border-b border-bezel" style={{ width }}>
         {clips.map((c) => {
           const spotlight = !!focusSpecOf(c);
-          const resizable = spotlight || !!solidSubElementOf(c) || c.type === 'sweepSlice' || c.type === 'move';
+          const resizable = spotlight || !!solidSubElementOf(c) || !!shapeSubElementOf(c) || c.type === 'sweepSlice' || c.type === 'move';
           return (
           <div
             key={c.id}

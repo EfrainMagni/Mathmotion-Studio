@@ -1,8 +1,9 @@
 import { centeredToStage, moveSpecOf, stageToCentered,
-  DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground, solidSubElementOf,
+  DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground, solidSubElementOf, shapeSubElementOf,
   sceneBackgroundGeometry, sceneDuration, sweepSpecOf, type PlaneRevolution, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, rotate3dSpecOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
 } from '../types';
 import { svgWithVertices } from './vertices';
+import { hasMarks, shapeAnnotations, shapeVertices, type ShapeAngleMark } from './angles2d';
 import { cellTex } from './mathTable';
 import { REVOLUTION_RES, dashPattern, expressionToPython, expressionToPython2, expressionToPython3, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, vectorFieldSamples, zAxisOf } from './cartesianPlane';
 import { RIGHT_ANGLE_SIDE, solidAnglesAt, solidAnnotations, solidFaces, solidLatexFailed, solidMesh, solidPolyhedron } from './solids3d';
@@ -51,6 +52,11 @@ function vectorConstructor(object: Obj2D, unit: number) {
     return `Text(${[quoted(vector.text?.trim() ? vector.text : ' '), ...font].join(', ')})`;
   }
   if (isPathTool(vector.tool) || vector.tool === 'arc') return 'VMobject()';
+  // Extremos editados con Selección Directa: se exportan tal cual, relativos al centro de la caja.
+  if (vector.endpoints) {
+    const ends = vector.endpoints.map(({ x, y }) => point((x - object.bw / 2) * unit, (object.bh / 2 - y) * unit));
+    return `Line(${ends.join(', ')})`;
+  }
   const dx = object.bw <= 1 ? 0 : (vector.reverseX ? -w : w) / 2;
   const dy = object.bh <= 1 ? 0 : (vector.reverseY ? h : -h) / 2;
   return `Line(${point(-dx, -dy)}, ${point(dx, dy)})`;
@@ -1146,12 +1152,116 @@ function objectCode(object: SceneObject, style: NodeStyle, width: number, height
   }
   if (opacity !== 1) commands.push(`${name}.fade(${n(1 - opacity)})`);
   // Polígonos, trazados y arcos: geometría relativa al centro de su caja (se escalan y giran sobre ese punto).
-  const pivot = vector?.tool === 'polygon' || path ? ', about_point=ORIGIN' : '';
+  const pivot = vector?.tool === 'polygon' || vector?.endpoints || path ? ', about_point=ORIGIN' : '';
   if (object.scale !== 1) commands.push(`${name}.scale(${n(object.scale)}${pivot})`);
   if (object.rotation) commands.push(`${name}.rotate(${n(-object.rotation)} * DEGREES, axis=OUT${pivot})`);
   commands.push(`${name}.${pivot ? 'shift' : 'move_to'}(${stagePoint(object, width, height)})`);
   if (info) commands.push(...glyphCommands(object, info));
+  if (hasMarks(vector)) {
+    const marks = shapeMarksCode(object, width, height, clips);
+    if (marks.length && opacity !== 1) marks.push(`${name}[1].fade(${n(1 - opacity)})`);
+    commands.push(...marks);
+  }
   return commands;
+}
+
+/** Figuras cuyo centro geométrico (con sus marcas) no es el de la caja: giran y se trasladan respecto de él. */
+const offCenter = (vector: Obj2D['vector']) => !!vector && (vector.tool === 'polygon' || !!vector.endpoints || hasMarks(vector));
+
+/** Posición de cada ángulo y etiqueta dentro de `<id>_notes` / `<id>_labels` y lo que cada parte muestra o resalta. */
+function shapePartLayout(object: Obj2D) {
+  const notes = shapeAnnotations(object.vector!, object.bw, object.bh, object.rotation);
+  const drawn = notes.angles.filter((angle) => angle.sweep >= 1e-4 && angle.radius > 0);
+  const labels = notes.labels.filter((label) => !solidLatexFailed(label.tex));
+  const strokes: { part: string; angle: ShapeAngleMark; extension: boolean }[] = drawn.flatMap((angle) => [
+    ...(angle.extension ? [{ part: `angle:${angle.id}`, angle, extension: true }] : []),
+    { part: `angle:${angle.id}`, angle, extension: false },
+  ]);
+  return { strokes, labels, edges: labels.filter((label) => label.ends) };
+}
+
+/** Marcas de una figura plana: `Angle`, `RightAngle`, `DashedLine` y `MathTex`, en las coordenadas de la figura. */
+function shapeMarksCode(object: Obj2D, width: number, height: number, clips: readonly Clip[]): string[] {
+  const name = object.id;
+  const unit = FRAME_HEIGHT / height;
+  const at = (x: number, y: number) => point((x - object.bw / 2) * unit, (object.bh / 2 - y) * unit);
+  const { strokes, labels, edges } = shapePartLayout(object);
+  if (!strokes.length && !labels.length) return [];
+  const color = (value: string) => quoted(cssColor(value) ?? '#FFFFFF');
+  const shapes = strokes.map(({ angle, extension }) => {
+    const { vertex, start, sweep, radius } = angle;
+    const paint = (w: number) => `.set_stroke(color=${color(angle.color)}, width=${n(w * object.scale)})`;
+    if (extension) {
+      const [a, b] = angle.extension!;
+      return `${angle.dashed ? 'DashedLine' : 'Line'}(${at(a.x, a.y)}, ${at(b.x, b.y)})${paint(Math.max(1, angle.width * 0.8))}`;
+    }
+    const ray = (theta: number) => `Line(${at(vertex.x, vertex.y)}, ${at(vertex.x + 2 * radius * Math.cos(theta), vertex.y + 2 * radius * Math.sin(theta))})`;
+    // En Manim el eje y sube: el barrido antihorario va del rayo final al inicial del editor.
+    const rays = `${ray(start + sweep)}, ${ray(start)}`;
+    const collinear = Math.abs(Math.sin(sweep)) < 1e-3;
+    const code = collinear ? `Arc(radius=${n(radius * unit)}, start_angle=${n(-(start + sweep))}, angle=${n(sweep)}, arc_center=${at(vertex.x, vertex.y)})`
+      : angle.right ? `RightAngle(${rays}, length=${n(radius * RIGHT_ANGLE_SIDE * unit)})`
+        : `Angle(${rays}, radius=${n(radius * unit)})`;
+    return `${code}${paint(angle.width)}`;
+  });
+  shapes.push(...edges.map((label) => {
+    const [a, b] = label.ends!;
+    return `Line(${at(a.x, a.y)}, ${at(b.x, b.y)}).set_stroke(color=${color(label.color)}, width=${n(4 * object.scale)}, opacity=0)`;
+  }));
+  const fontSize = n(object.vector!.marks!.labelSize * unit * 96);
+  // El giro propio de cada fórmula compensa el de la figura: quedan derechas, como en el editor.
+  const upright = object.rotation ? `.rotate(${n(object.rotation)} * DEGREES)` : '';
+  const texts = labels.map((label) => `MathTex(${quoted(label.tex)}, font_size=${fontSize}, color=${color(label.color)}).move_to(${at(label.x, label.y)})${upright}`);
+  const group = (items: string[]) => (items.length ? `VGroup(\n            ${items.join(',\n            ')},\n        )` : 'VGroup()');
+  const lines = [
+    `${name}_notes = ${group(shapes)}`,
+    `${name}_labels = ${group(texts)}`,
+    `${name}_marks = VGroup(${name}_notes, ${name}_labels)`,
+  ];
+  if (object.scale !== 1) lines.push(`${name}_marks.scale(${n(object.scale)}, about_point=ORIGIN)`);
+  if (object.rotation) lines.push(`${name}_marks.rotate(${n(-object.rotation)} * DEGREES, axis=OUT, about_point=ORIGIN)`);
+  lines.push(`${name}_marks.shift(${stagePoint(object, width, height)})`);
+  // Las partes con entrada propia nacen ocultas.
+  const own = new Set(clips.filter((c) => c.targetId === name && (c.type === 'draw' || c.type === 'appear'))
+    .map((c) => shapeSubElementOf(c)?.part));
+  const hidden = [
+    ...strokes.flatMap((s, i) => (own.has(s.part) ? [`${name}_notes[${i}]`] : [])),
+    ...labels.flatMap((label, i) => (own.has(label.part) ? [`${name}_labels[${i}]`] : [])),
+  ];
+  return [...lines, `${name} = VGroup(${name}, ${name}_marks)`, ...(hidden.length ? [`hide_part(${hidden.join(', ')})`] : [])];
+}
+
+/** Animación de un clip de ángulo o etiqueta 2D; `null` si no tiene nada propio que animar. */
+function shapePartAnimation(clip: Clip, object: Obj2D, clips: readonly Clip[]): string | null {
+  const part = shapeSubElementOf(clip)!.part;
+  const { strokes, labels, edges } = shapePartLayout(object);
+  const duration = `run_time=${n(clip.duration)}`;
+  const own = (list: { part: string }[], group: string, offset = 0) =>
+    list.flatMap((item, i) => (item.part === part ? [`${object.id}_${group}[${i + offset}]`] : []));
+  let items: string[];
+  if (clip.type === 'indicate') {
+    const color = quoted(cssColor(String(clip.parameters.color)) ?? '#ffff00');
+    const factor = n(typeof clip.parameters.scale === 'number' ? clip.parameters.scale : 1.3);
+    items = [
+      ...own(labels, 'labels').map((ref) => `Indicate(${ref}, scale_factor=${factor}, color=${color}, ${duration})`),
+      ...own(strokes, 'notes').map((ref) => `Indicate(${ref}, scale_factor=1, color=${color}, ${duration})`),
+      ...own(edges, 'notes', strokes.length).map((ref) => `flash_edge(${ref}, ${color}, ${n(10 * object.scale)}, ${n(clip.duration)})`),
+    ];
+  } else {
+    const first = clips.filter((c) => c.targetId === object.id && c.parameters.subElementId === clip.parameters.subElementId && c.type !== 'indicate')
+      .sort((a, b) => a.start - b.start)[0];
+    if (first !== clip) return null;
+    const draw = clip.type === 'draw';
+    const lines = own(strokes, 'notes').map((ref) => `${draw ? 'Create' : 'FadeIn'}(show_part(${ref}), ${duration})`);
+    const texts = own(labels, 'labels').map((ref) => `${draw ? 'Write' : 'FadeIn'}(show_part(${ref}), ${duration})`);
+    // `Create`: primero el arco y la prolongación, después la fórmula.
+    if (draw && lines.length && texts.length) {
+      const half = (list: string[]) => list.map((item) => item.replace(duration, `run_time=${n(clip.duration / 2)}`)).join(', ');
+      return `Succession(AnimationGroup(${half(lines)}), AnimationGroup(${half(texts)}))`;
+    }
+    items = [...lines, ...texts];
+  }
+  return items.length ? `AnimationGroup(${items.join(', ')})` : null;
 }
 
 /** `Cambiar Color` → `mob.animate(run_time=…).set_fill(...).set_stroke(...)` (cambio permanente). */
@@ -1286,7 +1396,7 @@ function animation(clip: Clip, object: SceneObject, width: number, height: numbe
     case 'rotate': {
       const degrees = params.mode === 'spin' && typeof params.speed === 'number'
         ? params.speed * clip.duration : typeof params.angle === 'number' ? params.angle : 360;
-      const pivot = object.vector?.tool === 'polygon'
+      const pivot = offCenter(object.vector)
         ? `, about_point=${stagePoint(object, width, height)}` : '';
       return `Rotate(${id}, angle=${n(-degrees)} * DEGREES, axis=OUT${pivot}, ${duration})`;
     }
@@ -1613,14 +1723,14 @@ export function generateManim(project: Project): { script: string; notes: string
       const spec = moveSpecOf(clip.parameters);
       const unit = FRAME_HEIGHT / h;
       const from = stageToCentered(project.format, posed(object));
-      const start = [...ends].filter(([key]) => key === object.id || key.startsWith(`${object.id}:solid-`))
+      const start = [...ends].filter(([key]) => key === object.id || key.startsWith(`${object.id}:solid-`) || key.startsWith(`${object.id}:angle2d:`) || key.startsWith(`${object.id}:label2d:`))
         .reduce((max, [, end]) => Math.max(max, end), clip.start);
       if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
       ends.set(object.id, start + clip.duration);
       // Sólidos, polígonos, trazados, arcos y planos 3D se colocan con `shift` (el centro de su geometría no es el de
       // la caja del editor): se desplazan la diferencia. El resto usa `move_to` hacia el destino.
       const tool = object.vector?.tool;
-      const relative = !!object.solid || tool === 'polygon' || tool === 'arc' || isPathTool(tool) || threeDIds.has(object.id);
+      const relative = !!object.solid || offCenter(object.vector) || tool === 'arc' || isPathTool(tool) || threeDIds.has(object.id);
       const call = relative
         ? `shift([${n((spec.x - from.x) * unit)}, ${n((spec.y - from.y) * unit)}, 0])`
         : `move_to([${n(spec.x * unit)}, ${n(spec.y * unit)}, 0])`;
@@ -1677,6 +1787,21 @@ export function generateManim(project: Project): { script: string; notes: string
       if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
       ends.set(target, start + clip.duration);
       events.push({ start, time: clip.duration, id: target, code: `TransformFromCopy(${object.id}_${plot.id}, ${target}, run_time=${n(clip.duration)}, rate_func=smooth)`, entrance: false, overlay: false, reveal: [target] });
+      continue;
+    }
+    if (shapeSubElementOf(clip)) {
+      const code = hasMarks(object.vector) ? shapePartAnimation(clip, object, project.clips) : null;
+      if (!code) {
+        notes.add('Se omitieron clips de ángulos o etiquetas 2D que ya no existen o no tienen nada propio que animar.');
+        continue;
+      }
+      // Van después de la entrada de la figura y de lo que ya la esté moviendo; entre sí pueden ir en paralelo.
+      const key = `${object.id}:${clip.parameters.subElementId}`;
+      const entrance = project.clips.filter((c) => c.targetId === object.id && !shapeSubElementOf(c) && isEntrance(c)).sort((a, b) => a.start - b.start)[0];
+      const start = Math.max(clip.start, ends.get(key) ?? 0, ends.get(object.id) ?? 0, entrance ? entrance.start + entrance.duration : 0);
+      if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+      ends.set(key, start + clip.duration);
+      events.push({ start, time: clip.duration, id: object.id, code, entrance: false, overlay: false, reveal: [] });
       continue;
     }
     if (object.solid && solidSubElementOf(clip)) {
@@ -1830,7 +1955,10 @@ export function generateManim(project: Project): { script: string; notes: string
       const start = Math.max(clip.start, ends.get(built.key) ?? 0);
       if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
       ends.set(built.key, start + clip.duration);
-      events.push({ start, time: clip.duration, id: object.id, code: built.code, entrance: false, overlay: built.overlay, keep: built.keep, reveal: built.reveal });
+      // «Cambiar Color» pinta solo la figura (`[0]`): sus ángulos y etiquetas conservan sus colores.
+      const code = clip.type === 'colorChange' && hasMarks(object.vector)
+        ? built.code.replace(new RegExp(`\\b${object.id}\\b(?!\\[)`, 'g'), `${object.id}[0]`) : built.code;
+      events.push({ start, time: clip.duration, id: object.id, code, entrance: false, overlay: built.overlay, keep: built.keep, reveal: built.reveal });
       continue;
     }
     let target = object.id;
@@ -1893,6 +2021,14 @@ export function generateManim(project: Project): { script: string; notes: string
   if (solids.some((object) => object.solid!.labels.length || object.solid!.angles.length)) {
     notes.add('Ángulos y etiquetas 3D: requieren LaTeX para MathTex; la separación de cada etiqueta se calcula para la vista inicial.');
     if (solids.some((object) => solidAnnotations(object.solid!).labels.some((label) => solidLatexFailed(label.tex)))) notes.add('Se omitieron etiquetas de sólidos con LaTeX no válido.');
+  }
+  if (project.objects.some((object) => hasMarks(object.vector))) {
+    notes.add('Ángulos y etiquetas 2D: requieren LaTeX para MathTex.');
+    if (project.objects.some((object) => hasMarks(object.vector) && shapeAnnotations(object.vector!, object.bw, object.bh).labels.some((label) => solidLatexFailed(label.tex)))) notes.add('Se omitieron etiquetas 2D con LaTeX no válido.');
+    if (project.objects.some((object) => hasMarks(object.vector) && shapeVertices(object.vector!, object.bw, object.bh).length > 2
+      && shapeAnnotations(object.vector!, object.bw, object.bh).angles.some((angle) => angle.concave && angle.extension))) {
+      notes.add('Ángulo exterior en un vértice cóncavo: se exporta el valor absoluto |180° − interior|.');
+    }
   }
   if (threeDIds.size > 0) {
     notes.add('Modo 3D: el plano se exporta como ThreeDAxes (con un NumberPlane como suelo) en una ThreeDScene; Manim usa su propia perspectiva y no recorta las superficies a [zMin, zMax].');
@@ -1972,7 +2108,8 @@ export function generateManim(project: Project): { script: string; notes: string
       ...(svg ? [SVG_HELPER] : []),
       ...(solids.length ? [SOLID_HELPER] : []),
       ...(project.clips.some((clip) => clip.type === 'draw' && !solidSubElementOf(clip) && solids.some((object) => object.id === clip.targetId)) ? [SOLID_CREATE_HELPER] : []),
-      ...(project.clips.some((clip) => solidSubElementOf(clip) && solids.some((object) => object.id === clip.targetId)) ? [SOLID_PART_HELPER] : []),
+      ...(project.clips.some((clip) => (solidSubElementOf(clip) && solids.some((object) => object.id === clip.targetId))
+        || (shapeSubElementOf(clip) && project.objects.some((object) => object.id === clip.targetId && hasMarks(object.vector)))) ? [SOLID_PART_HELPER] : []),
       ...(project.clips.some((clip) => clip.type === 'rotate3d' && solids.some((object) => object.id === clip.targetId)) ? [SOLID_ROTATE_HELPER] : []),
       ...(events.length ? [TIMELINE_HELPER] : []), ...(spotlight ? [FOCUS_HELPER] : []),
       `class EscenaMathMotion(${scene3d ? 'ThreeDScene' : 'Scene'}):`,
