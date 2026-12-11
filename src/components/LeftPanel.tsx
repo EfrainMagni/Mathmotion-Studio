@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  ChartPie,
   FileUp,
   Layers,
   Loader2,
@@ -588,6 +589,7 @@ const DRAW_TOOLS = [
   { id: 'rectangle', label: VECTOR_LABEL.rectangle, shortcut: 'R', icon: Square },
   { id: 'ellipse', label: VECTOR_LABEL.ellipse, shortcut: 'E', icon: Circle },
   { id: 'polygon', label: VECTOR_LABEL.polygon, shortcut: 'Y', icon: Pentagon },
+  { id: 'arc', label: VECTOR_LABEL.arc, shortcut: 'C', icon: ChartPie },
   { id: 'line', label: VECTOR_LABEL.line, shortcut: '\\', icon: Slash },
   { id: 'pen', label: VECTOR_LABEL.pen, shortcut: 'P', icon: PenTool },
   { id: 'text', label: VECTOR_LABEL.text, shortcut: 'T', icon: Type },
@@ -598,7 +600,7 @@ type ToolGroupId = 'shapes' | 'strokes';
 
 /** Familias de herramientas agrupadas en un solo botón (triángulo inferior derecho estilo Illustrator). */
 const TOOL_GROUPS: { id: ToolGroupId; label: string; tools: readonly DrawTool[] }[] = [
-  { id: 'shapes', label: 'Formas', tools: ['rectangle', 'ellipse', 'polygon'] },
+  { id: 'shapes', label: 'Formas', tools: ['rectangle', 'ellipse', 'polygon', 'arc'] },
   { id: 'strokes', label: 'Trazos', tools: ['line', 'pen'] },
 ];
 const toolOf = (id: DrawTool) => DRAW_TOOLS.find((tool) => tool.id === id) ?? DRAW_TOOLS[0];
@@ -748,7 +750,7 @@ export function LeftPanel({ visible }: { visible: boolean }) {
         }
         return;
       }
-      // Las herramientas de dibujo (R, E, Y, \, P, T) funcionan aunque el panel izquierdo esté oculto, como V, A y G.
+      // Las herramientas de dibujo (R, E, Y, C, \, P, T) funcionan aunque el panel izquierdo esté oculto, como V, A y G.
       if (disabled) return;
       const tool = DRAW_TOOLS.find(({ shortcut }) => shortcut === event.key.toUpperCase());
       if (!tool || tool.id === 'select' || tool.id === 'direct') return;

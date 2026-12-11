@@ -2,7 +2,7 @@ import { VECTOR_STROKE_WIDTH, arcCircle, nodesBounds, pathLayout, regularPolygon
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { type Placement, placementOf,
   SCENE_GRID_LINE_WIDTH, STAGE_SIZES, resolveSceneBackground, sceneBackgroundGeometry, sceneBackgroundTile,
-  ARC_LIMITS, DEFAULT_ARC, type Box, type SceneBackground, type Obj2D, type PathNode, type VectorGeometry, type Vertex } from '../types';
+  ARC_LIMITS, DEFAULT_ARC, DEFAULT_ARC_RADIUS, type Box, type SceneBackground, type Obj2D, type PathNode, type VectorGeometry, type Vertex } from '../types';
 import { MIN_SCALED_SIZE, actions, isScalable, selectedObjectIds, store, useStore } from '../store';
 import { audio, engine } from '../engine';
 import { SceneRuntime } from '../engine/runtime';
@@ -229,10 +229,10 @@ function sketchBounds({ start, end, vector, constrain, polygonSides, centered }:
   const dy = end.y - start.y;
   if (vector.tool === 'arc') {
     // Arco circular: caja cuadrada encuadrada en el arrastre, o centrada en el punto inicial con Alt.
-    // Un clic sin arrastre crea un arco de 200 px centrado en el clic.
+    // Un clic sin arrastre crea el arco con el radio por defecto, centrado en el clic.
     const side = centered ? 2 * Math.hypot(dx, dy) : Math.max(Math.abs(dx), Math.abs(dy));
     const click = side < 3;
-    const size = click ? 200 : side;
+    const size = click ? 2 * DEFAULT_ARC_RADIUS : side;
     const x = click || centered ? start.x - size / 2 : start.x - (dx < 0 ? size : 0);
     const y = click || centered ? start.y - size / 2 : start.y - (dy < 0 ? size : 0);
     return { x, y, bw: size, bh: size, vector };
@@ -301,7 +301,9 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
   const vectorTool = useStore((s) => s.ui.vectorTool);
   const direct = useStore((s) => s.ui.pointerTool === 'direct');
   const anchorsEnabled = useStore((s) => !!s.ui.selection && !s.ui.multiSelection.length && !s.ui.vectorTool && !s.ui.termEdit &&
-    !s.ui.playing && s.ui.recording.phase === 'idle' && s.ui.pointerTool === 'direct');
+    !s.ui.playing && s.ui.recording.phase === 'idle' && (s.ui.pointerTool === 'direct'
+    // Arco / sector: sus extremos también se arrastran con Selección (V).
+    || (s.ui.pointerTool === 'select' && s.project.objects.find((o) => o.id === s.ui.selection)?.vector?.tool === 'arc')));
   const anchorProject = useStore((s) => anchorsEnabled ? s.project : null);
   const treeVersion = useStore((s) => anchorsEnabled ? s.ui.treeVersion : 0);
   const time = useStore((s) => anchorsEnabled ? s.ui.time : 0);
@@ -589,10 +591,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       const vector: VectorGeometry = { tool: ui.vectorTool };
       if (vector.tool === 'text') vector.text = ui.vectorText;
       if (vector.tool === 'arrow') vector.tip = 'triangle';
-      if (vector.tool === 'arc') {
-        vector.arc = { ...DEFAULT_ARC };
-        vector.endTip = 'right';
-      }
+      if (vector.tool === 'arc') vector.arc = { ...DEFAULT_ARC };
       draft.current = { start, end: start, vector, constrain: e.shiftKey, polygonSides: ui.polygonSides, centered: e.altKey };
       setSketch(draft.current);
       return;
@@ -965,10 +964,10 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     if (!Number.isFinite(angle)) return;
     const delta = wrap180(angle - drag.last);
     drag.last = angle;
-    const clampSweep = (v: number) => Math.max(ARC_LIMITS.sweep.min, Math.min(ARC_LIMITS.sweep.max, v));
+    const clampSweep = (v: number) => Math.max(ARC_LIMITS.sweepAngle.min, Math.min(ARC_LIMITS.sweepAngle.max, v));
     const norm = (v: number) => ((v % 360) + 360) % 360;
     let startAngle = arc.startAngle;
-    let sweep = arc.sweep;
+    let sweep = arc.sweepAngle;
     if (drag.end) {
       sweep = clampSweep(sweep + delta);
       if (event.shiftKey) sweep = clampSweep(Math.round((startAngle + sweep) / 15) * 15 - startAngle);
@@ -981,8 +980,8 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     }
     startAngle = Math.round(norm(startAngle) * 100) / 100;
     sweep = Math.round(sweep * 100) / 100;
-    if (startAngle === arc.startAngle && sweep === arc.sweep) return;
-    actions.editVector(object, { arc: { startAngle, sweep } }, group);
+    if (startAngle === arc.startAngle && sweep === arc.sweepAngle) return;
+    actions.editVector(object, { arc: { ...arc, startAngle, sweepAngle: sweep } }, group);
   }
 
   /** Mueve un nodo (con sus manejadores) o un manejador; en nodos suaves el manejador opuesto se mantiene colineal. */
@@ -1235,10 +1234,15 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
                   style={{ left: h.at.x - anchorSize * 0.4, top: h.at.y - anchorSize * 0.4, width: anchorSize * 0.8, height: anchorSize * 0.8 }} />
               ))}
               {anchorsEnabled && anchors.map((vertex, index) => (
-                <span key={index} data-vertex-index={index} title={selectedTool === 'arc' ? (index === 0 ? 'Inicio del arco · arrastra para cambiar el ángulo inicial (Mayús: 15°)' : 'Fin del arco · arrastra para cambiar el barrido (Mayús: 15°)') : selectedTool === 'pen' || selectedTool === 'curve' ? `Nodo ${index + 1} · doble clic: ángulo ↔ curva` : `Vértice ${index + 1}`}
+                <span key={index} data-vertex-index={index} title={selectedTool === 'arc' ? (index === 0 ? 'Inicio del arco · arrastra para cambiar el ángulo inicial (Mayús: 15°)' : 'Fin del arco · arrastra para cambiar la apertura (Mayús: 15°)') : selectedTool === 'pen' || selectedTool === 'curve' ? `Nodo ${index + 1} · doble clic: ángulo ↔ curva` : `Vértice ${index + 1}`}
                   className={`pointer-events-auto absolute cursor-move border border-accent ${activeAnchor === index ? 'bg-accent' : 'bg-white'}`}
                   style={{ left: vertex.x - anchorSize / 2, top: vertex.y - anchorSize / 2,
-                    width: anchorSize, height: anchorSize, borderWidth: anchorSize / 8 }} />
+                    width: anchorSize, height: anchorSize, borderWidth: anchorSize / 8,
+                    // Los extremos del arco son redondos y quedan por encima de los tiradores de escala.
+                    ...(selectedTool === 'arc' ? {
+                      zIndex: 30, borderRadius: '50%', background: '#FFD200', borderColor: '#141414',
+                      left: vertex.x - anchorSize * 0.75, top: vertex.y - anchorSize * 0.75, width: anchorSize * 1.5, height: anchorSize * 1.5,
+                    } : null) }} />
               ))}
               {canSpin && box && (() => {
                 const size = 20 / (k * viewportScale);

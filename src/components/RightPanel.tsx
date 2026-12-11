@@ -4,7 +4,7 @@ import { GROUP_STAGGER_MAX, MIN_SCALED_SIZE, actions, booleanOperands, defaultCl
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
 import { activeMoveClip, placementOf, stageToCentered,
   PROJECTION_PLANES, SHIFT3D_LIMIT, type ProjectionPlaneId,
-  ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
+  ARC_FILL_OPACITY, ARC_LIMITS, ARC_MODES, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type PlaneRevolution, REVOLUTION_LIMITS, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
   SOLID_BASE_SIDES, SOLID_LIMITS, SOLID_TYPES, rotate3dSpecOf, type SolidAngle3D, type ShapeAngle2D, type ShapeMarks, type SolidGeometry, type SolidType,
@@ -18,7 +18,7 @@ import { engine } from '../engine';
 import { directedGlyphClips, directedTargets, entranceScope, formatGlyphList, parseGlyphList } from '../engine/glyphs';
 import { FONT_GROUPS, preloadFont } from '../engine/fonts';
 import { CURVE3D_EXAMPLES, VECTOR_FIELD_PRESETS, resolveSurface, compileExpression, compileExpression2, compileExpression3, compileParametric, newCurve3d, newPlot, newPoint, newRevolution, newSurface, revolutionRadius, newVectorField, vectorFieldGrid } from '../engine/cartesianPlane';
-import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
+import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LINE_TIPS, gradientCss, arcCircle, arcInnerRadius, isLinearVector, lineTips, makeGradient, newStopId } from '../engine/vector';
 import { TABLE_PRESETS, compileTableFormula, firstDataRow, looksLikeLatex, resizeTable, tableFromText } from '../engine/mathTable';
 import { Field, NumberInput, btn, btnPrimary, input } from './ui';
 import {
@@ -275,45 +275,58 @@ function LineTipFields({ object }: { object: Obj2D }) {
   );
 }
 
-const ARC_PRESETS = [
-  { label: '90°', sweep: -90 }, { label: '180°', sweep: -180 }, { label: '270°', sweep: -270 }, { label: '360°', sweep: -360 },
-] as const;
+const ARC_PRESETS = [30, 45, 60, 90, 120, 180, 270] as const;
 
-/** Arco circular / flecha curva: ángulo inicial y barrido (también editables arrastrando sus extremos en el lienzo). */
+/** Arco / sector / segmento circular: modo, radios y ángulos (los ángulos también se arrastran en el lienzo). */
 function ArcFields({ object }: { object: Obj2D }) {
   const arc = object.vector?.arc ?? DEFAULT_ARC;
+  const radius = Math.round(arcCircle(object.bw, object.bh).r * 100) / 100;
   const group = useRef<symbol>(Symbol('arc'));
   const restart = () => { group.current = Symbol('arc'); };
-  const set = (patch: Partial<typeof arc>, grouped = false) => {
-    const startAngle = Math.min(ARC_LIMITS.startAngle.max, Math.max(ARC_LIMITS.startAngle.min, patch.startAngle ?? arc.startAngle));
-    const sweep = Math.min(ARC_LIMITS.sweep.max, Math.max(ARC_LIMITS.sweep.min, patch.sweep ?? arc.sweep));
-    if (startAngle === arc.startAngle && sweep === arc.sweep) return;
-    actions.editVector(object, { arc: { startAngle, sweep } }, grouped ? group.current : undefined);
+  const set = (patch: Partial<typeof arc>, step?: symbol) => {
+    const next = { ...arc, ...patch };
+    if ((Object.keys(patch) as (keyof typeof arc)[]).every((key) => next[key] === arc[key])) return;
+    actions.editVector(object, { arc: next }, step);
   };
-  const row = (key: 'startAngle' | 'sweep', label: string) => (
-    <div className="flex flex-col gap-0.5">
-      <Field label={label}>
-        <NumberInput className={`${input} w-16`} value={arc[key]} min={ARC_LIMITS[key].min} max={ARC_LIMITS[key].max} step={1}
-          ariaLabel={`${label} (grados)`} onChange={(value) => set({ [key]: value } as Partial<typeof arc>)} />
-      </Field>
-      <input type="range" className="w-full accent-accent" aria-label={label} min={ARC_LIMITS[key].min} max={ARC_LIMITS[key].max} step={1}
-        value={arc[key]} onPointerDown={restart} onKeyDown={restart} onChange={(e) => set({ [key]: Number(e.target.value) } as Partial<typeof arc>, true)} />
-    </div>
-  );
+  const row = (label: string, unit: string, value: number, min: number, max: number, onValue: (value: number, step?: symbol) => void) => {
+    const clamp = (v: number) => Math.min(max, Math.max(min, v));
+    return (
+      <div className="flex flex-col gap-0.5">
+        <Field label={`${label} (${unit})`}>
+          <NumberInput className={`${input} w-16`} value={value} min={min} max={max} step={1} ariaLabel={`${label} (${unit})`}
+            onChange={(v) => onValue(clamp(v))} />
+        </Field>
+        <input type="range" className="w-full accent-accent" aria-label={label} min={min} max={max} step={1} value={clamp(value)}
+          onPointerDown={restart} onKeyDown={restart} onChange={(e) => onValue(clamp(Number(e.target.value)), group.current)} />
+      </div>
+    );
+  };
   return (
     <div className={BLOCK}>
-      <div className={BLOCK_HEAD}><span>Arco circular</span></div>
-      {row('startAngle', 'Ángulo inicial (°)')}
-      {row('sweep', 'Barrido (°)')}
-      <div className="grid grid-cols-5 gap-1" role="group" aria-label="Barridos rápidos">
-        {ARC_PRESETS.map(({ label, sweep }) => (
-          <button key={label} type="button" className={`${btn} justify-center px-0 text-[10px] ${Math.abs(arc.sweep) === -sweep ? 'border-accent text-accent-light' : ''}`}
-            title={`Barrido de ${label} en el sentido actual`} onClick={() => set({ sweep: arc.sweep > 0 ? -sweep : sweep })}>
+      <div className={BLOCK_HEAD}><span>Arco / Sector circular</span></div>
+      <div className="grid grid-cols-1 gap-1" role="group" aria-label="Modo de dibujo">
+        {ARC_MODES.map(({ id, label }) => (
+          <button key={id} type="button" aria-pressed={arc.arcMode === id}
+            className={`${btn} justify-center text-[11px] ${arc.arcMode === id ? 'border-accent text-accent-light' : ''}`}
+            onClick={() => set({ arcMode: id })}>
             {label}
           </button>
         ))}
+      </div>
+      {row('Radio', 'px', radius, ARC_LIMITS.radius.min, ARC_LIMITS.radius.max, (v, step) => actions.setArcRadius(object, v, step))}
+      {arc.arcMode === 'sector' && row('Radio interior', 'px', Math.round(arcInnerRadius(arc, radius) * 100) / 100, 0,
+        Math.max(0, Math.floor(radius - 1)), (innerRadius, step) => set({ innerRadius }, step))}
+      {row('Ángulo inicial', '°', arc.startAngle, ARC_LIMITS.startAngle.min, ARC_LIMITS.startAngle.max, (startAngle, step) => set({ startAngle }, step))}
+      {row('Apertura / Barrido', '°', arc.sweepAngle, ARC_LIMITS.sweepAngle.min, ARC_LIMITS.sweepAngle.max, (sweepAngle, step) => set({ sweepAngle }, step))}
+      <div className="grid grid-cols-4 gap-1" role="group" aria-label="Aperturas rápidas">
+        {ARC_PRESETS.map((degrees) => (
+          <button key={degrees} type="button" className={`${btn} justify-center px-0 text-[10px] ${Math.abs(arc.sweepAngle) === degrees ? 'border-accent text-accent-light' : ''}`}
+            title={`Apertura de ${degrees}° en el sentido actual`} onClick={() => set({ sweepAngle: arc.sweepAngle < 0 ? -degrees : degrees })}>
+            {degrees}°
+          </button>
+        ))}
         <button type="button" className={`${btn} justify-center px-0 text-[10px]`} title="Invertir sentido (horario ↔ antihorario)"
-          aria-label="Invertir sentido del arco" onClick={() => set({ sweep: -arc.sweep })}>⇄</button>
+          aria-label="Invertir sentido del arco" onClick={() => set({ sweepAngle: -arc.sweepAngle })}>⇄</button>
       </div>
       <p className="text-[10px] text-slate-500">Positivo = antihorario · negativo = horario. Arrastra los extremos en el lienzo.</p>
     </div>
@@ -773,7 +786,8 @@ function Inspector() {
 
       {!obj.plane && !obj.tableData && !obj.solid && paint && (
         <Section title="Relleno">
-          <PaintBlocks part="fill" selection={selection} style={style} fill={fill} stroke={stroke} strokeWidth={strokeWidth} linear={linear} />
+          <PaintBlocks part="fill" selection={selection}
+            style={info.isRoot && obj.vector?.tool === 'arc' ? { ...style, fillOpacity: style.fillOpacity ?? ARC_FILL_OPACITY } : style} fill={fill} stroke={stroke} strokeWidth={strokeWidth} linear={linear} />
         </Section>
       )}
       {!obj.plane && !obj.tableData && !obj.solid && paint && (

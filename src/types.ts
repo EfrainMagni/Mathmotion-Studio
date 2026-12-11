@@ -785,7 +785,7 @@ export interface VectorGeometry {
   nodes?: PathNode[];
   /** Solo `pen`/`curve`: trazado cerrado (admite relleno y degradado de relleno). */
   closed?: boolean;
-  /** Solo `arc`: arco circular inscrito en la caja. Ángulos en grados (0° = derecha, positivo = antihorario). */
+  /** Solo `arc`: arco, sector o segmento circular inscrito en la caja. */
   arc?: ArcGeometry;
   /** Ángulos y etiquetas LaTeX de rectángulos, polígonos y líneas (`angles2d.ts`). */
   marks?: ShapeMarks;
@@ -825,15 +825,42 @@ export interface ShapeMarks {
   labelColor: string;
 }
 
+/** `arc`: solo la curva · `sector`: rebanada hasta el centro · `chord`: segmento cerrado por su cuerda. */
+export type ArcMode = 'arc' | 'sector' | 'chord';
+export const ARC_MODES: readonly { id: ArcMode; label: string }[] = [
+  { id: 'arc', label: 'Arco abierto' }, { id: 'sector', label: 'Sector (pedazo de círculo)' }, { id: 'chord', label: 'Segmento (cuerda)' },
+];
+
+/** El radio exterior no se guarda aparte: es la mitad de la caja del objeto, centrada en su posición. */
 export interface ArcGeometry {
-  /** Ángulo inicial (0–360). */
+  /** Ángulo inicial (0–360°), antihorario desde el eje +X. */
   startAngle: number;
-  /** Barrido con signo (−360 a +360): positivo antihorario, negativo horario. */
-  sweep: number;
+  /** Apertura con signo (−360 a +360°): positiva antihoraria, negativa horaria. */
+  sweepAngle: number;
+  arcMode: ArcMode;
+  /** Radio interior (px locales). Solo en `sector`: si es > 0 se dibuja un sector anular. */
+  innerRadius: number;
 }
-/** Arco por defecto: 270° de rotación horaria desde 135° (abierto a la izquierda). */
-export const DEFAULT_ARC: ArcGeometry = { startAngle: 135, sweep: -270 };
-export const ARC_LIMITS = { startAngle: { min: 0, max: 360 }, sweep: { min: -360, max: 360 } } as const;
+export const DEFAULT_ARC: ArcGeometry = { startAngle: 0, sweepAngle: 90, arcMode: 'sector', innerRadius: 0 };
+export const DEFAULT_ARC_RADIUS = 120;
+export const ARC_LIMITS = {
+  startAngle: { min: 0, max: 360 }, sweepAngle: { min: -360, max: 360 }, radius: { min: 1, max: 2000 },
+} as const;
+/** A partir de esta apertura (en valor absoluto) se dibuja la vuelta completa como dos arcos de 180°. */
+export const ARC_FULL_SWEEP = 359.99;
+/** Opacidad de relleno con la que nacen los sectores y segmentos. */
+export const ARC_FILL_OPACITY = 0.35;
+
+/**
+ * Arcos guardados antes de `arcMode` (`{ startAngle, sweep }`): su ángulo inicial se medía en sentido horario y
+ * llevaban punta de flecha al final aunque no se indicara. Se convierten sin cambiar su aspecto.
+ */
+export function migrateArcVector<V extends { arc?: unknown; endTip?: VectorGeometry['endTip'] }>(vector: V): V {
+  const old = vector.arc as { startAngle: number; sweep?: number; sweepAngle?: number } | undefined;
+  if (!old || old.sweepAngle !== undefined) return vector;
+  const arc: ArcGeometry = { startAngle: (360 - old.startAngle) % 360, sweepAngle: old.sweep ?? 0, arcMode: 'arc', innerRadius: 0 };
+  return { ...vector, arc, endTip: vector.endTip ?? 'right' };
+}
 
 export type PlaneArrowTips = 'both' | 'positive' | 'none';
 

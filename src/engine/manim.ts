@@ -1,4 +1,4 @@
-import { centeredToStage, moveSpecOf, stageToCentered,
+import { ARC_FILL_OPACITY, centeredToStage, moveSpecOf, stageToCentered,
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground, solidSubElementOf, shapeSubElementOf,
   sceneBackgroundGeometry, sceneDuration, sweepSpecOf, type PlaneRevolution, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, rotate3dSpecOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
 } from '../types';
@@ -8,7 +8,7 @@ import { cellTex } from './mathTable';
 import { REVOLUTION_RES, dashPattern, expressionToPython, expressionToPython2, expressionToPython3, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, vectorFieldSamples, zAxisOf } from './cartesianPlane';
 import { RIGHT_ANGLE_SIDE, solidAnglesAt, solidAnnotations, solidFaces, solidLatexFailed, solidMesh, solidPolyhedron } from './solids3d';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
-import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
+import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, arcCircle, arcHasTips, arcInnerRadius, arcSweep, isLinearVector, pathBody } from './vector';
 
 const n = (value: number) => Number(value.toFixed(7)).toString();
 const quoted = (value: string) => JSON.stringify(value);
@@ -32,6 +32,21 @@ function cssColor(value: string | undefined) {
   return undefined;
 }
 
+/** `Arc`, `Sector` o `AnnularSector` con centro en el origen (Manim también mide los ángulos en sentido antihorario). */
+function arcConstructor(object: Obj2D, unit: number) {
+  const arc = object.vector!.arc!;
+  const radius = arcCircle(object.bw, object.bh).r;
+  const inner = arcInnerRadius(arc, radius);
+  const sweep = arcSweep(arc.sweepAngle);
+  if (!sweep) return 'VMobject()';
+  const angles = `start_angle=${n(arc.startAngle)} * DEGREES, angle=${n(sweep)} * DEGREES`;
+  const radii = `inner_radius=${n(inner * unit)}, outer_radius=${n(radius * unit)}`;
+  // Vuelta completa: `Sector` dejaría un radio dibujado en la unión.
+  if (Math.abs(sweep) === 360 && arc.arcMode !== 'arc') return inner > 0 ? `Annulus(${radii})` : `Circle(radius=${n(radius * unit)})`;
+  if (arc.arcMode !== 'sector') return `Arc(radius=${n(radius * unit)}, ${angles})`;
+  return inner > 0 ? `AnnularSector(${radii}, ${angles})` : `Sector(radius=${n(radius * unit)}, ${angles})`;
+}
+
 function vectorConstructor(object: Obj2D, unit: number) {
   const vector = object.vector!;
   const w = object.bw * unit;
@@ -51,7 +66,8 @@ function vectorConstructor(object: Obj2D, unit: number) {
       style.italic ? 'slant=ITALIC' : null].filter(Boolean) : [];
     return `Text(${[quoted(vector.text?.trim() ? vector.text : ' '), ...font].join(', ')})`;
   }
-  if (isPathTool(vector.tool) || vector.tool === 'arc') return 'VMobject()';
+  if (isPathTool(vector.tool) || arcHasTips(vector)) return 'VMobject()';
+  if (vector.tool === 'arc') return arcConstructor(object, unit);
   // Extremos editados con Selección Directa: se exportan tal cual, relativos al centro de la caja.
   if (vector.endpoints) {
     const ends = vector.endpoints.map(({ x, y }) => point((x - object.bw / 2) * unit, (object.bh / 2 - y) * unit));
@@ -1093,9 +1109,17 @@ function objectCode(object: SceneObject, style: NodeStyle, width: number, height
   const vector = object.vector;
   /** Líneas, flechas, arcos y trazados abiertos: su pintura principal es el trazo. */
   const strokeOnly = isLinearVector(vector);
-  const path = vector && (isPathTool(vector.tool) || vector.tool === 'arc')
+  const path = vector && (isPathTool(vector.tool) || arcHasTips(vector))
     ? pathCode(object, unit, style.strokeWidth ?? VECTOR_STROKE_WIDTH) : null;
   if (path?.points) commands.push(`${name}.set_points(${path.points})`);
+  const arc = vector?.tool === 'arc' ? vector.arc : undefined;
+  /** Sector o segmento: relleno translúcido y contorno, como en el editor. */
+  const filledArc = !!arc && !strokeOnly;
+  // Segmento: la cuerda une el final del arco con su inicio.
+  if (arc?.arcMode === 'chord' && arcSweep(arc.sweepAngle) && Math.abs(arcSweep(arc.sweepAngle)) < 360) {
+    commands.push(`${name}.add_line_to(${name}.get_start())`);
+  }
+  const fillAlpha = filledArc ? style.fillOpacity ?? ARC_FILL_OPACITY : 1;
   if (vector?.tool === 'text' || !vector) {
     commands.push(`if ${name}.width > 0: ${name}.scale_to_fit_width(${n(object.bw * unit)})`);
     if (vector?.tool === 'text') commands.push(`if ${name}.height > 0: ${name}.stretch_to_fit_height(${n(object.bh * unit)})`);
@@ -1104,15 +1128,15 @@ function objectCode(object: SceneObject, style: NodeStyle, width: number, height
   const defaultFormulaColor = object.kind === 'formula'
     ? object.markup.match(/style="[^"]*\bcolor:(#[\da-f]{6})/i)?.[1] : undefined;
   const fill = strokeOnly ? undefined : cssColor(style.fill) ?? (vector ? VECTOR_FILL : defaultFormulaColor);
-  const stroke = cssColor(style.stroke) ?? (strokeOnly ? VECTOR_STROKE : undefined);
+  const stroke = cssColor(style.stroke) ?? (strokeOnly || filledArc ? VECTOR_STROKE : undefined);
   // Arcos y trazados abiertos no tienen relleno (las líneas y flechas de Manim tampoco lo muestran).
-  const hiddenFill = !!path && strokeOnly ? true : style.fill === 'none' || style.fill === 'transparent';
+  const hiddenFill = (!!path || !!arc) && strokeOnly ? true : style.fill === 'none' || style.fill === 'transparent';
   const hiddenStroke = style.stroke === 'none' || style.stroke === 'transparent';
   const opacity = style.opacity ?? 1;
   if (fill || hiddenFill) {
-    commands.push(`${name}.set_fill(${fill ? `color=${quoted(fill)}, ` : ''}opacity=${hiddenFill ? 0 : 1})`);
+    commands.push(`${name}.set_fill(${fill ? `color=${quoted(fill)}, ` : ''}opacity=${hiddenFill ? 0 : n(fillAlpha)})`);
   }
-  const strokeWidth = style.strokeWidth ?? (strokeOnly ? VECTOR_STROKE_WIDTH : vector ? 0 : undefined);
+  const strokeWidth = style.strokeWidth ?? (strokeOnly || filledArc ? VECTOR_STROKE_WIDTH : vector ? 0 : undefined);
   if (stroke || hiddenStroke || strokeWidth !== undefined) {
     const args = [stroke && `color=${quoted(stroke)}`, strokeWidth !== undefined && `width=${n(strokeWidth)}`,
       `opacity=${hiddenStroke ? 0 : 1}`].filter(Boolean);
@@ -1123,7 +1147,7 @@ function objectCode(object: SceneObject, style: NodeStyle, width: number, height
   const stops = gradient ? [...gradient.stops].sort((a, b) => a.offset - b.offset).map((stop) => cssColor(stop.color)).filter((c): c is string => !!c) : [];
   if (gradient && stops.length >= 2) {
     const colors = `[${stops.map(quoted).join(', ')}]`;
-    commands.push(strokeOnly ? `${name}.set_stroke(color=${colors})` : `${name}.set_fill(color=${colors}, opacity=1)`);
+    commands.push(strokeOnly ? `${name}.set_stroke(color=${colors})` : `${name}.set_fill(color=${colors}, opacity=${n(fillAlpha)})`);
     const angle = gradient.mode === 'linear' ? (gradient.angle * Math.PI) / 180 : Math.PI / 4;
     commands.push(`${name}.set_sheen_direction(${point(Math.cos(angle), -Math.sin(angle))})`);
   }
@@ -1133,9 +1157,16 @@ function objectCode(object: SceneObject, style: NodeStyle, width: number, height
     commands.push(`${name}.add_tip(tip_shape=${tip}, tip_length=${tipLength})`);
     if (vector.tip === 'both') commands.push(`${name}.add_tip(at_start=True, tip_length=${tipLength})`);
   }
-  if (style.lineStyle === 'dotted' && !hiddenStroke && (strokeWidth ?? 1) > 0) {
-    const count = Math.max(2, Math.min(180, Math.round(object.bw / ((strokeWidth ?? 4) * 2.5))));
-    const outline = `DashedVMobject(${name}.copy().set_fill(opacity=0), num_dashes=${count}, dashed_ratio=0.18)`;
+  const dashedArc = !!arc && style.lineStyle === 'dashed';
+  if ((style.lineStyle === 'dotted' || dashedArc) && !hiddenStroke && (strokeWidth ?? 1) > 0) {
+    // Arcos: los guiones se reparten por el perímetro con el mismo periodo que en el editor.
+    const sw = strokeWidth ?? 4;
+    const length = arc ? (Math.abs(arcSweep(arc.sweepAngle)) * Math.PI / 180) * (arcCircle(object.bw, object.bh).r
+      + arcInnerRadius(arc, arcCircle(object.bw, object.bh).r)) : object.bw;
+    const period = dashedArc ? 3 * sw + (style.dashGap ?? 2 * sw) : sw * 2.5;
+    const count = Math.max(2, Math.min(180, Math.round(length / period)));
+    const ratio = dashedArc ? n((3 * sw) / period) : '0.18';
+    const outline = `DashedVMobject(${name}.copy().set_fill(opacity=0), num_dashes=${count}, dashed_ratio=${ratio})`;
     if (vector?.tool === 'arrow' && vector.tip !== 'none') {
       commands.push(`${name} = VGroup(${outline}, *${name}.get_tips())`);
     } else if (!strokeOnly) {
@@ -1152,7 +1183,7 @@ function objectCode(object: SceneObject, style: NodeStyle, width: number, height
   }
   if (opacity !== 1) commands.push(`${name}.fade(${n(1 - opacity)})`);
   // Polígonos, trazados y arcos: geometría relativa al centro de su caja (se escalan y giran sobre ese punto).
-  const pivot = vector?.tool === 'polygon' || vector?.endpoints || path ? ', about_point=ORIGIN' : '';
+  const pivot = vector?.tool === 'polygon' || vector?.endpoints || path || arc ? ', about_point=ORIGIN' : '';
   if (object.scale !== 1) commands.push(`${name}.scale(${n(object.scale)}${pivot})`);
   if (object.rotation) commands.push(`${name}.rotate(${n(-object.rotation)} * DEGREES, axis=OUT${pivot})`);
   commands.push(`${name}.${pivot ? 'shift' : 'move_to'}(${stagePoint(object, width, height)})`);
@@ -1166,7 +1197,7 @@ function objectCode(object: SceneObject, style: NodeStyle, width: number, height
 }
 
 /** Figuras cuyo centro geométrico (con sus marcas) no es el de la caja: giran y se trasladan respecto de él. */
-const offCenter = (vector: Obj2D['vector']) => !!vector && (vector.tool === 'polygon' || !!vector.endpoints || hasMarks(vector));
+const offCenter = (vector: Obj2D['vector']) => !!vector && (vector.tool === 'polygon' || vector.tool === 'arc' || !!vector.endpoints || hasMarks(vector));
 
 /** Posición de cada ángulo y etiqueta dentro de `<id>_notes` / `<id>_labels` y lo que cada parte muestra o resalta. */
 function shapePartLayout(object: Obj2D) {
