@@ -215,7 +215,8 @@ export function App() {
       if (object && selection && !selectedClip && !ui.playing) {
         event.preventDefault();
         if (selection === object.id) {
-          actions.updateObject(object.id, { x: object.x + dx, y: object.y + dy });
+          // Misma regla que el arrastre: pasado el inicio de un clip Mover se ajusta su destino; si no, la posición inicial.
+          actions.translateObjects([object.id], dx, dy);
         } else {
           const delta = engine.runtime?.stageDeltaForNode(selection, dx, dy) ?? { x: dx, y: dy };
           const style = project.styles[selection];
