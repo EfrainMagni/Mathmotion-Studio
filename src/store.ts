@@ -1,5 +1,6 @@
 import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
+import { INK_HEIGHT, INK_WIDTH, inkSvg } from './engine/inkCharacter';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { ensureShapeLatex, hasMarks, shapeSvg } from './engine/angles2d';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
@@ -8,6 +9,10 @@ import { booleanOp, bridgeHoles, isBooleanCompatible, objectRings, simplifyRing,
 import { ensureTableLatex, fillTableFormula, fillTableSeries, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
 import { ARC_LIMITS, migrateArcVector,
+  inkGestureLabel,
+  normalizeInk,
+  type InkConfig,
+  type InkGesture,
   SOLID_TYPES,
   STAGE_SIZES,
   MOVE_DEFAULT_OFFSET,
@@ -346,6 +351,8 @@ export function defaultClipParams(type: ClipType): ClipParams {
   switch (type) {
     case 'move':
       return { toX: MOVE_DEFAULT_OFFSET, toY: 0, easing: 'easeInOut' };
+    case 'inkGesture':
+      return { gesture: 'joy' };
     case 'radar':
       return { color: '#38bdf8' };
     case 'glow':
@@ -582,6 +589,35 @@ export const actions = {
       focusSelection: keepFocus(ui.focusSelection, (entry) => entry !== id),
       ...(ui.termEdit === id ? { termEdit: null, glyphSel: [] } : {}),
     });
+  },
+
+  /** Inserta a Ink centrado en el lienzo, `(0, 0)`, y lo deja seleccionado. */
+  addInk() {
+    const id = actions.reserveObjectId();
+    const ink = normalizeInk(undefined);
+    const markup = inkSvg(id, ink);
+    const n = state.project.objects.filter((o) => o.ink).length + 1;
+    actions.addObject2D({
+      id, kind: 'svg', name: n === 1 ? 'Ink' : `Ink ${n}`, ink, bw: INK_WIDTH, bh: INK_HEIGHT, fit: 1,
+      // Sin `prepareSvg`: el SVG lo genera la propia app y sus ids (`ink-grad-<id>`) ya son únicos por instancia.
+      sourceSvg: markup, markup,
+    });
+  },
+
+  editInk(object: Obj2D, patch: Partial<InkConfig>, group?: symbol) {
+    if (!object.ink) return;
+    const ink = normalizeInk({ ...object.ink, ...patch });
+    const markup = inkSvg(object.id, ink);
+    actions.updateObject(object.id, { ink, sourceSvg: markup, markup }, group);
+  },
+
+  /** Crea un clip de gesto (estado emocional o `peek`) en la sub-pista `↳ Gesto` de Ink. */
+  addInkGesture(objectId: string, gesture: InkGesture, start: number, duration: number, extra: ClipParams = {}): string | null {
+    if (!state.project.objects.some((o) => o.id === objectId && o.ink)) {
+      actions.notify('error', `Selecciona un Ink para añadir «${inkGestureLabel(gesture)}».`);
+      return null;
+    }
+    return actions.addClip({ targetId: objectId, type: 'inkGesture', start, duration, parameters: { gesture, ...extra } });
   },
 
   addVector(vector: VectorGeometry, bw: number, bh: number, position: { x: number; y: number }) {
@@ -909,7 +945,8 @@ export const actions = {
       for (const { object, nextId } of pairs) {
         const id = object.id;
         objects.push({ ...object, id: nextId, name: `${object.name} (copia)`, x: object.x + offset, y: object.y + offset,
-          markup: prepareSvg(object.sourceSvg, nextId).markup });
+          ...(object.ink ? { sourceSvg: inkSvg(nextId, object.ink), markup: inkSvg(nextId, object.ink) }
+            : { markup: prepareSvg(object.sourceSvg, nextId).markup }) });
         for (const [target, style] of Object.entries(project.styles)) {
           if (target === id || target.startsWith(id + '.')) styles[nextId + target.slice(id.length)] = style;
         }

@@ -149,7 +149,7 @@ function ObjectsSection() {
               style={{ paddingLeft: 20 }}
               onClick={() => actions.select(o.id)}
             >
-              <span className="w-12 shrink-0 truncate font-mono text-[10px] text-slate-500">{o.kind === 'formula' ? 'tex' : o.plane ? 'plano' : o.tableData ? 'tabla' : 'svg'}</span>
+              <span className="w-12 shrink-0 truncate font-mono text-[10px] text-slate-500">{o.kind === 'formula' ? 'tex' : o.plane ? 'plano' : o.tableData ? 'tabla' : o.ink ? 'ink' : 'svg'}</span>
               <span className="truncate">{o.name}</span>
               <button
                 className="ml-auto hidden rounded p-0.5 text-slate-400 hover:text-rose-300 group-hover:block"
@@ -609,6 +609,19 @@ const toolTitle = ({ id, label, shortcut }: { id: string; label: string; shortcu
   id === 'line' || id === 'pen' ? `${label} (${shortcut})` : `${label} · ${shortcut}`;
 
 /** Un botón por sólido 3D: se inserta centrado en el lienzo y queda seleccionado. */
+/** Gota de tinta con ojos: botón del personaje Ink. */
+function InkIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M8 15C4.4 15 2.4 12.8 2.4 10.2c0-2.6 2.4-4 3.9-6C7.4 2.7 8.2 1 10.8 1.2 9.4 2 9.3 3.4 10.4 4.9c1.3 1.7 3.2 2.9 3.2 5.3C13.6 12.8 11.6 15 8 15Z" fill="currentColor" />
+      <ellipse cx="6.1" cy="10.2" rx="1.5" ry="1.9" fill="#fff" />
+      <ellipse cx="10" cy="10.1" rx="1.5" ry="1.9" fill="#fff" />
+      <circle cx="6.4" cy="10.4" r="0.8" fill="#000" />
+      <circle cx="10.3" cy="10.3" r="0.8" fill="#000" />
+    </svg>
+  );
+}
+
 function SolidsSection() {
   const disabled = useStore((s) => s.ui.playing || s.ui.recording.phase !== 'idle');
   return (
@@ -671,6 +684,11 @@ export function LeftPanel({ visible }: { visible: boolean }) {
   function insertPlane() {
     store.setUi({ vectorTool: null, pointerTool: 'select' });
     actions.addCartesianPlane();
+  }
+
+  function insertInk() {
+    store.setUi({ vectorTool: null, pointerTool: 'select' });
+    actions.addInk();
   }
 
   /** Tabla 3×3 de ejemplo (`x | f(x) | f'(x)`), centrada en el lienzo y seleccionada. */
@@ -849,6 +867,14 @@ export function LeftPanel({ visible }: { visible: boolean }) {
               <Settings2 size={15} aria-hidden="true" />
             </button>
           )}
+        </div>
+        {/* Personajes: sección aparte de las herramientas de dibujo y de los módulos. */}
+        <div role="group" aria-label="Personajes" className="mt-1 flex w-full shrink-0 flex-col items-center border-t border-bezel pt-1">
+          <span className="text-[8px] font-semibold uppercase leading-tight tracking-wide text-slate-500" title="Personajes" aria-hidden="true">Pers.</span>
+          <button type="button" className="studio-rail-button" aria-label="Insertar personaje Ink"
+            title="Ink · gota de tinta viva (se inserta en el centro)" disabled={disabled} onClick={insertInk}>
+            <InkIcon />
+          </button>
         </div>
         <div className="studio-rail-modules">
           {bottomModules.map(moduleButton)}

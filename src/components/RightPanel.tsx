@@ -2,7 +2,8 @@ import { createContext, useContext, useEffect, useRef, useState, type ChangeEven
 import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, ChevronRight, Copy, Italic, PenTool, Radio, RotateCw, Sparkles, MoveRight, Maximize, Minimize2, EyeOff, Trash2, Shapes, X, Bookmark, Pencil, Plus, Link, Unlink } from 'lucide-react';
 import { GROUP_STAGGER_MAX, MIN_SCALED_SIZE, actions, booleanOperands, defaultClipParams, isScalable, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
-import { activeMoveClip, placementOf, stageToCentered,
+import { INK_EMOTIONS, INK_LIMITS, INK_PEEK_EDGES, INK_PEEK_SIDES, INK_PRESETS, inkGestureLabel, normalizeInk, type InkConfig, type InkGesture,
+  activeMoveClip, placementOf, stageToCentered,
   PROJECTION_PLANES, SHIFT3D_LIMIT, type ProjectionPlaneId,
   ARC_FILL_OPACITY, ARC_LIMITS, ARC_MODES, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
@@ -774,7 +775,7 @@ function Inspector() {
       </div>
 
       <Section title="Estilo">
-        {!obj.plane && !obj.tableData && !obj.solid && !paint && <p className="text-[11px] text-slate-500">Este elemento no tiene geometría con relleno ni trazo.</p>}
+        {!obj.plane && !obj.tableData && !obj.solid && !obj.ink && !paint && <p className="text-[11px] text-slate-500">Este elemento no tiene geometría con relleno ni trazo.</p>}
         <Field label="Opacidad (%)">
           <NumberInput className={`${input} w-20`} value={(style.opacity ?? 1) * 100} min={0} max={100} step={5}
             onChange={(value) => actions.setStyle(selection, { opacity: value / 100 })} />
@@ -2726,6 +2727,7 @@ function Animations() {
   const [colorParams, setColorParams] = useState<ClipParams>(() => defaultClipParams('colorChange'));
 
   const isSolid = useStore((s) => s.project.objects.some((o) => o.id === selection && !!o.solid));
+  const isInk = useStore((s) => s.project.objects.some((o) => o.id === selection && !!o.ink));
   const [spin, setSpin] = useState({ rotX: 0, rotY: 360, rotZ: 0 });
 
   const info = selection ? engine.runtime?.getNodeInfo(selection) ?? null : null;
@@ -2767,7 +2769,7 @@ function Animations() {
       </Section>
 
       <Section title="Entrada">
-        <button className={button} disabled={!enabled} title={reason ?? 'Create / Write: dibuja el contorno (o escribe el texto) y rellena al final'} onClick={() => add('draw')}>
+        <button className={button} disabled={!enabled || isInk} title={reason ?? 'Create / Write: dibuja el contorno (o escribe el texto) y rellena al final'} onClick={() => add('draw')}>
           <PenTool size={14} /> Create / Write
         </button>
         <button className={button} disabled={!enabled} title={reason ?? 'FadeIn: aparece con fundido; elige una dirección para que además se deslice'}
@@ -2797,7 +2799,7 @@ function Animations() {
           <NumberInput className={`${input} w-14`} value={factor} min={0.1} max={10} step={0.1} onChange={setFactor} ariaLabel="Escala de Indicate" />
         </div>
         <IndicateFields compact value={indicateParams} onChange={(patch) => setIndicateParams((current) => patchParams(current, patch))} />
-        <button className={button} disabled={!enabled}
+        <button className={button} disabled={!enabled || isInk}
           title={reason ?? (colorParams.revertOnEnd === true ? 'Cambia el color y regresa al original al terminar' : 'Cambia el color de forma permanente (se mantiene tras el clip)')}
           onClick={() => add('colorChange', colorParams)}>
           <Palette size={14} /> Cambiar Color
@@ -2855,6 +2857,158 @@ function Animations() {
           <Minimize2 size={14} /> Contraer (ShrinkToCenter)
         </button>
       </Section>
+    </>
+  );
+}
+
+// ------------------------------------------------------------------ personaje Ink
+
+/** Ink seleccionado (objeto completo), o `null`. */
+const useInk = () => useStore((s) => s.project.objects.find((o) => o.id === s.ui.selection && !!o.ink) ?? null);
+
+/** Clips de gesto en el cabezal: aparecen en la sub-pista `↳ Gesto` y su duración se ajusta allí o aquí. */
+function InkGestures() {
+  const object = useInk();
+  const time = useStore((s) => s.ui.time);
+  const clips = useStore((s) => s.project.clips);
+  const [duration, setDuration] = useState(1.5);
+  if (!object) return null;
+  const mine = clips.filter((c) => c.type === 'inkGesture' && c.targetId === object.id).sort((a, b) => a.start - b.start);
+  const add = (gesture: InkGesture) => actions.addInkGesture(object.id, gesture, Math.round(time * 100) / 100, duration);
+  return (
+    <Section title="Clips de Gesto en Timeline" defaultOpen>
+      <Field label="Duración (s)">
+        <NumberInput className={`${input} w-20`} value={duration} min={0.1} step={0.1} onChange={setDuration} ariaLabel="Duración del gesto" />
+      </Field>
+      <div className="grid grid-cols-2 gap-1">
+        {INK_EMOTIONS.map((e) => (
+          <button key={e.id} type="button" className={`${btn} justify-start text-[11px]`} onClick={() => add(e.id)}>+ {e.label}</button>
+        ))}
+      </div>
+      {mine.map((clip) => (
+        <div key={clip.id} className="flex items-center gap-1 text-[11px] text-slate-400">
+          <button type="button" className="min-w-0 flex-1 truncate text-left hover:text-slate-200" onClick={() => store.setUi({ selectedClip: clip.id })}>
+            ↳ {inkGestureLabel(clip.parameters.gesture as InkGesture)} · {clip.start.toFixed(2)} s
+          </button>
+          <NumberInput className={`${input} w-14`} value={clip.duration} min={0.05} step={0.1} ariaLabel={`Duración de ${clip.id}`}
+            onChange={(v) => actions.updateClip(clip.id, { duration: v })} />
+          <button type="button" className={btn} onClick={() => actions.removeClip(clip.id)} aria-label={`Eliminar ${clip.id}`}><Trash2 size={12} /></button>
+        </div>
+      ))}
+    </Section>
+  );
+}
+
+function InkInspector() {
+  const object = useInk();
+  const objects = useStore((s) => s.project.objects);
+  const time = useStore((s) => s.ui.time);
+  // Un arrastre de color o deslizador = una sola entrada de historial (Ctrl+Z).
+  const drag = useRef<symbol>(Symbol('ink'));
+  if (!object) return null;
+  const ink = normalizeInk(object.ink);
+  const set = (patch: Partial<InkConfig>) => actions.editInk(object, patch);
+  const live = (patch: Partial<InkConfig>) => actions.editInk(object, patch, drag.current);
+  const startDrag = () => { drag.current = Symbol('ink'); };
+  const others = objects.filter((o) => o.id !== object.id);
+  const peek = (patch: Partial<InkConfig['peek']>) => set({ peek: { ...ink.peek, ...patch } });
+  const color = (key: 'fillColorStart' | 'fillColorEnd' | 'strokeColor', label: string) => (
+    <Field label={label}>
+      <input type="color" className="h-6 w-10 cursor-pointer rounded border border-bezel bg-transparent" aria-label={label}
+        value={ink[key]} onPointerDown={startDrag} onFocus={startDrag} onChange={(e) => live({ [key]: e.target.value })} />
+    </Field>
+  );
+  const slider = (label: string, value: number, min: number, max: number, step: number, patch: (v: number) => Partial<InkConfig>) => (
+    <Field label={label}>
+      <input type="range" className="min-w-0 flex-1 accent-sky-400" aria-label={label} min={min} max={max} step={step} value={value}
+        onPointerDown={startDrag} onKeyDown={startDrag} onChange={(e) => live(patch(Number(e.target.value)))} />
+      <span className="w-8 text-right font-mono text-[10px] text-slate-500">{Math.round(value * 100) / 100}</span>
+    </Field>
+  );
+
+  return (
+    <>
+      <Section title="Expresión y Mirada" defaultOpen>
+        <Field label="Estado">
+          <select className={`${input} w-36`} value={ink.emotion} aria-label="Estado emocional" onChange={(e) => set({ emotion: e.target.value as InkConfig['emotion'] })}>
+            {INK_EMOTIONS.map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
+          </select>
+        </Field>
+        <Field label="Mirada">
+          <select className={`${input} w-36`} value={ink.lookMode} aria-label="Modo de mirada" onChange={(e) => set({ lookMode: e.target.value as InkConfig['lookMode'] })}>
+            <option value="point">Hacia un punto</option>
+            <option value="angle">Hacia un ángulo</option>
+          </select>
+        </Field>
+        {ink.lookMode === 'point' ? (['lookX', 'lookY'] as const).map((key) => (
+          <Field key={key} label={key === 'lookX' ? 'Mirar X' : 'Mirar Y'}>
+            <NumberInput className={`${input} w-20`} value={ink[key]} step={20} ariaLabel={key === 'lookX' ? 'Mirar X' : 'Mirar Y'} onChange={(v) => set({ [key]: v })} />
+          </Field>
+        )) : slider('Ángulo (°)', ink.lookAngle, 0, 360, 5, (lookAngle) => ({ lookAngle }))}
+        {slider('Estirar', ink.stretch, INK_LIMITS.stretch.min, INK_LIMITS.stretch.max, 0.05, (stretch) => ({ stretch }))}
+        {slider('Inercia', ink.inertia, INK_LIMITS.inertia.min, INK_LIMITS.inertia.max, 0.1, (inertia) => ({ inertia }))}
+        <Field label="Voltear (flipX)">
+          <Switch label="Voltear (flipX)" checked={ink.flipX} onChange={(flipX) => set({ flipX })} />
+        </Field>
+      </Section>
+
+      <Section title="Color y Degradado" defaultOpen>
+        <div className="grid grid-cols-2 gap-1">
+          {INK_PRESETS.map(({ id, label, fillColorStart, fillColorEnd, strokeColor }) => (
+            <button key={id} type="button" className={`${btn} justify-start gap-1 text-[11px]`} onClick={() => set({ fillColorStart, fillColorEnd, strokeColor })}>
+              <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: `linear-gradient(135deg, ${fillColorStart}, ${fillColorEnd})` }} />
+              {label}
+            </button>
+          ))}
+        </div>
+        <Field label="Relleno">
+          <select className={`${input} w-36`} aria-label="Modo de relleno" value={ink.fillMode === 'solid' ? 'solid' : ink.gradientType}
+            onChange={(e) => set(e.target.value === 'solid' ? { fillMode: 'solid' } : { fillMode: 'gradient', gradientType: e.target.value as InkConfig['gradientType'] })}>
+            <option value="radial">Degradado radial</option>
+            <option value="linear">Degradado lineal</option>
+            <option value="solid">Sólido</option>
+          </select>
+        </Field>
+        {color('fillColorStart', ink.fillMode === 'solid' ? 'Color' : 'Color inicial')}
+        {ink.fillMode === 'gradient' && color('fillColorEnd', 'Color final')}
+        {ink.fillMode === 'gradient' && ink.gradientType === 'linear' && slider('Ángulo (°)', ink.gradientAngle, 0, 360, 5, (gradientAngle) => ({ gradientAngle }))}
+        {color('strokeColor', 'Contorno')}
+        {slider('Grosor', ink.strokeWidth, INK_LIMITS.strokeWidth.min, INK_LIMITS.strokeWidth.max, 0.5, (strokeWidth) => ({ strokeWidth }))}
+      </Section>
+
+      <Section title="Asomarse (Peek)">
+        <button type="button" className={`${btn} w-full justify-center`}
+          onClick={() => actions.addInkGesture(object.id, 'peek', Math.round(time * 100) / 100, 2, {
+            peekSide: ink.peek.side === 'none' ? 'left' : ink.peek.side, peekEdge: ink.peek.edge, peekAmount: ink.peek.amount,
+            peekObject: ink.peek.objectId ?? '',
+          })}>
+          Asomarse (Peek)
+        </button>
+        <Field label="Fijo tras">
+          <select className={`${input} w-36`} value={ink.peek.side} aria-label="Peek fijo tras"
+            onChange={(e) => peek({ side: e.target.value as InkConfig['peek']['side'], ...(e.target.value === 'object' && !ink.peek.objectId ? { objectId: others[0]?.id } : {}) })}>
+            <option value="none">Nada (visible)</option>
+            {INK_PEEK_SIDES.map((s) => <option key={s.id} value={s.id} disabled={s.id === 'object' && !others.length}>{s.label}</option>)}
+          </select>
+        </Field>
+        {ink.peek.side === 'object' && (
+          <>
+            <Field label="Objeto">
+              <select className={`${input} w-36`} value={ink.peek.objectId ?? ''} aria-label="Objeto que lo oculta" onChange={(e) => peek({ objectId: e.target.value })}>
+                {others.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Se asoma">
+              <select className={`${input} w-36`} value={ink.peek.edge} aria-label="Lado por el que se asoma" onChange={(e) => peek({ edge: e.target.value as InkConfig['peek']['edge'] })}>
+                {INK_PEEK_EDGES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+              </select>
+            </Field>
+          </>
+        )}
+        {slider('Visible', ink.peek.amount, INK_LIMITS.amount.min, INK_LIMITS.amount.max, 0.05, (amount) => ({ peek: { ...ink.peek, amount } }))}
+      </Section>
+
+      <InkGestures />
     </>
   );
 }
@@ -3801,6 +3955,7 @@ export function RightPanel() {
           {tab === 'props' && (
             <>
               <Inspector />
+              <InkInspector />
               <SolidInspector />
               <ShapeMarksInspector />
               <SolidRotationClipInspector />
@@ -3819,6 +3974,7 @@ export function RightPanel() {
           ))}
           {tab === 'anim' && (
             <>
+              <InkGestures />
               <Animations />
               <SolidRotationClipInspector />
               <TableAnimations />

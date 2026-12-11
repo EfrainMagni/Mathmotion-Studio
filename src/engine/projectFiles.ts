@@ -1,9 +1,11 @@
 import { z } from 'zod';
 import { MOVE_EASINGS, MOVE_LIMIT,
+  INK_EMOTIONS, INK_PEEK_EDGES, INK_PEEK_SIDES, normalizeInk, type InkConfig,
   FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, REVOLUTION_LIMITS, SHAPE_SUB_ID, shapeSubElementOf, SOLID_SUB_ID, planeSubElementOf, solidSubElementOf, sweepSpecOf, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
   pruneSavedGroups, migrateArcVector, type Obj2D, type Project, type TableData, type VectorGeometry,
 } from '../types';
 import { prepareSvg } from './svgImport';
+import { INK_HEIGHT, INK_WIDTH, inkSvg } from './inkCharacter';
 import { normalizePlane, planeSvg } from './cartesianPlane';
 import { solidFaces, normalizeSolid, solidBoxSize, solidSvg } from './solids3d';
 import { normalizeMarks, shapeSvg, supportsMarks } from './angles2d';
@@ -164,6 +166,8 @@ const object2D = z.object({
   plane: plane.optional(),
   tableData: tableData.optional(),
   solid: solid.optional(),
+  // Personaje Ink (opcional). `normalizeInk` completa y recorta cada campo al abrir.
+  ink: z.record(z.string(), z.unknown()).optional(),
   x: number, y: number, bw: positive, bh: positive, tex: z.string().optional(),
   glyphStyles: z.record(z.string().regex(/^\d+$/), glyphStyle).optional(), terms: z.array(term).optional(),
 });
@@ -243,7 +247,13 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
       input.targetTilt < PLANE_3D_LIMITS.tilt.min || input.targetTilt > PLANE_3D_LIMITS.tilt.max)) ||
     (input.targetYaw !== undefined && (typeof input.targetYaw !== 'number' ||
       input.targetYaw < PLANE_3D_LIMITS.yaw.min || input.targetYaw > PLANE_3D_LIMITS.yaw.max)) ||
-    (input.returnTo2D !== undefined && typeof input.returnTo2D !== 'boolean')
+    (input.returnTo2D !== undefined && typeof input.returnTo2D !== 'boolean') ||
+    // Gestos de Ink.
+    (input.gesture !== undefined && input.gesture !== 'peek' && !INK_EMOTIONS.some((e) => e.id === input.gesture)) ||
+    (input.peekSide !== undefined && !INK_PEEK_SIDES.some((e) => e.id === input.peekSide)) ||
+    (input.peekEdge !== undefined && !INK_PEEK_EDGES.some((e) => e.id === input.peekEdge)) ||
+    (input.peekObject !== undefined && input.peekObject !== '' && !objectId.safeParse(input.peekObject).success) ||
+    (input.peekAmount !== undefined && typeof input.peekAmount !== 'number')
   ) ctx.addIssue({ code: 'custom', message: 'Parámetros de animación no válidos.' });
 });
 // Catálogo completo de efectos (los 4 originales siguen siendo válidos: los proyectos antiguos abren igual).
@@ -273,7 +283,7 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep', 'rotate3d', 'sweepSlice', 'move',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep', 'rotate3d', 'sweepSlice', 'move', 'inkGesture',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,
@@ -357,8 +367,15 @@ export function parseProject(text: string): Project {
   const objects = data.objects.flatMap((entry): Obj2D[] => {
     if (entry.kind === 'shape3d') return [];
     // Tras `migrateArcVector` el arco ya tiene la forma actual.
-    const object = (entry.vector ? { ...entry, vector: migrateArcVector(entry.vector) as VectorGeometry } : entry) as
-      Omit<typeof entry, 'vector'> & { vector?: VectorGeometry };
+    const { ink: rawInk, ...rest } = entry;
+    const object = (rest.vector ? { ...rest, vector: migrateArcVector(rest.vector) as VectorGeometry } : rest) as
+      Omit<typeof rest, 'vector'> & { vector?: VectorGeometry };
+    if (rawInk) {
+      // El SVG de Ink se regenera siempre desde su configuración (saneada).
+      const ink = normalizeInk(rawInk as Partial<InkConfig>);
+      const markup = inkSvg(object.id, ink);
+      return [{ ...object, vector: undefined, plane: undefined, tableData: undefined, solid: undefined, ink, sourceSvg: markup, markup, bw: INK_WIDTH, bh: INK_HEIGHT }];
+    }
     if (object.plane) {
       // El SVG de un plano se regenera siempre desde su geometría (saneada).
       const plane = normalizePlane(object.plane);
@@ -390,6 +407,9 @@ export function parseProject(text: string): Project {
     return [{ ...object, plane: undefined, tableData: undefined, solid: undefined, markup }];
   });
   const targets = new Set(objects.map((object) => object.id));
+  // Gestos: solo sobre un Ink.
+  const inkIds = new Set(objects.filter((object) => object.ink).map((object) => object.id));
+  p.clips = p.clips.filter((clip) => clip.type !== 'inkGesture' || inkIds.has(clip.targetId));
   // Un clip de cámara 3D solo tiene sentido sobre un plano cartesiano: sobre otro objeto se descarta.
   const planeIds = new Set(objects.filter((object) => object.plane).map((object) => object.id));
   p.clips = p.clips.filter((clip) => clip.type !== 'camera3d' || planeIds.has(clip.targetId));

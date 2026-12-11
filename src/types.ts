@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep' | 'rotate3d' | 'sweepSlice' | 'move';
+  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep' | 'rotate3d' | 'sweepSlice' | 'move' | 'inkGesture';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -263,6 +263,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   rotate3d: 'Rotar 3D',
   sweepSlice: 'Barrido de sección',
   move: 'Mover / Trasladar',
+  inkGesture: 'Gesto de Ink',
 };
 
 /**
@@ -676,6 +677,7 @@ export function pruneFocusClips(clips: Clip[], removed: Set<string>): Clip[] {
 
 /** Etiqueta del clip (distingue la transformación dirigida de glifos de un Transform normal). */
 export function clipLabel(clip: Pick<Clip, 'type' | 'targetId' | 'parameters'>): string {
+  if (clip.type === 'inkGesture') return `Ink · ${inkGestureLabel(inkGestureOf(clip.parameters).gesture)}`;
   const focus = focusSpecOf(clip);
   if (focus) return `Focus (${focus.targets.length} ${focus.targets.length === 1 ? 'objetivo' : 'objetivos'})`;
   if (clip.type === 'appear' && clip.parameters.mode === 'pop') return 'GrowFromCenter (Pop)';
@@ -1551,6 +1553,8 @@ export interface Obj2D {
   tableData?: TableData;
   /** Sólido 3D nativo (`solids3d`): su SVG se genera siempre a partir de esta geometría. */
   solid?: SolidGeometry;
+  /** Personaje Ink (`inkCharacter`): su SVG se genera siempre a partir de esta configuración. */
+  ink?: InkConfig;
   /** SVG original o generado por MathJax, para reconstruir el objeto al abrir un archivo. */
   sourceSvg: string;
   /** Solo fórmulas: estilo por glifo (índice → propiedades). */
@@ -1756,4 +1760,115 @@ export function setEditPoints(project: Project, points: Record<string, Vertex>, 
     return { ...clip, parameters: { ...clip.parameters, toX: round(to.x), toY: round(to.y) } };
   });
   return changed ? { ...project, objects, clips } : project;
+}
+
+// ------------------------------------------------------------------ personaje Ink (gota de tinta)
+
+export const INK_EMOTIONS = [
+  { id: 'calm', label: 'Calma' }, { id: 'curiosity', label: 'Curiosidad' }, { id: 'joy', label: 'Alegría (salto)' },
+  { id: 'surprise', label: 'Sorpresa' }, { id: 'confusion', label: 'Confusión' }, { id: 'fear', label: 'Miedo' },
+  { id: 'anger', label: 'Enojo' }, { id: 'sadness', label: 'Tristeza' },
+] as const;
+export type InkEmotion = (typeof INK_EMOTIONS)[number]['id'];
+export type InkGesture = InkEmotion | 'peek';
+export const inkGestureLabel = (id: InkGesture) => (id === 'peek' ? 'Asomarse (Peek)' : INK_EMOTIONS.find((e) => e.id === id)!.label);
+
+export const INK_PEEK_SIDES = [
+  { id: 'left', label: 'Borde izquierdo' }, { id: 'right', label: 'Borde derecho' },
+  { id: 'bottom', label: 'Borde inferior' }, { id: 'object', label: 'Detrás de un objeto' },
+] as const;
+export type InkPeekSide = (typeof INK_PEEK_SIDES)[number]['id'];
+export const INK_PEEK_EDGES = [{ id: 'top', label: 'Por arriba' }, { id: 'left', label: 'Por la izquierda' }, { id: 'right', label: 'Por la derecha' }] as const;
+export type InkPeekEdge = (typeof INK_PEEK_EDGES)[number]['id'];
+export interface InkPeek {
+  side: InkPeekSide | 'none';
+  /** Solo `object`: objeto que lo oculta y borde por el que se asoma. */
+  objectId?: string;
+  edge: InkPeekEdge;
+  /** Fracción visible del cuerpo (0.2–0.9). */
+  amount: number;
+}
+
+export interface InkConfig {
+  emotion: InkEmotion;
+  /** Estiramiento vertical fijo; el ancho se escala 1/s, así el área 2D no cambia. */
+  stretch: number;
+  flipX: boolean;
+  lookMode: 'point' | 'angle';
+  /** Grados antihorarios desde +X (modo `angle`). */
+  lookAngle: number;
+  /** Punto observado en coordenadas centradas (modo `point`). */
+  lookX: number;
+  lookY: number;
+  fillMode: 'gradient' | 'solid';
+  gradientType: 'radial' | 'linear';
+  gradientAngle: number;
+  fillColorStart: string;
+  fillColorEnd: string;
+  strokeColor: string;
+  strokeWidth: number;
+  /** Intensidad de la inercia en los traslados (0 = rígido). */
+  inertia: number;
+  peek: InkPeek;
+}
+
+export const INK_PRESETS = [
+  { id: 'classic', label: 'Tinta Clásica', fillColorStart: '#4a5578', fillColorEnd: '#0b0e1a', strokeColor: '#8b98c4' },
+  { id: 'cyan', label: 'Cian 3B1B', fillColorStart: '#9ce7f7', fillColorEnd: '#1c758a', strokeColor: '#c7f2fb' },
+  { id: 'indigo', label: 'Índigo Física', fillColorStart: '#8f8cff', fillColorEnd: '#26206b', strokeColor: '#bab8ff' },
+  { id: 'emerald', label: 'Esmeralda', fillColorStart: '#7ee7b0', fillColorEnd: '#0f5c43', strokeColor: '#b4f3d2' },
+] as const;
+
+export const INK_LIMITS = { stretch: { min: 0.5, max: 2 }, strokeWidth: { min: 0, max: 12 }, inertia: { min: 0, max: 2 }, amount: { min: 0.2, max: 0.9 } } as const;
+
+export const DEFAULT_INK: InkConfig = {
+  emotion: 'calm', stretch: 1, flipX: false, lookMode: 'point', lookAngle: 0, lookX: 0, lookY: 0,
+  fillMode: 'gradient', gradientType: 'radial', gradientAngle: 90,
+  fillColorStart: INK_PRESETS[0].fillColorStart, fillColorEnd: INK_PRESETS[0].fillColorEnd,
+  strokeColor: INK_PRESETS[0].strokeColor, strokeWidth: 1.5, inertia: 1,
+  peek: { side: 'none', edge: 'top', amount: 0.72 },
+};
+
+const inkNumber = (v: unknown, d: number, min: number, max: number) =>
+  (typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : d);
+const inkColor = (v: unknown, d: string) => (typeof v === 'string' && /^#[\da-f]{6}$/i.test(v) ? v : d);
+const oneOf = <T extends string>(v: unknown, list: readonly { id: T }[], d: T): T => list.find((e) => e.id === v)?.id ?? d;
+
+/** Completa y recorta una configuración parcial (archivos guardados o ediciones del inspector). */
+export function normalizeInk(raw: Partial<InkConfig> | undefined): InkConfig {
+  const r = raw ?? {};
+  const d = DEFAULT_INK;
+  const peek: Partial<InkPeek> = r.peek ?? {};
+  return {
+    emotion: oneOf<InkEmotion>(r.emotion, INK_EMOTIONS, d.emotion),
+    stretch: inkNumber(r.stretch, d.stretch, INK_LIMITS.stretch.min, INK_LIMITS.stretch.max),
+    flipX: r.flipX === true,
+    lookMode: r.lookMode === 'angle' ? 'angle' : 'point',
+    lookAngle: inkNumber(r.lookAngle, d.lookAngle, -360, 360),
+    lookX: inkNumber(r.lookX, d.lookX, -MOVE_LIMIT, MOVE_LIMIT),
+    lookY: inkNumber(r.lookY, d.lookY, -MOVE_LIMIT, MOVE_LIMIT),
+    fillMode: r.fillMode === 'solid' ? 'solid' : 'gradient',
+    gradientType: r.gradientType === 'linear' ? 'linear' : 'radial',
+    gradientAngle: inkNumber(r.gradientAngle, d.gradientAngle, 0, 360),
+    fillColorStart: inkColor(r.fillColorStart, d.fillColorStart),
+    fillColorEnd: inkColor(r.fillColorEnd, d.fillColorEnd),
+    strokeColor: inkColor(r.strokeColor, d.strokeColor),
+    strokeWidth: inkNumber(r.strokeWidth, d.strokeWidth, INK_LIMITS.strokeWidth.min, INK_LIMITS.strokeWidth.max),
+    inertia: inkNumber(r.inertia, d.inertia, INK_LIMITS.inertia.min, INK_LIMITS.inertia.max),
+    peek: {
+      side: peek.side === 'none' ? 'none' : oneOf<InkPeekSide | 'none'>(peek.side, INK_PEEK_SIDES, 'none'),
+      ...(typeof peek.objectId === 'string' && peek.objectId ? { objectId: peek.objectId } : {}),
+      edge: oneOf<InkPeekEdge>(peek.edge, INK_PEEK_EDGES, 'top'),
+      amount: inkNumber(peek.amount, d.peek.amount, INK_LIMITS.amount.min, INK_LIMITS.amount.max),
+    },
+  };
+}
+
+/** Parámetros de un clip `inkGesture`. */
+export function inkGestureOf(params: ClipParams): { gesture: InkGesture; peek: InkPeek } {
+  const gesture: InkGesture = params.gesture === 'peek' ? 'peek' : oneOf<InkEmotion>(params.gesture, INK_EMOTIONS, 'joy');
+  const peek = normalizeInk({
+    peek: { side: params.peekSide, objectId: params.peekObject, edge: params.peekEdge, amount: params.peekAmount } as InkPeek,
+  }).peek;
+  return { gesture, peek: peek.side === 'none' ? { ...peek, side: 'left' } : peek };
 }
