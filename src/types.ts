@@ -1298,6 +1298,39 @@ export const SOLID_TYPES: readonly { id: SolidType; label: string }[] = [
 export const SOLID_BASE_SIDES = [3, 4, 5, 6] as const;
 
 /**
+ * Referencia a un punto del sólido (no son coordenadas: sobrevive a los cambios de dimensiones). `v3` = vértice,
+ * `m0-1` = punto medio de una arista, `center` / `base` / `top` / `apex` y `rim0`…`rim3` / `top0`…`top3` (borde de las
+ * bases o ecuador, cada 90°). Los puntos válidos de cada sólido los da `solidPointRefs` (`solids3d.ts`).
+ */
+export type SolidPointRef = string;
+
+/** Ángulo espacial `A–V–B` de un sólido 3D. */
+export interface SolidAngle3D {
+  id: string;
+  vertex: SolidPointRef;
+  a: SolidPointRef;
+  b: SolidPointRef;
+  radius: number;
+  color: string;
+  width: number;
+  /** `undefined` = automático (cuadradito si el ángulo mide 90° ± 0,5°). */
+  rightAngle?: boolean;
+  /** LaTeX (puede estar vacío). */
+  label: string;
+  /** Añade el valor real en grados a la etiqueta. */
+  showValue: boolean;
+  /** Separación en pantalla entre el arco y la etiqueta (px). */
+  offset: number;
+}
+
+/** Etiqueta LaTeX anclada. `target`: `dim:<clave>`, `edge:<i>-<j>` o `point:<referencia>`. */
+export interface SolidLabel {
+  target: string;
+  tex: string;
+  offset: number;
+}
+
+/**
  * Sólido 3D (`solids3d.ts`): proyección ortográfica en SVG puro. Dimensiones en px del objeto y ángulos en grados:
  * `rotY` gira sobre el eje vertical del sólido, `rotX` lo inclina hacia la cámara y `rotZ` lo ladea en pantalla.
  * Cada tipo usa solo sus dimensiones (caja: `w`, `h`, `d`; esfera: `r`; el resto: `r`, `h`; pirámide además `sides`).
@@ -1317,13 +1350,20 @@ export interface SolidGeometry {
   stroke: string;
   strokeWidth: number;
   dashedHiddenEdges: boolean;
+  angles: SolidAngle3D[];
+  labels: SolidLabel[];
+  /** Tamaño de letra de las etiquetas (px del objeto). */
+  labelSize: number;
 }
 export const SOLID_DEFAULTS: SolidGeometry = {
   type: 'box', w: 220, d: 220, h: 220, r: 120, sides: 4, rotX: 22, rotY: -30, rotZ: 0,
   fill: '#58C4DD', fillOpacity: 0.28, stroke: '#FFFFFF', strokeWidth: 3, dashedHiddenEdges: true,
+  angles: [], labels: [], labelSize: 28,
 };
 export const SOLID_LIMITS = {
   size: { min: 10, max: 1600 }, angle: { min: -180, max: 180 }, strokeWidth: { min: 0, max: 20 }, spin: { min: -3600, max: 3600 },
+  angleRadius: { min: 4, max: 800 }, angleWidth: { min: 0.5, max: 20 }, labelSize: { min: 8, max: 160 },
+  labelOffset: { min: 0, max: 300 }, angles: 24, labels: 60, tex: 200,
 } as const;
 
 /** Parámetros del clip `rotate3d`: grados que se suman (`smooth`) a cada ángulo del sólido; se conservan al terminar. */

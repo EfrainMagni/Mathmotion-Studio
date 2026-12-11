@@ -2,7 +2,7 @@ import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
-import { newSolid, normalizeSolid, solidBoxSize, solidSvg } from './engine/solids3d';
+import { ensureSolidLatex, newSolid, normalizeSolid, solidBoxSize, solidSvg } from './engine/solids3d';
 import { booleanOp, bridgeHoles, isBooleanCompatible, objectRings, simplifyRing, SIMPLIFY_TOLERANCE } from './engine/booleanOps';
 import { ensureTableLatex, fillTableFormula, fillTableSeries, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
@@ -219,6 +219,20 @@ export const store = {
     if (next === state.project) return;
     history.record(state.project, group);
     state = { ...state, project: next };
+    listeners.forEach((l) => l());
+  },
+  /** Regenera el dibujo de los sólidos indicados sin tocar el historial (solo si cambia). */
+  redrawSolids(filter: (object: Obj2D) => boolean) {
+    let changed = false;
+    const objects = state.project.objects.map((object) => {
+      if (!object.solid || !filter(object)) return object;
+      const sourceSvg = solidSvg(object.solid);
+      if (sourceSvg === object.sourceSvg) return object;
+      changed = true;
+      return { ...object, sourceSvg, markup: prepareSvg(sourceSvg, object.id).markup };
+    });
+    if (!changed) return;
+    state = { ...state, project: { ...state.project, objects } };
     listeners.forEach((l) => l());
   },
   setUi(patch: Partial<UIState>) {
@@ -602,10 +616,20 @@ export const actions = {
     const current = state.project.objects.find((entry) => entry.id === object.id)?.solid;
     if (!current) return;
     const solid = normalizeSolid({ ...current, ...patch });
-    if ((Object.keys(solid) as (keyof SolidGeometry)[]).every((key) => solid[key] === current[key])) return;
+    if ((Object.keys(solid) as (keyof SolidGeometry)[]).every((key) => JSON.stringify(solid[key]) === JSON.stringify(current[key]))) return;
     const sourceSvg = solidSvg(solid);
     const size = solidBoxSize(solid);
     actions.updateObject(object.id, { solid, sourceSvg, bw: size, bh: size, markup: prepareSvg(sourceSvg, object.id).markup }, group);
+  },
+
+  /**
+   * Compone con MathJax las etiquetas pendientes de los sólidos y regenera su SVG **sin** entrada de historial: el
+   * contenido no cambia, solo su dibujo (al editar, abrir un archivo o deshacer).
+   */
+  async refreshSolidLatex() {
+    const annotated = (o: Obj2D) => !!o.solid && (o.solid.labels.length > 0 || o.solid.angles.length > 0);
+    await Promise.all(state.project.objects.filter(annotated).map((o) => ensureSolidLatex(o.solid!).catch(() => false)));
+    store.redrawSolids(annotated);
   },
 
   /**

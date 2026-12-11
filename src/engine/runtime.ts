@@ -1046,6 +1046,8 @@ export class SceneRuntime {
       const n = this.nodes.get(id);
       if (!n) continue;
       for (const el of this.geomsOf(n)) {
+        // Los ángulos y etiquetas de un sólido conservan sus propios colores.
+        if (el.closest('[data-solid-annotations]')) continue;
         const pr = P(el);
         const info = this.geomInfo(el);
         const fill = pr.fill ?? info.fill;
@@ -1235,7 +1237,8 @@ export class SceneRuntime {
       pr['stroke-dashoffset'] = dashed ? '0' : String(info.dashLen * (1 - ps));
     });
     const filled = smooth(clamp01((progress - SOLID_EDGE_PHASE) / (1 - SOLID_EDGE_PHASE)));
-    for (const el of Array.from(svg.querySelectorAll('[data-solid-face]'))) mul(el, 'opacity', filled, this.baseOpacity(el));
+    // Las etiquetas LaTeX aparecen con las caras (los arcos y segmentos auxiliares se trazan con las aristas).
+    for (const el of Array.from(svg.querySelectorAll('[data-solid-face], [data-solid-label]'))) mul(el, 'opacity', filled, this.baseOpacity(el));
   }
 
   renderAt(t: number) {

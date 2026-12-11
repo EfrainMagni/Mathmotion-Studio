@@ -101,6 +101,13 @@ const solid = z.object({
   rotX: number.optional(), rotY: number.optional(), rotZ: number.optional(),
   fill: hex.optional(), fillOpacity: number.min(0).max(1).optional(), stroke: hex.optional(), strokeWidth: nonnegative.optional(),
   dashedHiddenEdges: z.boolean().optional(),
+  angles: z.array(z.object({
+    id: z.string().max(40), vertex: z.string().max(20), a: z.string().max(20), b: z.string().max(20),
+    radius: positive, color: hex, width: positive, rightAngle: z.boolean().optional(),
+    label: z.string().max(200), showValue: z.boolean(), offset: nonnegative,
+  })).max(24).optional(),
+  labels: z.array(z.object({ target: z.string().max(40), tex: z.string().max(200), offset: nonnegative })).max(60).optional(),
+  labelSize: positive.optional(),
 });
 const object2D = z.object({
   ...baseObject, kind: z.enum(['svg', 'formula']), sourceSvg: z.string(),
