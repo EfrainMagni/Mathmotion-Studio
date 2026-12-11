@@ -831,6 +831,23 @@ const SOLID_ROTATE_HELPER = `def rotate_solid(solid, start, delta, center, roll,
 `;
 
 /**
+ * Cilindro, cono o esfera con regiones propias: una pieza por región, en el orden de `solidFaces` y ya con el eje
+ * vertical, en lugar de la clase nativa (así `<id>[0][i]` es la región `i`).
+ */
+function solidRegionCode(solid: NonNullable<Obj2D['solid']>, faces: string, u: (v: number) => string): string[] {
+  const r = u(solid.r), half = u(solid.h / 2);
+  const surface = (point: string, vRange: string, resolution: string) =>
+    `Surface(lambda u, v: np.array([${point}]), u_range=[0, TAU], v_range=[${vRange}], resolution=${resolution}, checkerboard_colors=False)`;
+  const disc = (y: string) => `Circle(radius=${r}).rotate(PI / 2, axis=RIGHT).shift(${y} * UP)`;
+  const regions = solid.type === 'sphere'
+    ? ['0, PI / 2', '-PI / 2, 0'].map((range) => surface(`${r} * np.cos(v) * np.cos(u), ${r} * np.sin(v), ${r} * np.cos(v) * np.sin(u)`, range, '(24, 8)'))
+    : solid.type === 'cylinder'
+      ? [disc(half), disc(`-${half}`), surface(`${r} * np.cos(u), v, ${r} * np.sin(u)`, `-${half}, ${half}`, '(24, 1)')]
+      : [disc(`-${half}`), surface(`${r} * (1 - v) * np.cos(u), -${half} + ${u(solid.h)} * v, ${r} * (1 - v) * np.sin(u)`, '0, 1', '(24, 8)')];
+  return [`${faces} = VGroup(\n            ${regions.join(',\n            ')},\n        )`];
+}
+
+/**
  * Sólido 3D → `VGroup(caras, aristas)`. Las caras son las clases nativas (`Cube`, `Prism`, `Cylinder`, `Cone`,
  * `Sphere`; la pirámide, un `Polyhedron` porque Manim CE no tiene `Pyramid`). Las aristas, generatrices y arcos son
  * los mismos del editor para la vista inicial (las ocultas, discontinuas).
@@ -844,7 +861,12 @@ function solidCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
   const faces = `${name}_faces`;
   const edges = `${name}_edges`;
   const lines: string[] = [];
-  if (solid.type === 'box') {
+  const ownFaces = solidFaces(solid);
+  const usesFaces = Object.keys(solid.faceColors).length > 0
+    || clips.some((c) => c.targetId === object.id && solidSubElementOf(c)?.kind === 'face');
+  if (usesFaces && (solid.type === 'cylinder' || solid.type === 'cone' || solid.type === 'sphere')) {
+    lines.push(...solidRegionCode(solid, faces, u));
+  } else if (solid.type === 'box') {
     lines.push(solid.w === solid.h && solid.h === solid.d
       ? `${faces} = Cube(side_length=${u(solid.w)})`
       : `${faces} = Prism(dimensions=[${u(solid.w)}, ${u(solid.h)}, ${u(solid.d)}])`);
@@ -860,9 +882,6 @@ function solidCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
     const model = solidPolyhedron(solid)!;
     lines.push(`${faces} = Polyhedron(vertex_coords=[${model.vertices.map(vec).join(', ')}], faces_list=${JSON.stringify(model.faces)}).faces`);
   }
-  const ownFaces = solidFaces(solid);
-  const usesFaces = Object.keys(solid.faceColors).length > 0
-    || clips.some((c) => c.targetId === object.id && solidSubElementOf(c)?.kind === 'face');
   if (solid.type === 'box' && usesFaces) {
     // Cada cara se elige por su dirección (antes de girar) y queda en el orden del editor.
     lines.push(`${faces} = VGroup(*[max(${faces}, key=lambda face: np.dot(face.get_center(), side)) for side in (OUT, IN, RIGHT, LEFT, UP, DOWN)])`);

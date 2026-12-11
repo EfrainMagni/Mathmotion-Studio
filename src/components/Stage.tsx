@@ -25,7 +25,9 @@ function SolidFaceHighlight({ stageRef, width, height }: { stageRef: { current: 
       const rect = stage.getBoundingClientRect();
       setShapes([[picked, true] as const, [hovered, false] as const].flatMap(([ref, strong]) => {
         if (!ref || ref.objectId !== selection) return [];
-        const el = stage.querySelector<SVGPathElement>(`[data-mm-obj="${ref.objectId}"] [data-solid-face-id="${ref.faceId}"]`);
+        // El manto de cilindros y conos tiene dos mitades: se marca la delantera y, si no la hay, la trasera.
+        const region = `[data-mm-obj="${ref.objectId}"] [data-solid-face-id="${ref.faceId}"]`;
+        const el = stage.querySelector<SVGPathElement>(`${region}[data-solid-face="front"]`) ?? stage.querySelector<SVGPathElement>(region);
         const m = el?.getScreenCTM();
         if (!el || !m) return [];
         const d = (el.getAttribute('d') ?? '').replace(/(-?[\d.]+) (-?[\d.]+)/g, (_, x, y) =>
