@@ -5,7 +5,7 @@ import {
 import { svgWithVertices } from './vertices';
 import { cellTex } from './mathTable';
 import { dashPattern, expressionToPython, expressionToPython2, expressionToPython3, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, vectorFieldSamples, zAxisOf } from './cartesianPlane';
-import { RIGHT_ANGLE_SIDE, solidAnglesAt, solidAnnotations, solidLatexFailed, solidMesh, solidPolyhedron } from './solids3d';
+import { RIGHT_ANGLE_SIDE, solidAnglesAt, solidAnnotations, solidFaces, solidLatexFailed, solidMesh, solidPolyhedron } from './solids3d';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
 
@@ -758,7 +758,9 @@ function solidPartLayout(object: Obj2D, clips: readonly Clip[]) {
 
 /** Animación de un clip de ángulo o etiqueta; `null` si no tiene nada que animar (ya no existe o no se exporta). */
 function solidPartAnimation(clip: Clip, object: Obj2D, clips: readonly Clip[]): string | null {
-  const part = solidSubElementOf(clip)!.part;
+  const sub = solidSubElementOf(clip)!;
+  if (sub.kind === 'face') return solidFaceAnimation(clip, object, clips, sub.id);
+  const part = sub.part;
   const layout = solidPartLayout(object, clips);
   const duration = `run_time=${n(clip.duration)}`;
   let items: string[] = [];
@@ -785,6 +787,27 @@ function solidPartAnimation(clip: Clip, object: Obj2D, clips: readonly Clip[]): 
     ];
   }
   return items.length ? `AnimationGroup(${items.join(', ')})` : null;
+}
+
+/** Animación de una cara: `Indicate`, «Cambiar Color» o `FadeIn` sobre su polígono dentro de `<id>[0]`. */
+function solidFaceAnimation(clip: Clip, object: Obj2D, clips: readonly Clip[], faceId: string): string | null {
+  const index = solidFaces(object.solid!).findIndex((face) => face.id === faceId);
+  if (index < 0) return null;
+  const face = `${object.id}[0][${index}]`;
+  const params = clip.parameters;
+  const timing = `run_time=${n(clip.duration)}`;
+  if (clip.type === 'indicate') return `Indicate(${face}, scale_factor=1, color=${quoted(cssColor(String(params.color)) ?? '#ffff00')}, ${timing})`;
+  if (clip.type === 'appear') {
+    const first = clips.filter((c) => c.targetId === object.id && c.type === 'appear' && c.parameters.subElementId === params.subElementId)
+      .sort((a, b) => a.start - b.start)[0];
+    return first === clip ? `ApplyMethod(${face}.set_fill, None, ${n(object.solid!.fillOpacity)}, ${timing})` : null;
+  }
+  if (params.revertOnEnd === true) return colorChangeCode({ ...clip, parameters: { ...params, strokeEnabled: false } }, face);
+  if (params.fillEnabled === false) return null;
+  const fill = cssColor(typeof params.targetFillColor === 'string' ? params.targetFillColor : undefined);
+  const opacity = typeof params.targetFillOpacity === 'number' ? Math.min(1, Math.max(0, params.targetFillOpacity)) : null;
+  if (!fill && opacity === null) return null;
+  return `ApplyMethod(${face}.set_fill, ${fill ? quoted(fill) : 'None'}${opacity !== null ? `, ${n(opacity)}` : ''}, ${timing}, rate_func=smooth)`;
 }
 
 const SOLID_ROTATE_HELPER = `def rotate_solid(solid, start, delta, center, roll, run_time):
@@ -837,8 +860,19 @@ function solidCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
     const model = solidPolyhedron(solid)!;
     lines.push(`${faces} = Polyhedron(vertex_coords=[${model.vertices.map(vec).join(', ')}], faces_list=${JSON.stringify(model.faces)}).faces`);
   }
+  const ownFaces = solidFaces(solid);
+  const usesFaces = Object.keys(solid.faceColors).length > 0
+    || clips.some((c) => c.targetId === object.id && solidSubElementOf(c)?.kind === 'face');
+  if (solid.type === 'box' && usesFaces) {
+    // Cada cara se elige por su dirección (antes de girar) y queda en el orden del editor.
+    lines.push(`${faces} = VGroup(*[max(${faces}, key=lambda face: np.dot(face.get_center(), side)) for side in (OUT, IN, RIGHT, LEFT, UP, DOWN)])`);
+  }
   lines.push(
     `${faces}.set_fill(color=${quoted(cssColor(solid.fill) ?? '#58C4DD')}, opacity=${n(solid.fillOpacity)})`,
+    ...ownFaces.flatMap(({ id }, i) => {
+      const own = cssColor(solid.faceColors[id]);
+      return own ? [`${faces}[${i}].set_fill(color=${quoted(own)})`] : [];
+    }),
     `${faces}.set_stroke(width=0)`,
     `${faces}.apply_matrix(solid_matrix(${n(solid.rotX)}, ${n(solid.rotY)}, ${n(solid.rotZ)}), about_point=ORIGIN)`,
   );
@@ -901,6 +935,11 @@ function solidCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
   lines.push(`${name}.shift(${stagePoint(object, width, height)})`);
   const hidden = [...solidPartLayout(object, clips).reveal.values()].flatMap((part) => [...part.strokes, ...part.labels]);
   if (hidden.length) lines.push(`hide_part(${hidden.join(', ')})`);
+  // Caras con FadeIn propio: transparentes hasta su clip.
+  ownFaces.forEach(({ id }, i) => {
+    const fades = clips.some((c) => c.targetId === object.id && c.type === 'appear' && c.parameters.subElementId === `solid-face:${id}`);
+    if (fades) lines.push(`${name}[0][${i}].set_fill(opacity=0)`);
+  });
   return lines;
 }
 

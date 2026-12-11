@@ -5,7 +5,7 @@ import {
 } from '../types';
 import { prepareSvg } from './svgImport';
 import { normalizePlane, planeSvg } from './cartesianPlane';
-import { normalizeSolid, solidBoxSize, solidSvg } from './solids3d';
+import { solidFaces, normalizeSolid, solidBoxSize, solidSvg } from './solids3d';
 import { normalizeTable } from './mathTable';
 
 const number = z.number();
@@ -108,6 +108,7 @@ const solid = z.object({
   })).max(24).optional(),
   labels: z.array(z.object({ target: z.string().max(40), tex: z.string().max(200), offset: nonnegative })).max(60).optional(),
   labelSize: positive.optional(),
+  faceColors: z.record(z.string().max(10), hex).optional(),
 });
 const object2D = z.object({
   ...baseObject, kind: z.enum(['svg', 'formula']), sourceSvg: z.string(),
@@ -253,10 +254,14 @@ const project = z.object({
     // Cámara 3D: solo sobre el objeto raíz (un plano cartesiano) y con ángulos dentro de sus límites.
     .refine((clip) => clip.type !== 'camera3d' || !clip.targetId.includes('.'), { message: 'La cámara 3D se aplica a un plano completo.' })
     .refine((clip) => clip.type !== 'projectCurve3d' || !clip.targetId.includes('.'), { message: 'La proyección de curva se aplica a un plano completo.' })
-    // Ángulos y etiquetas de un sólido: solo Create, FadeIn e Indicate, apuntando al sólido completo.
-    .refine((clip) => !SOLID_SUB_ID.test(String(clip.parameters.subElementId ?? ''))
-      || (!clip.targetId.includes('.') && (clip.type === 'draw' || clip.type === 'appear' || clip.type === 'indicate')),
-    { message: 'Animación de ángulo o etiqueta no válida.' })
+    // Partes de un sólido, apuntando al sólido completo. Ángulos y etiquetas: Create, FadeIn e Indicate; caras:
+    // FadeIn, Indicate y Cambiar Color.
+    .refine((clip) => {
+      const sub = solidSubElementOf(clip);
+      if (!sub) return true;
+      const own = sub.kind === 'face' ? 'colorChange' : 'draw';
+      return !clip.targetId.includes('.') && (clip.type === own || clip.type === 'appear' || clip.type === 'indicate');
+    }, { message: 'Animación de ángulo, etiqueta o cara no válida.' })
     // Desplazamiento 3D: sobre un plano completo y apuntando a `plot:<id>` o `point:<id>`.
     .refine((clip) => clip.type !== 'shift3d' || (!clip.targetId.includes('.') && /^(plot|point):/.test(String(clip.parameters.subElementId ?? ''))),
     { message: 'El desplazamiento 3D se aplica a una gráfica o un punto de un plano.' })),
@@ -343,12 +348,15 @@ export function parseProject(text: string): Project {
   // Rotación 3D: solo sobre un sólido.
   const solidIds = new Set(objects.filter((object) => object.solid).map((object) => object.id));
   p.clips = p.clips.filter((clip) => clip.type !== 'rotate3d' || solidIds.has(clip.targetId));
-  // Ángulos y etiquetas: solo sobre un sólido; los de un ángulo que ya no existe se descartan (su id se reutiliza).
+  // Ángulos, etiquetas y caras: solo sobre un sólido; los de un ángulo (su id se reutiliza) o cara que ya no existe se
+  // descartan.
   p.clips = p.clips.filter((clip) => {
     const sub = solidSubElementOf(clip);
     if (!sub) return true;
     const solid = objects.find((object) => object.id === clip.targetId)?.solid;
-    return !!solid && (sub.kind === 'label' || !!solid.angles?.some((angle) => angle.id === sub.id));
+    if (!solid) return false;
+    if (sub.kind === 'face') return solidFaces(solid).some((face) => face.id === sub.id);
+    return sub.kind === 'label' || !!solid.angles?.some((angle) => angle.id === sub.id);
   });
   // Desplazamiento 3D: solo sobre un plano cuyo sub-elemento (gráfica o punto) exista.
   p.clips = p.clips.filter((clip) => {

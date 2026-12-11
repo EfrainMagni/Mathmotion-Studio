@@ -22,6 +22,7 @@ import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LIN
 import { TABLE_PRESETS, compileTableFormula, firstDataRow, looksLikeLatex, resizeTable, tableFromText } from '../engine/mathTable';
 import { Field, NumberInput, btn, btnPrimary, input } from './ui';
 import {
+  solidFaces,
   angle3d, newSolidAngle, normalizeSolid, solidAnglePresets, solidDimensions, solidEdgePairs, solidPointRefs, withSolidLabel,
 } from '../engine/solids3d';
 
@@ -2184,6 +2185,7 @@ function SolidInspector() {
         <Toggle label="Aristas ocultas discontinuas" checked={solid.dashedHiddenEdges}
           onChange={(dashedHiddenEdges) => patch({ dashedHiddenEdges })} />
       </Section>
+      <SolidFacesSection key={`faces-${object.id}`} objectId={object.id} solid={solid} patch={patch} />
       <SolidLabelsSection key={object.id} objectId={object.id} solid={solid} patch={patch} />
       <SolidAnglesSection objectId={object.id} solid={solid} patch={patch} />
     </>
@@ -2208,6 +2210,66 @@ function SolidPartControls({ objectId, subElementId, name }: { objectId: string;
       <button className={button(false)} aria-label={`Indicate de ${name}`} title="Añade un pulso que resalta el elemento en el cabezal"
         onClick={() => actions.addClip({ targetId: objectId, type: 'indicate', start: now(), duration: 1, parameters: { subElementId } })}>Indicate</button>
     </div>
+  );
+}
+
+/** Caras de una pirámide o caja: selección, color propio y animaciones en el Timeline. */
+function SolidFacesSection({ objectId, solid, patch }: { objectId: string; solid: SolidGeometry; patch: SolidPatch }) {
+  const picked = useStore((s) => (s.ui.solidFace?.objectId === objectId ? s.ui.solidFace.faceId : null));
+  const hovered = useStore((s) => (s.ui.solidFaceHover?.objectId === objectId ? s.ui.solidFaceHover.faceId : null));
+  const clips = useStore((s) => s.project.clips);
+  const [target, setTarget] = useState('#ff6b6b');
+  const group = useRef<symbol | undefined>(undefined);
+  const faces = solidFaces(solid);
+  if (!faces.length) return null;
+  const now = () => Math.round(store.getState().ui.time * 100) / 100;
+  const hover = (faceId: string | null) => store.setUi({ solidFaceHover: faceId ? { objectId, faceId } : null });
+  const swatch = 'h-6 w-8 shrink-0 cursor-pointer rounded border border-bezel bg-transparent';
+  const button = `${btn} flex-1 justify-center text-[10px]`;
+  return (
+    <Section title="Caras del sólido" defaultOpen>
+      {faces.map(({ id, name }) => {
+        const own = solid.faceColors[id];
+        const active = picked === id;
+        const subElementId = `solid-face:${id}`;
+        const fades = clips.some((c) => c.targetId === objectId && c.type === 'appear' && c.parameters.subElementId === subElementId);
+        return (
+          <div key={id} onMouseEnter={() => hover(id)} onMouseLeave={() => hover(null)}
+            className={`space-y-1 rounded border p-1.5 ${active ? 'border-accent bg-accent-soft' : hovered === id ? 'border-accent' : 'border-bezel'}`}>
+            <button className="flex w-full items-center gap-2 text-left text-[11px] text-slate-300" aria-pressed={active}
+              onClick={() => store.setUi({ solidFace: active ? null : { objectId, faceId: id } })}>
+              <span className="h-3 w-3 rounded-sm border border-bezel" style={{ background: own ?? solid.fill }} />
+              {name}
+            </button>
+            {active && (
+              <>
+                <div className="flex items-center justify-between gap-1 text-[11px] text-slate-300">
+                  <span>Relleno</span>
+                  <input type="color" className={swatch} aria-label={`Color de ${name}`} value={own ?? (/^#[\da-f]{6}$/i.test(solid.fill) ? solid.fill : '#58c4dd')}
+                    onPointerDown={() => { group.current = Symbol('solid-face'); }} onFocus={() => { group.current = Symbol('solid-face'); }}
+                    onChange={(e) => patch({ faceColors: { ...solid.faceColors, [id]: e.target.value } }, group.current)} />
+                  <button className={btn} disabled={!own} title="Volver al color base del sólido"
+                    onClick={() => patch({ faceColors: Object.fromEntries(Object.entries(solid.faceColors).filter(([key]) => key !== id)) })}>Restablecer</button>
+                </div>
+                <div className="flex items-center justify-between gap-1 text-[11px] text-slate-300">
+                  <span>Color destino</span>
+                  <input type="color" className={swatch} aria-label={`Color destino de ${name}`} value={target} onChange={(e) => setTarget(e.target.value)} />
+                </div>
+                <div className="flex gap-1" role="group" aria-label={`Animar ${name} en el Timeline`}>
+                  <button className={button} title="Destello de color y brillo en el cabezal"
+                    onClick={() => actions.addClip({ targetId: objectId, type: 'indicate', start: now(), duration: 1, parameters: { subElementId, scale: 1 } })}>Indicate</button>
+                  <button className={button} title="Transición suave al color destino"
+                    onClick={() => actions.addClip({ targetId: objectId, type: 'colorChange', start: now(), duration: 1,
+                      parameters: { subElementId, fillEnabled: true, targetFillColor: target, strokeEnabled: false } })}>Cambiar Color</button>
+                  <button className={`${button} ${fades ? 'border-accent bg-accent-soft' : ''}`} aria-pressed={fades} title="Oculta hasta que empiece el clip"
+                    onClick={() => actions.toggleSolidPartEntrance(objectId, subElementId, 'appear', now(), 0.8)}>FadeIn</button>
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })}
+    </Section>
   );
 }
 
