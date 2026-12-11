@@ -1,10 +1,10 @@
 import {
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground, solidSubElementOf,
-  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, rotate3dSpecOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
+  sceneBackgroundGeometry, sceneDuration, sweepSpecOf, type PlaneRevolution, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, rotate3dSpecOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
 } from '../types';
 import { svgWithVertices } from './vertices';
 import { cellTex } from './mathTable';
-import { dashPattern, expressionToPython, expressionToPython2, expressionToPython3, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, vectorFieldSamples, zAxisOf } from './cartesianPlane';
+import { REVOLUTION_RES, dashPattern, expressionToPython, expressionToPython2, expressionToPython3, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, vectorFieldSamples, zAxisOf } from './cartesianPlane';
 import { RIGHT_ANGLE_SIDE, solidAnglesAt, solidAnnotations, solidFaces, solidLatexFailed, solidMesh, solidPolyhedron } from './solids3d';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
@@ -322,7 +322,8 @@ function planeCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
 function planeNeeds3D(object: Obj2D, clips: readonly Clip[]) {
   const plane = object.plane;
   return !!plane && (planeIs3D(plane) || clips.some((clip) => (clip.type === 'camera3d' || clip.type === 'projectCurve3d') && clip.targetId === object.id)
-    || !!plane.plots?.some((plot) => (plot.kind === 'z_of_xy' || plot.kind === 'parametric_3d') && plot.visible) || !!plane.points?.some((entry) => !!entry.z));
+    || !!plane.plots?.some((plot) => (plot.kind === 'z_of_xy' || plot.kind === 'parametric_3d') && plot.visible)
+    || !!plane.revolutions?.some((solid) => solid.visible) || !!plane.points?.some((entry) => !!entry.z));
 }
 
 /**
@@ -492,6 +493,11 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
     const id = projectionVar(name, clip.id);
     commands.push(...curve3d(id, plot, body, spec.plane), `${name}.add(${id})`);
   }
+  for (const solid of plane.revolutions ?? []) {
+    if (!solid.visible) continue;
+    const code = revolutionCode(name, solid);
+    if (code) commands.push(...code, `${name}.add(${name}_${solid.id})`);
+  }
   // Campos vectoriales: con la cámara inclinada (o animada) se muestrean también en Z, como en el editor.
   const fieldsIn3D = (plane.tiltAngle ?? 0) > 0 || clips.some((clip) => clip.type === 'camera3d' && clip.targetId === object.id);
   for (const field of plane.vectorFields ?? []) {
@@ -538,8 +544,80 @@ function plane3dCode(object: Obj2D, style: NodeStyle, width: number, height: num
   // El centro de la caja X × Y × Z va al lugar del objeto en el escenario (la cámara orbita alrededor de él).
   const center = (a: number, b: number) => (a + b) / 2;
   commands.push(`${name}.shift(${stagePoint(object, width, height)} - ${at(center(plane.xMin, plane.xMax), center(plane.yMin, plane.yMax), center(zMin, zMax))})`);
+  // Los discos van después de colocar el plano y fuera de su VGroup: `always_redraw` los recalcula en cada fotograma.
+  for (const solid of plane.revolutions ?? []) {
+    if (solid.visible && solid.showSlice) commands.push(...revolutionDiscCode(object, solid, style, clips));
+  }
   return commands;
 }
+
+/** Coordenadas Python del punto `(u, radio, v)` según el eje de revolución. */
+const revolutionC2p = (axes: string, axis: PlaneRevolution['axis'], u: string, radius: string) => (axis === 'x'
+  ? `${axes}.c2p(${u}, ${radius} * np.cos(v), ${radius} * np.sin(v))`
+  : `${axes}.c2p(${radius} * np.cos(v), ${radius} * np.sin(v), ${u})`);
+
+/** Sólido de revolución → `VGroup(Surface, anillos, curva perfil)` dentro del plano. `null` si el perfil no es válido. */
+function revolutionCode(name: string, solid: PlaneRevolution): string[] | null {
+  const body = expressionToPython(solid.expression);
+  if (!body) return null;
+  const id = `${name}_${solid.id}`;
+  const axes = `${name}_axes`;
+  const tint = quoted(cssColor(solid.color) ?? '#58C4DD');
+  const range = `[${n(solid.uMin)}, ${n(solid.uMax)}]`;
+  const lines = [
+    `${id}_fn = lambda x: float(np.nan_to_num(${body}, nan=0.0, posinf=0.0, neginf=0.0))`,
+    `${id}_surface = Surface(lambda u, v: ${revolutionC2p(axes, solid.axis, 'u', `${id}_fn(u)`)},`,
+    `    u_range=${range}, v_range=[0, TAU], resolution=(${REVOLUTION_RES.u}, ${REVOLUTION_RES.v}), checkerboard_colors=False,`,
+    `    fill_color=${tint}, fill_opacity=${n(solid.opacity)}, stroke_color=${tint}, stroke_width=0.6, stroke_opacity=0.65)`,
+    `${id} = VGroup(${id}_surface)`,
+  ];
+  if (solid.showRings) {
+    const step = (solid.uMax - solid.uMin) / 10;
+    lines.push(
+      `${id}.add(VGroup(*[ParametricFunction(lambda v, u=u: ${revolutionC2p(axes, solid.axis, 'u', `${id}_fn(u)`)},`,
+      `    t_range=[0, TAU], color="#E5E7EB", stroke_width=1.2, stroke_opacity=0.45) for u in np.linspace(${n(solid.uMin + step)}, ${n(solid.uMax - step)}, 9)]))`,
+    );
+  }
+  if (solid.showProfile) {
+    const point = solid.axis === 'x' ? `${axes}.c2p(u, 0, ${id}_fn(u))` : `${axes}.c2p(0, ${id}_fn(u), u)`;
+    lines.push(`${id}.add(ParametricFunction(lambda u: ${point}, t_range=${range}, color="#FFFFFF", stroke_width=3))`);
+  }
+  return lines;
+}
+
+/** Disco transversal móvil: `ValueTracker` para `x_slice` (y otro para su visibilidad) + `always_redraw`. */
+function revolutionDiscCode(object: Obj2D, solid: PlaneRevolution, style: NodeStyle, clips: readonly Clip[]): string[] {
+  if (!expressionToPython(solid.expression)) return [];
+  const id = `${object.id}_${solid.id}`;
+  const axes = `${object.id}_axes`;
+  const tint = quoted(cssColor(solid.sliceColor) ?? '#facc15');
+  const opacity = style.opacity ?? 1;
+  // Si el plano o el sólido tienen una entrada (Create / FadeIn), el disco nace oculto y aparece con ella.
+  const hidden = clips.some((clip) => revolutionVisibilityClip(clip, object.id, solid.id) && isEntranceClip(clip));
+  return [
+    `${id}_x = ValueTracker(${n(solid.slice)})`,
+    `${id}_alpha = ValueTracker(${hidden ? 0 : 1})`,
+    '',
+    `def ${id}_build_disc():`,
+    `    x = ${id}_x.get_value()`,
+    `    r = abs(${id}_fn(x))`,
+    `    shown = ${id}_alpha.get_value() * ${n(opacity)}`,
+    `    fill = Surface(lambda s, v: ${revolutionC2p(axes, solid.axis, 'x', 's * r')},`,
+    `        u_range=[0, 1], v_range=[0, TAU], resolution=(1, ${REVOLUTION_RES.v}), checkerboard_colors=False,`,
+    `        fill_color=${tint}, fill_opacity=0.45 * shown, stroke_width=0)`,
+    `    rim = ParametricFunction(lambda v: ${revolutionC2p(axes, solid.axis, 'x', 'r')},`,
+    `        t_range=[0, TAU], color=${tint}, stroke_width=4, stroke_opacity=shown)`,
+    `    return VGroup(fill, rim).set_z_index(${object.id}.z_index)`,
+    '',
+    `${id}_disc = always_redraw(${id}_build_disc)`,
+    `self.add(${id}_disc)`,
+  ];
+}
+
+/** Clips que muestran u ocultan un sólido: los del plano completo y los de su `rev:<id>`. */
+const revolutionVisibilityClip = (clip: Clip, objectId: string, solidId: string) =>
+  clip.targetId === objectId && (isEntranceClip(clip) || clip.type === 'disappear')
+  && (clip.parameters.subElementId === undefined || clip.parameters.subElementId === `rev:${solidId}`);
 
 /** Opacidad (0–1) de un `rgba(...)`; 1 para cualquier otro color. */
 function cssAlpha(value: string | undefined) {
@@ -1105,6 +1183,14 @@ function colorChangeCode(clip: Clip, variable: string, defaultStrokeWidth?: numb
 function planeSubAnimation(clip: Clip, plane: NonNullable<Obj2D['plane']>, variable: string, kind: PlaneSubKind, id: string) {
   const geometry = normalizePlane(plane);
   const duration = `run_time=${n(clip.duration)}`;
+  if (kind === 'rev') {
+    const solid = geometry.revolutions?.find((entry) => entry.id === id);
+    if (!solid?.visible || !expressionToPython(solid.expression)) return null;
+    if (clip.type === 'draw') return `Create(${variable}, lag_ratio=0.02, ${duration})`;
+    if (clip.type === 'appear') return `FadeIn(${variable}, ${duration})`;
+    if (clip.type === 'disappear') return disappearCode(clip, variable);
+    return null;
+  }
   if (kind === 'vf') {
     // Campo vectorial completo (`ArrowVectorField`): Create hace crecer sus flechas con un leve escalonado.
     const field = geometry.vectorFields?.find((entry) => entry.id === id);
@@ -1583,6 +1669,22 @@ export function generateManim(project: Project): { script: string; notes: string
         continue;
       }
     }
+    if (clip.type === 'sweepSlice') {
+      const spec = sweepSpecOf(clip);
+      const solid = object.plane?.revolutions?.find((entry) => entry.id === spec?.id);
+      if (!spec || !solid?.visible || !solid.showSlice || !expressionToPython(solid.expression)) {
+        notes.add('Se omitieron barridos de sección sin disco visible.');
+        continue;
+      }
+      const tracker = `${object.id}_${solid.id}_x`;
+      const inRange = (x: number) => Math.min(solid.uMax, Math.max(solid.uMin, x));
+      const start = Math.max(clip.start, ends.get(tracker) ?? 0);
+      if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+      ends.set(tracker, start + clip.duration);
+      events.push({ start, time: clip.duration, id: tracker, entrance: false, overlay: false, reveal: [],
+        code: `UpdateFromAlphaFunc(${tracker}, lambda m, a: m.set_value(${n(inRange(spec.from))} + (${n(inRange(spec.to) - inRange(spec.from))}) * a), run_time=${n(clip.duration)}, rate_func=smooth)` });
+      continue;
+    }
     const sub = planeSubElementOf(clip);
     if (sub || clip.parameters.subElementId !== undefined) {
       // Clip independiente de una gráfica o punto del plano (`Create(graph)`, `GrowFromCenter(dot)`…).
@@ -1732,6 +1834,20 @@ export function generateManim(project: Project): { script: string; notes: string
     if (!ref) continue;
     ends.set(ref, last + 0.05);
     events.push({ start: last, time: 0.05, id: ref, code: `FadeIn(${ref}, run_time=0.05)`, entrance: true, overlay: false, reveal: [] });
+  }
+  // Los discos quedan fuera del VGroup del plano: su visibilidad sigue las entradas y salidas mediante un tracker.
+  for (const object of project.objects) {
+    for (const solid of object.plane?.revolutions ?? []) {
+      if (!solid.visible || !solid.showSlice || !expressionToPython(solid.expression)) continue;
+      const tracker = `${object.id}_${solid.id}_alpha`;
+      for (const clip of project.clips.filter((c) => revolutionVisibilityClip(c, object.id, solid.id))) {
+        events.push({ start: clip.start, time: clip.duration, id: tracker, entrance: false, overlay: false, reveal: [],
+          code: `ApplyMethod(${tracker}.set_value, ${clip.type === 'disappear' ? 0 : 1}, run_time=${n(clip.duration)})` });
+      }
+    }
+  }
+  if (project.objects.some((object) => object.plane?.revolutions?.some((solid) => solid.visible))) {
+    notes.add('Sólidos de revolución: se exportan como Surface y el disco con ValueTracker + always_redraw; el orden de profundidad entre disco y malla lo decide Manim y puede diferir del editor.');
   }
   events.sort((a, b) => a.start - b.start);
   if (project.objects.some((object) => object.plane?.plots?.length)) notes.add('Gráficas f(x): Manim no recorta al área del plano; las funciones con dominio restringido o asíntotas pueden requerir ajustar x_range o discontinuities.');

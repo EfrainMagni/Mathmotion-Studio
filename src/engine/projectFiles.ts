@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, SOLID_SUB_ID, solidSubElementOf, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
+  FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, REVOLUTION_LIMITS, SOLID_SUB_ID, planeSubElementOf, solidSubElementOf, sweepSpecOf, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
   pruneSavedGroups, type Obj2D, type Project, type TableData,
 } from '../types';
 import { prepareSvg } from './svgImport';
@@ -57,6 +57,12 @@ const planeVectorField = z.object({
   normalize: z.boolean().optional(), colorMode: z.enum(['magnitude', 'solid']).optional(), color: hex.optional(),
   palette: z.enum(['manim', 'plasma', 'viridis']).optional(), strokeWidth: positive.optional(), opacity: number.min(0).max(1).optional(),
 });
+/** Sólido de revolución: `normalizePlane` acota y completa al abrir. */
+const planeRevolution = z.object({
+  id: planeItemId, expression: z.string().max(200), uMin: number, uMax: number, axis: z.enum(['x', 'z']),
+  color: hex, opacity: number.min(0).max(1), showProfile: z.boolean(), showRings: z.boolean(), showSlice: z.boolean(),
+  slice: number, sliceColor: hex, visible: z.boolean(),
+}).partial().required({ id: true, expression: true });
 /** Plano cartesiano: todos los campos son opcionales; `normalizePlane` completa y sanea al abrir. */
 const plane = z.object({
   width: positive, height: positive,
@@ -71,6 +77,8 @@ const plane = z.object({
   plots: z.array(planePlot).max(50), points: z.array(planePoint).max(200),
   // Campos vectoriales 2D / 3D: opcionales (archivos antiguos no los tienen).
   vectorFields: z.array(planeVectorField).max(20),
+  // Sólidos de revolución: opcionales (archivos antiguos no los tienen).
+  revolutions: z.array(planeRevolution).max(8),
   // Modo 3D (ThreeDAxes): opcional; `normalizePlane` acota ángulos y rango Z y descarta lo que sea el valor por defecto.
   enable3D: z.boolean(), tiltAngle: number, yawAngle: number,
   zMin: number, zMax: number, zStep: positive, zLabel: z.string().max(12), zColor: hex,
@@ -175,6 +183,9 @@ const parameters = z.record(z.string(), z.union([number, z.string(), z.boolean()
     // Desplazamiento 3D: `dx`/`dy`/`dz` numéricos y acotados.
     (['dx', 'dy', 'dz'] as const).some((key) => input[key] !== undefined &&
       (typeof input[key] !== 'number' || Math.abs(input[key] as number) > SHIFT3D_LIMIT)) ||
+    // Barrido de sección: extremos numéricos y acotados.
+    (['sliceFrom', 'sliceTo'] as const).some((key) => input[key] !== undefined &&
+      (typeof input[key] !== 'number' || Math.abs(input[key] as number) > REVOLUTION_LIMITS.u)) ||
     // Transformación de grupo: listas de ids de objeto raíz separadas por comas.
     (input.sourceObjectIds !== undefined && !objectIdList.safeParse(input.sourceObjectIds).success) ||
     (input.targetObjectIds !== undefined && !objectIdList.safeParse(input.targetObjectIds).success) ||
@@ -244,7 +255,7 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep', 'rotate3d',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep', 'rotate3d', 'sweepSlice',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,
@@ -264,7 +275,11 @@ const project = z.object({
     }, { message: 'Animación de ángulo, etiqueta o cara no válida.' })
     // Desplazamiento 3D: sobre un plano completo y apuntando a `plot:<id>` o `point:<id>`.
     .refine((clip) => clip.type !== 'shift3d' || (!clip.targetId.includes('.') && /^(plot|point):/.test(String(clip.parameters.subElementId ?? ''))),
-    { message: 'El desplazamiento 3D se aplica a una gráfica o un punto de un plano.' })),
+    { message: 'El desplazamiento 3D se aplica a una gráfica o un punto de un plano.' })
+    // Barrido de sección: sobre un plano completo y apuntando a `rev-slice:<id>` (que no admite otros clips).
+    .refine((clip) => (clip.type === 'sweepSlice') === String(clip.parameters.subElementId ?? '').startsWith('rev-slice:')
+      && (clip.type !== 'sweepSlice' || (!clip.targetId.includes('.') && sweepSpecOf(clip) !== null)),
+    { message: 'El barrido de sección se aplica al disco de un sólido de revolución.' })),
   // Grupos guardados con etiqueta (opcional: los archivos antiguos no los tienen).
   savedGroups: z.array(z.object({
     id: z.string().regex(/^g[1-9]\d*$/),
@@ -366,6 +381,13 @@ export function parseProject(text: string): Project {
     return !!spec && !!plane && (spec.key.startsWith('plot:')
       ? !!plane.plots?.some((plot) => `plot:${plot.id}` === spec.key)
       : !!plane.points?.some((point) => `point:${point.id}` === spec.key));
+  });
+  // Sólidos de revolución y sus discos: se descartan los clips cuyo sólido ya no existe.
+  p.clips = p.clips.filter((clip) => {
+    const sub = planeSubElementOf(clip);
+    if (sub?.kind !== 'rev' && sub?.kind !== 'rev-slice') return true;
+    const owner = objects.find((object) => object.id === clip.targetId.split('.')[0]);
+    return !!owner?.plane?.revolutions?.some((solid) => solid.id === sub.id);
   });
   // Proyección de curva 3D: solo sobre un plano que tenga la curva paramétrica de origen y un plano destino válido.
   p.clips = p.clips.filter((clip) => {

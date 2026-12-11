@@ -26,6 +26,7 @@ import {
   type Clip,
   type ClipParams,
   type ClipType,
+  planeSubElementOf,
   type FocusParams,
   type FocusTarget,
   type GlyphStyle,
@@ -610,9 +611,20 @@ export const actions = {
     if (!object.plane) return;
     const plane = normalizePlane({ ...object.plane, ...patch });
     const sourceSvg = planeSvg(plane);
+    // Un sólido de revolución eliminado arrastra sus clips (su id se reutiliza) en la misma entrada de historial.
+    const kept = new Set((plane.revolutions ?? []).map((solid) => solid.id));
+    const orphan = (clip: Clip) => {
+      const sub = clip.targetId === object.id ? planeSubElementOf(clip) : null;
+      return (sub?.kind === 'rev' || sub?.kind === 'rev-slice') && !kept.has(sub.id);
+    };
+    const prune = state.project.clips.some(orphan);
+    const step = group ?? (prune ? Symbol('plane-edit') : undefined);
     actions.updateObject(object.id, {
       ...extra, plane, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup,
-    }, group);
+    }, step);
+    if (!prune) return;
+    store.setProject((p) => ({ ...p, clips: p.clips.filter((clip) => !orphan(clip)) }), step);
+    if (!state.project.clips.some((clip) => clip.id === state.ui.selectedClip)) store.setUi({ selectedClip: null });
   },
 
   /** Inserta un sólido 3D (`solids3d`) centrado en el lienzo y lo deja seleccionado. */
