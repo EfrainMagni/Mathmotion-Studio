@@ -630,7 +630,39 @@ export const actions = {
     if ((Object.keys(solid) as (keyof SolidGeometry)[]).every((key) => JSON.stringify(solid[key]) === JSON.stringify(current[key]))) return;
     const sourceSvg = solidSvg(solid);
     const size = solidBoxSize(solid);
-    actions.updateObject(object.id, { solid, sourceSvg, bw: size, bh: size, markup: prepareSvg(sourceSvg, object.id).markup }, group);
+    // Un ángulo eliminado arrastra sus clips (su id se reutiliza) en la misma entrada de historial. Los de etiquetas se
+    // conservan, inactivos, para no perderlos al vaciar el campo mientras se reescribe.
+    const kept = new Set(solid.angles.map((angle) => `solid-angle:${angle.id}`));
+    const orphan = (clip: Clip) => clip.targetId === object.id
+      && String(clip.parameters.subElementId ?? '').startsWith('solid-angle:') && !kept.has(String(clip.parameters.subElementId));
+    const prune = state.project.clips.some(orphan);
+    const step = group ?? (prune ? Symbol('solid-edit') : undefined);
+    actions.updateObject(object.id, { solid, sourceSvg, bw: size, bh: size, markup: prepareSvg(sourceSvg, object.id).markup }, step);
+    if (!prune) return;
+    store.setProject((p) => ({ ...p, clips: p.clips.filter((clip) => !orphan(clip)) }), step);
+    if (!state.project.clips.some((clip) => clip.id === state.ui.selectedClip)) store.setUi({ selectedClip: null });
+  },
+
+  /**
+   * Entrada propia (Create / FadeIn) de un ángulo o etiqueta de un sólido: la crea, le cambia el efecto conservando
+   * inicio y duración, o la quita si ya tenía ese mismo efecto. Siempre es una sola entrada de historial.
+   */
+  toggleSolidPartEntrance(objectId: string, subElementId: string, type: 'draw' | 'appear', start: number, duration: number) {
+    const mine = (clip: Clip) => clip.targetId === objectId && clip.parameters.subElementId === subElementId
+      && (clip.type === 'draw' || clip.type === 'appear');
+    const found = state.project.clips.find(mine);
+    if (!found) {
+      actions.addClip({ targetId: objectId, type, start, duration, parameters: { subElementId } });
+    } else if (found.type === type) {
+      store.setProject((p) => ({ ...p, clips: p.clips.filter((clip) => !mine(clip)) }));
+      if (!state.project.clips.some((clip) => clip.id === state.ui.selectedClip)) store.setUi({ selectedClip: null });
+    } else {
+      store.setProject((p) => ({
+        ...p,
+        clips: p.clips.map((clip) => (mine(clip) ? { ...clip, type, parameters: { ...defaultClipParams(type), subElementId } } : clip)),
+      }));
+      store.setUi({ selectedClip: found.id });
+    }
   },
 
   /**

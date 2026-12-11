@@ -3,7 +3,7 @@ import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
 import { planeSvg } from './cartesianPlane';
-import { solidAnglesAt, solidSvg } from './solids3d';
+import { solidAnglesAt, solidPartEntrance, solidPartPulse, solidPartsAt, solidSvg, type SolidPartState } from './solids3d';
 import { tableGeometry } from './mathTable';
 import {
   clipGlyphs, connectorPlan, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphChar, glyphKey, glyphRuns, matchGlyphs, mixColor,
@@ -1221,8 +1221,10 @@ export class SceneRuntime {
   }
 
   /** `Create` de un sólido: primero se trazan las aristas (las ocultas con su patrón) y después se rellenan las caras. */
-  private animateSolid(svg: SVGSVGElement, progress: number, P: (el: Element) => Props, mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void) {
-    const edges = Array.from(svg.querySelectorAll('[data-solid-edge]'));
+  private animateSolid(svg: SVGSVGElement, progress: number, P: (el: Element) => Props, mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void, parts: ReadonlyMap<string, SolidPartState>) {
+    // Los ángulos y etiquetas con entrada propia no siguen el `Create` del sólido.
+    const inherits = (el: Element) => !solidPartEntrance(parts, el.getAttribute('data-solid-part')?.split(' ') ?? ['']);
+    const edges = Array.from(svg.querySelectorAll('[data-solid-edge]')).filter(inherits);
     const lag = 0.06;
     const slice = 1 / (1 + Math.max(0, edges.length - 1) * lag);
     const drawn = clamp01(progress / SOLID_EDGE_PHASE);
@@ -1238,7 +1240,68 @@ export class SceneRuntime {
     });
     const filled = smooth(clamp01((progress - SOLID_EDGE_PHASE) / (1 - SOLID_EDGE_PHASE)));
     // Las etiquetas LaTeX aparecen con las caras (los arcos y segmentos auxiliares se trazan con las aristas).
-    for (const el of Array.from(svg.querySelectorAll('[data-solid-face], [data-solid-label]'))) mul(el, 'opacity', filled, this.baseOpacity(el));
+    for (const el of Array.from(svg.querySelectorAll('[data-solid-face], [data-solid-label]')).filter(inherits)) mul(el, 'opacity', filled, this.baseOpacity(el));
+  }
+
+  /**
+   * Ángulos y etiquetas con clip propio: ocultos antes de su entrada; `Create` traza el arco y el segmento auxiliar y
+   * después muestra la fórmula; `Indicate` pulsa (color, grosor y escala) y regresa.
+   */
+  private animateSolidParts(svg: SVGSVGElement, parts: ReadonlyMap<string, SolidPartState>, P: (el: Element) => Props, mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void) {
+    const elements = Array.from(svg.querySelectorAll('[data-solid-part]'));
+    const ownersOf = (el: Element) => el.getAttribute('data-solid-part')!.split(' ');
+    const stroked = new Set(elements.filter((el) => el.hasAttribute('data-solid-edge')).flatMap(ownersOf));
+    for (const el of elements) {
+      const owners = ownersOf(el);
+      const label = el.hasAttribute('data-solid-label');
+      const highlight = el.hasAttribute('data-solid-highlight');
+      const entrance = solidPartEntrance(parts, owners);
+      if (entrance && !highlight) {
+        const r = entrance.progress;
+        if (label) {
+          // Con arco o segmento propio, la fórmula espera a que el trazo vaya avanzado.
+          const lead = stroked.has(owners[0]) ? 0.35 : 0;
+          mul(el, 'opacity', entrance.mode === 'appear' ? easeOut(r) : smooth(clamp01((r - lead) / (1 - lead))), this.baseOpacity(el));
+        } else if (r <= 0) {
+          P(el)['stroke-opacity'] = '0';
+        } else if (entrance.mode === 'appear') {
+          mul(el, 'opacity', easeOut(r), this.baseOpacity(el));
+        } else {
+          const info = this.geomInfo(el);
+          const ps = clamp01(r / SOLID_EDGE_PHASE);
+          if (ps < 1 && info.dashLen > 0) {
+            const dashed = dashedReveal(el.getAttribute('data-mm-dash'), info.dashLen, ps);
+            const pr = P(el);
+            pr['stroke-dasharray'] = dashed ?? String(info.dashLen);
+            pr['stroke-dashoffset'] = dashed ? '0' : String(info.dashLen * (1 - ps));
+          }
+        }
+      }
+      const pulse = solidPartPulse(parts, owners);
+      if (!pulse || pulse.amount <= 0 || (entrance && entrance.progress <= 0)) continue;
+      const b = pulse.amount;
+      const pr = P(el);
+      if (label) {
+        const [cx, cy] = (el.getAttribute('data-solid-center') ?? '0 0').split(' ').map(Number);
+        const sc = 1 + (pulse.scale - 1) * b;
+        pr.translate = `${cx * (1 - sc)}px ${cy * (1 - sc)}px`;
+        pr.scale = String(sc);
+        pr['transform-box'] = 'view-box';
+        pr['transform-origin'] = '0px 0px';
+        if (pulse.fill) {
+          const key = el.localName === 'text' ? 'fill' : 'color';
+          pr[key] = mixColor(el.getAttribute(key) ?? '#ffffff', pulse.fill, b);
+        }
+        // El radio va en unidades locales del cartel (MathJax dibuja a otra escala).
+        const local = 1 / (Number(el.getAttribute('data-solid-scale')) || 1);
+        pr.filter = `drop-shadow(0 0 ${(6 * b * local).toFixed(2)}px ${pulse.stroke}) brightness(${(1 + 0.2 * b).toFixed(3)})`;
+      } else {
+        const width = Number(el.getAttribute('stroke-width')) || 1;
+        pr.stroke = mixColor(el.getAttribute('stroke') ?? '#ffffff', pulse.stroke, b);
+        pr['stroke-width'] = String(width + (pulse.strokeWidth ?? width * 1.5) * b);
+        if (highlight) pr['stroke-opacity'] = String(b);
+      }
+    }
   }
 
   renderAt(t: number) {
@@ -1504,6 +1567,11 @@ export class SceneRuntime {
     const reveals = this.tableReveals(p);
 
     // 4) Escribir / Dibujar
+    const solidParts = new Map(p.objects.filter((o) => o.solid).map((o) => [o.id, solidPartsAt(p.clips, o.id, t)]));
+    for (const [id, parts] of solidParts) {
+      const svg = this.objs.get(id)?.svg;
+      if (svg && parts.size) this.animateSolidParts(svg, parts, P, mul);
+    }
     for (const [id, st] of states) {
       if (st.draw === null || st.draw >= 1) continue;
       const n = this.nodes.get(id);
@@ -1516,7 +1584,7 @@ export class SceneRuntime {
       }
       if (n.isRoot && this.project?.objects.some((o) => o.id === id && o.solid)) {
         const svg = this.objs.get(id)?.svg;
-        if (svg) this.animateSolid(svg, st.draw, P, mul);
+        if (svg) this.animateSolid(svg, st.draw, P, mul, solidParts.get(id)!);
         continue;
       }
       // Las gráficas y puntos con clip de entrada propio no siguen el `Create` del plano base.

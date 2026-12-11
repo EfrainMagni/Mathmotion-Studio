@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Magnet, Minus, Music2, Pause, Play, Plus, RotateCcw, StepBack, StepForward, Trash2, Volume2 } from 'lucide-react';
 import { actions, store, useStore } from '../store';
-import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { solidSubName } from '../engine/solids3d';
 import { formatGlyphList } from '../engine/glyphs';
 import { audio, engine } from '../engine';
 
@@ -173,7 +174,18 @@ const SPEEDS = [0.5, 1, 1.5] as const;
 const fmt = (n: number) => n.toFixed(2);
 /** Pista propia de los clips Enfoque / Spotlight (afectan a varios objetos y a toda la escena). */
 const FOCUS_LANE = '__focus__';
-const laneOf = (clip: Clip) => (focusSpecOf(clip) ? FOCUS_LANE : clip.targetId);
+/** Pista de un clip: los ángulos y etiquetas de un sólido tienen la suya, hija de la del sólido (`o1|solid-angle:ang1`). */
+const laneOf = (clip: Clip) => (focusSpecOf(clip) ? FOCUS_LANE
+  : solidSubElementOf(clip) ? `${clip.targetId}|${clip.parameters.subElementId}` : clip.targetId);
+
+/** Nombre de una pista; las hijas se muestran como `↳ Ángulo 1`. */
+function laneLabel(id: string, clips: Clip[], objects: Project['objects']): string {
+  if (id === FOCUS_LANE) return '✦ Enfoque / Spotlight';
+  const [objectId, subElementId] = id.split('|');
+  if (!subElementId) return engine.runtime?.nameOf(id) ?? id;
+  const sub = solidSubElementOf(clips[0]);
+  return sub ? `↳ ${solidSubName(objects.find((o) => o.id === objectId)?.solid, sub)}` : id;
+}
 
 /** Alcance legible de un clip: término, glifos o destino (para bloques y descripciones). */
 function clipSubject(clip: Clip, objects: Project['objects']): string {
@@ -182,6 +194,8 @@ function clipSubject(clip: Clip, objects: Project['objects']): string {
   // «Plano · f(x) = x^2» / «Plano · Punto (2, 2)» / «Plano · Guías (2, 2)» (guías animadas aparte del punto).
   const sub = planeSubElementOf(clip);
   if (sub) return `Plano · ${planeSubLabel(objects.find((o) => o.id === clip.targetId.split('.')[0])?.plane, sub)}`;
+  const part = solidSubElementOf(clip);
+  if (part) return `· ${solidSubName(objects.find((o) => o.id === clip.targetId)?.solid, part)}`;
   if (clip.type === 'projectCurve3d') {
     const spec = projectionSpecOf(p);
     return spec ? `→ ${spec.plane.toUpperCase()} · ${spec.plotId}` : '→ (sin curva)';
@@ -351,7 +365,7 @@ function ClipEditor() {
           Mantener origen
         </label>
       )}
-      {clip.type === 'draw' && (
+      {clip.type === 'draw' && !solidSubElementOf(clip) && (
         <label className="flex items-center gap-1" title="lag_ratio de Write (vacío = automático)">
           Lag
           <input type="number" min={0} step={0.05} placeholder="auto" aria-label="lag_ratio" className={`${input} w-14`}
@@ -625,7 +639,9 @@ export function Timeline() {
   const lanes = useMemo(() => {
     const ids: string[] = [];
     for (const c of clips) if (!ids.includes(laneOf(c))) ids.push(laneOf(c));
-    return ids;
+    // Las pistas hijas van justo debajo de la de su sólido (que se muestra aunque no tenga clips propios).
+    const parents = [...new Set(ids.map((id) => id.split('|')[0]))];
+    return parents.flatMap((parent) => [parent, ...ids.filter((id) => id.startsWith(`${parent}|`))]);
   }, [clips]);
 
   // Espacio reproduce/pausa cuando el foco está fuera de campos y diálogos (igual en 16:9 y 9:16).
@@ -772,7 +788,7 @@ export function Timeline() {
 
           {/* Pistas */}
           {lanes.map((id) => (
-            <Lane key={id} id={id} label={id === FOCUS_LANE ? '✦ Enfoque / Spotlight' : engine.runtime?.nameOf(id) ?? id} clips={clips.filter((c) => laneOf(c) === id)} objects={objects} pps={pps} width={width}
+            <Lane key={id} id={id} label={laneLabel(id, clips.filter((c) => laneOf(c) === id), objects)} clips={clips.filter((c) => laneOf(c) === id)} objects={objects} pps={pps} width={width}
               selectedClip={selectedClip} onDown={startBlockDrag} onMove={moveBlockDrag} onUp={endBlockDrag} />
           ))}
           <div className="flex" style={{ height: sfxLaneH }} data-lane="__sfx__">
@@ -888,6 +904,7 @@ function Lane({
       <div className="relative border-b border-bezel" style={{ width }}>
         {clips.map((c) => {
           const spotlight = !!focusSpecOf(c);
+          const resizable = spotlight || !!solidSubElementOf(c);
           return (
           <div
             key={c.id}
@@ -903,8 +920,8 @@ function Lane({
             <span className="truncate font-mono text-[9px] opacity-90">
               {fmt(c.start)}s · {fmt(c.duration)}s{c.sound ? ` · ♪ ${SOUND_LABEL[c.sound]}` : ''}
             </span>
-            {spotlight && (
-              // Asa derecha: arrastrar cambia la duración del enfoque (una sola entrada de historial por gesto).
+            {resizable && (
+              // Asa derecha: arrastrar cambia la duración (una sola entrada de historial por gesto).
               <div className="absolute inset-y-0 right-0 w-1.5 cursor-ew-resize bg-amber-300/40 hover:bg-amber-300/80" title="Arrastra para cambiar la duración"
                 onPointerDown={(e) => onDown(e, c.id, c.duration, 'resize')} onPointerMove={onMove} onPointerUp={onUp} />
             )}
