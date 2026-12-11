@@ -9,6 +9,14 @@ import { useSyncExternalStore } from 'react';
 import {
   SOLID_TYPES,
   STAGE_SIZES,
+  MOVE_DEFAULT_OFFSET,
+  MOVE_LIMIT,
+  centeredToStage,
+  placementOf,
+  positionAt,
+  setEditPoints,
+  stageToCentered,
+  type Placement,
   type SolidGeometry,
   type SolidType,
   SAVED_GROUP_NAME_MAX,
@@ -309,6 +317,8 @@ function stripNodeKeys<T>(rec: Record<string, T>, objId: string): Record<string,
 
 export function defaultClipParams(type: ClipType): ClipParams {
   switch (type) {
+    case 'move':
+      return { toX: MOVE_DEFAULT_OFFSET, toY: 0, easing: 'easeInOut' };
     case 'radar':
       return { color: '#38bdf8' };
     case 'glow':
@@ -580,7 +590,20 @@ export const actions = {
     const y = base.y + base.scale * (cx * Math.sin(th) + cy * Math.cos(th));
     const vector: VectorGeometry = { ...base.vector, ...patch, nodes: translateNodes(nodes, -box.x, -box.y) };
     const sourceSvg = vectorSvg(vector, bw, bh);
-    actions.updateObject(base.id, { x, y, bw, bh, vector, sourceSvg, markup: prepareSvg(sourceSvg, base.id).markup }, group);
+    const markup = prepareSvg(sourceSvg, base.id).markup;
+    store.setProject((p) => {
+      const current = p.objects.find((o) => o.id === base.id);
+      if (!current) return p;
+      // Los destinos de «Mover» son centros de caja: se corrigen lo mismo que el centro para no deformar el recorrido.
+      const dx = x - current.x;
+      const dy = y - current.y;
+      const clips = dx || dy
+        ? p.clips.map((c) => (c.type === 'move' && c.targetId === base.id
+          ? { ...c, parameters: { ...c.parameters, toX: Number(c.parameters.toX) + dx, toY: Number(c.parameters.toY) - dy } }
+          : c))
+        : p.clips;
+      return { ...p, clips, objects: p.objects.map((o) => (o === current ? { ...o, x, y, bw, bh, vector, sourceSvg, markup } : o)) };
+    }, group);
   },
 
   /** Alterna un nodo del trazado entre ángulo (`corner`) y curva suave (`smooth`). */
@@ -776,19 +799,25 @@ export const actions = {
    * tal como estaban al empezar el arrastre (así no se acumula error); todo el gesto comparte `group` y forma una
    * sola entrada de historial.
    */
-  scaleObjects(bases: Obj2D[], anchor: { x: number; y: number }, fx: number, fy: number, group?: symbol) {
+  scaleObjects(bases: Obj2D[], anchor: { x: number; y: number }, fx: number, fy: number, group?: symbol, from?: Record<string, Placement>) {
     if (!bases.length || !(fx > 0) || !(fy > 0) || !Number.isFinite(fx) || !Number.isFinite(fy)) return;
     const byId = new Map(bases.map((base) => [base.id, base]));
+    const time = state.ui.time;
     store.setProject((p) => {
       let changed = false;
+      const points: Record<string, Vertex> = {};
       const objects = p.objects.map((object) => {
         const base = byId.get(object.id);
-        const next = base && scaledObject(base, anchor, fx, fy);
+        if (!base) return object;
+        // Se escala la caja tal como se ve (ya trasladada); el desplazamiento resultante va al punto editable.
+        const start = from?.[object.id] ?? placementOf(p, base, time);
+        const next = scaledObject({ ...base, ...start.shown }, anchor, fx, fy);
         if (!next) return object;
         changed = true;
-        return next;
+        points[object.id] = { x: start.edit.x + (next.x - start.shown.x), y: start.edit.y + (next.y - start.shown.y) };
+        return { ...next, x: object.x, y: object.y };
       });
-      return changed ? { ...p, objects } : p;
+      return changed ? setEditPoints({ ...p, objects }, points, time) : p;
     }, group);
   },
 
@@ -842,7 +871,11 @@ export const actions = {
             const parameters = typeof glyphs === 'string'
               ? { ...entry.parameters, sourceGlyphIds: glyphs.split(',').map((g) => (g.trim().startsWith(`${id}.g`) ? nextId + g.trim().slice(id.length) : g)).join(',') }
               : entry.parameters;
-            clips.push({ ...entry, id: `c${++clip}`, targetId: nextId + entry.targetId.slice(id.length), parameters });
+            // Los destinos de «Mover» se desplazan con la copia para que no acabe encima del original.
+            const placed = entry.type === 'move'
+              ? { ...parameters, toX: Number(parameters.toX) + offset, toY: Number(parameters.toY) - offset }
+              : parameters;
+            clips.push({ ...entry, id: `c${++clip}`, targetId: nextId + entry.targetId.slice(id.length), parameters: placed });
           }
         }
       }
@@ -1182,19 +1215,40 @@ export const actions = {
   translateObjects(ids: string[], dx: number, dy: number, group?: symbol, origins?: Record<string, { x: number; y: number }>) {
     if (!ids.length) return;
     const set = new Set(ids);
+    const time = state.ui.time;
     store.setProject((p) => {
-      let changed = false;
-      const objects = p.objects.map((object) => {
-        if (!set.has(object.id)) return object;
-        const from = origins?.[object.id] ?? object;
-        const x = from.x + dx;
-        const y = from.y + dy;
-        if (x === object.x && y === object.y) return object;
-        changed = true;
-        return { ...object, x, y };
-      });
-      return changed ? { ...p, objects } : p;
+      const points: Record<string, Vertex> = {};
+      for (const object of p.objects) {
+        if (!set.has(object.id)) continue;
+        const from = origins?.[object.id] ?? placementOf(p, object, time).edit;
+        points[object.id] = { x: from.x + dx, y: from.y + dy };
+      }
+      return setEditPoints(p, points, time);
     }, group);
+  },
+
+  /** Campos X / Y (coordenadas centradas) y «Centrar (0, 0)»: cambian la posición inicial o el destino activo. */
+  setObjectPosition(id: string, position: Partial<Vertex>, group?: symbol) {
+    const time = state.ui.time;
+    store.setProject((p) => {
+      const object = p.objects.find((o) => o.id === id);
+      if (!object) return p;
+      const clamp = (v: number) => Math.min(MOVE_LIMIT, Math.max(-MOVE_LIMIT, v));
+      const next = { ...stageToCentered(p.format, placementOf(p, object, time).edit), ...position };
+      return setEditPoints(p, { [id]: centeredToStage(p.format, { x: clamp(next.x), y: clamp(next.y) }) }, time);
+    }, group);
+  },
+
+  /** Crea un clip «Mover» cuyo destino queda 150 px a la derecha de donde está el objeto al empezar. */
+  addMoveClip(objectId: string, options: { start: number; duration: number; sound?: SoundId | null }): string | null {
+    const object = state.project.objects.find((o) => o.id === objectId);
+    if (!object) return null;
+    const from = stageToCentered(state.project.format, positionAt(state.project, object, options.start));
+    const round = (v: number) => Math.round(v * 1000) / 1000;
+    return actions.addClip({
+      targetId: objectId, type: 'move', start: options.start, duration: options.duration, sound: options.sound,
+      parameters: { toX: round(from.x + MOVE_DEFAULT_OFFSET), toY: round(from.y) },
+    });
   },
 
   /**
@@ -1202,15 +1256,16 @@ export const actions = {
    * de cada objeto; los nulos se ignoran.
    */
   shiftObjects(offsets: Record<string, Vertex>) {
+    const time = state.ui.time;
     store.setProject((p) => {
-      let changed = false;
-      const objects = p.objects.map((object) => {
+      const points: Record<string, Vertex> = {};
+      for (const object of p.objects) {
         const off = offsets[object.id];
-        if (!off || (Math.abs(off.x) < 0.005 && Math.abs(off.y) < 0.005)) return object;
-        changed = true;
-        return { ...object, x: r2(object.x + off.x), y: r2(object.y + off.y) };
-      });
-      return changed ? { ...p, objects } : p;
+        if (!off || (Math.abs(off.x) < 0.005 && Math.abs(off.y) < 0.005)) continue;
+        const from = placementOf(p, object, time).edit;
+        points[object.id] = { x: r2(from.x + off.x), y: r2(from.y + off.y) };
+      }
+      return setEditPoints(p, points, time);
     });
   },
 

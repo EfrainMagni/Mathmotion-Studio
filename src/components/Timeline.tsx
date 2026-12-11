@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Magnet, Minus, Music2, Pause, Play, Plus, RotateCcw, StepBack, StepForward, Trash2, Volume2 } from 'lucide-react';
 import { actions, store, useStore } from '../store';
-import { DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, REVOLUTION_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
+import { MOVE_EASINGS, MOVE_LIMIT, moveSpecOf, DEFAULT_CAMERA3D, DEFAULT_FOCUS, DEFAULT_INDICATE_STROKE_WIDTH, DISAPPEAR_MODES, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, PROJECTION_PLANES, REVOLUTION_LIMITS, FOCUS_LIMITS, FPS, SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, cameraSpecOf, clipLabel, disappearModeOf, focusSpecOf, glyphTransformOf, groupTransformOf, indicateSpecOf, parseGlyphIds, planeSubElementOf, planeSubLabel, projectionSpecOf, sceneDuration, solidSubElementOf, soundDuration, type Clip, type ClipParams, type FocusParams, type Project, type SfxClip, type SoundId } from '../types';
 import { solidSubName } from '../engine/solids3d';
 import { formatGlyphList } from '../engine/glyphs';
 import { audio, engine } from '../engine';
@@ -178,6 +178,7 @@ const fmt = (n: number) => n.toFixed(2);
 const FOCUS_LANE = '__focus__';
 /** Pista de un clip: los ángulos y etiquetas de un sólido tienen la suya, hija de la del sólido (`o1|solid-angle:ang1`). */
 const laneOf = (clip: Clip) => (focusSpecOf(clip) ? FOCUS_LANE
+  : clip.type === 'move' ? `${clip.targetId}|move`
   : solidSubElementOf(clip) || clip.type === 'sweepSlice' ? `${clip.targetId}|${clip.parameters.subElementId}` : clip.targetId);
 
 /** Nombre de una pista; las hijas se muestran como `↳ Ángulo 1`. */
@@ -185,6 +186,7 @@ function laneLabel(id: string, clips: Clip[], objects: Project['objects']): stri
   if (id === FOCUS_LANE) return '✦ Enfoque / Spotlight';
   const [objectId, subElementId] = id.split('|');
   if (!subElementId) return engine.runtime?.nameOf(id) ?? id;
+  if (subElementId === 'move') return '↳ Mover';
   // Barrido del disco de un sólido de revolución: `↳ Sección rv1`.
   const swept = planeSubElementOf(clips[0]);
   if (swept?.kind === 'rev-slice') return `↳ Sección ${swept.id}`;
@@ -195,6 +197,10 @@ function laneLabel(id: string, clips: Clip[], objects: Project['objects']): stri
 /** Alcance legible de un clip: término, glifos o destino (para bloques y descripciones). */
 function clipSubject(clip: Clip, objects: Project['objects']): string {
   const p = clip.parameters;
+  if (clip.type === 'move') {
+    const to = moveSpecOf(p);
+    return `→ (${Math.round(to.x)}, ${Math.round(to.y)})`;
+  }
   // Clip de una gráfica, punto o líneas guía de un plano cartesiano:
   // «Plano · f(x) = x^2» / «Plano · Punto (2, 2)» / «Plano · Guías (2, 2)» (guías animadas aparte del punto).
   const sub = planeSubElementOf(clip);
@@ -411,6 +417,24 @@ function ClipEditor() {
             }} />
           Mantener ecuación origen
         </label>
+      )}
+      {clip.type === 'move' && (
+        <>
+          {([['toX', 'Destino X'], ['toY', 'Destino Y']] as const).map(([key, label]) => (
+            <label key={key} className="flex items-center gap-1" title="Coordenadas centradas: (0, 0) es el centro del lienzo, +X derecha, +Y arriba">
+              {label}
+              <NumberInput className={`${input} w-16`} ariaLabel={label} value={Number(clip.parameters[key] ?? 0)} min={-MOVE_LIMIT} max={MOVE_LIMIT} step={10}
+                onChange={(v) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, [key]: v } })} />
+            </label>
+          ))}
+          <label className="flex items-center gap-1">
+            Easing
+            <select className={input} value={moveSpecOf(clip.parameters).easing.id} aria-label="Curva de suavizado"
+              onChange={(e) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, easing: e.target.value } })}>
+              {MOVE_EASINGS.map((easing) => <option key={easing.id} value={easing.id}>{easing.label}</option>)}
+            </select>
+          </label>
+        </>
       )}
       {clip.type === 'disappear' && (
         <select className={`${input} w-40`} aria-label="Modo de salida" title="Desvanecer = FadeOut · Contraer = ShrinkToCenter"
@@ -926,7 +950,7 @@ function Lane({
       <div className="relative border-b border-bezel" style={{ width }}>
         {clips.map((c) => {
           const spotlight = !!focusSpecOf(c);
-          const resizable = spotlight || !!solidSubElementOf(c) || c.type === 'sweepSlice';
+          const resizable = spotlight || !!solidSubElementOf(c) || c.type === 'sweepSlice' || c.type === 'move';
           return (
           <div
             key={c.id}

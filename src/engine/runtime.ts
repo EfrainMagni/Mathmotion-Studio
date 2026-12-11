@@ -1,4 +1,4 @@
-import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSlicesAt, planeSubElementOf, planeViewAt, tableHighlightOf, tableRevealOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type TableRevealSpec, type Vertex } from '../types';
+import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSlicesAt, planeSubElementOf, planeViewAt, positionAt, tableHighlightOf, tableRevealOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type TableRevealSpec, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
@@ -2000,6 +2000,23 @@ export class SceneRuntime {
       return s;
     };
     const sorted = clips.slice().sort((a, b) => a.start - b.start);
+    // Mover / Trasladar: desplazamiento de cada objeto en `t`, sumado al de las demás animaciones.
+    const moved = new Map<string, Pt>();
+    const movers = new Set(sorted.filter((c) => c.type === 'move').map((c) => c.targetId));
+    for (const o of this.project!.objects) {
+      if (!movers.has(o.id) || !this.nodes.has(o.id)) continue;
+      const at = positionAt(this.project!, o, t);
+      const offset = { x: at.x - o.x, y: at.y - o.y };
+      moved.set(o.id, offset);
+      const s = get(o.id);
+      s.dx += offset.x;
+      s.dy += offset.y;
+    }
+    /** El objeto con su centro ya trasladado: las transformaciones entre objetos parten y llegan a esa posición. */
+    const posed = <T extends Obj2D | undefined>(o: T): T => {
+      const offset = o && moved.get(o.id);
+      return offset ? ({ ...o, x: o.x + offset.x, y: o.y + offset.y } as T) : o;
+    };
     // Transformaciones dirigidas glifo → glifo: cada glifo destino se oculta hasta que llega el suyo.
     const directed = directedGlyphClips(sorted);
     const directedOf = new Map<Clip, DirectedGlyphClip>(directed.map((d) => [d.clip, d]));
@@ -2047,7 +2064,7 @@ export class SceneRuntime {
       if (!group) continue;
       for (const id of group.targetObjectIds) {
         if (revealAt.has(id)) continue;
-        const earlier = sorted.some((k) => k !== c && k.start < c.start && (
+        const earlier = sorted.some((k) => k !== c && k.type !== 'move' && k.start < c.start && (
           k.targetId === id || k.parameters.to === id || (groupTransformOf(k)?.targetObjectIds.includes(id) ?? false)));
         if (!earlier) revealAt.set(id, c.start);
       }
@@ -2387,8 +2404,8 @@ export class SceneRuntime {
           const dg = directedOf.get(c);
           if (dg) {
             // Glifo → glifo: sourceGlyphIds[i] viaja (copia o movimiento) hasta targetGlyphIds[i] con `smooth`.
-            const GA = this.formulaOf(dg.spec.sourceObjectId);
-            const GB = this.formulaOf(dg.spec.targetObjectId);
+            const GA = posed(this.formulaOf(dg.spec.sourceObjectId));
+            const GB = posed(this.formulaOf(dg.spec.targetObjectId));
             const rA = GA && this.objs.get(GA.id);
             const rB = GB && this.objs.get(GB.id);
             const gA = rA ? this.geoOf(rA) : null;
@@ -2421,9 +2438,9 @@ export class SceneRuntime {
             break;
           }
           const e = easeInOut(p);
-          const A = this.obj2d(c.targetId);
-          const B = typeof par.to === 'string' && par.to !== c.targetId ? this.obj2d(par.to) : undefined;
-          const fa = A && this.formulaOf(A.id);
+          const A = posed(this.obj2d(c.targetId));
+          const B = posed(typeof par.to === 'string' && par.to !== c.targetId ? this.obj2d(par.to) : undefined);
+          const fa = A && posed(this.formulaOf(A.id));
           const recA = fa ? this.objs.get(fa.id) : undefined;
           const geoA = recA ? this.geoOf(recA) : null;
           const srcIdx = fa ? clipGlyphs(fa, par) : null;
@@ -2431,7 +2448,7 @@ export class SceneRuntime {
             // «Mantener ecuación origen»: A queda fija y solo se anima una copia visual.
             const keep = par.keep === true;
             const ghostOn = !keep || live;
-            const fb = this.formulaOf(B.id);
+            const fb = posed(this.formulaOf(B.id));
             const recB = fb ? this.objs.get(fb.id) : undefined;
             const geoB = recB ? this.geoOf(recB) : null;
             const dst = typeof par.toTerm === 'string' ? fb?.terms?.find((term) => term.id === par.toTerm) : undefined;
@@ -2494,12 +2511,12 @@ export class SceneRuntime {
         }
         case 'groupTransform': {
           const group = groupTransformOf(c);
-          if (group) this.applyGroupTransform(c, group, raw, get, morphs, hiddenIds);
+          if (group) this.applyGroupTransform(c, group, raw, get, morphs, hiddenIds, posed);
           break;
         }
         case 'transformMatch': {
-          const A = this.formulaOf(c.targetId);
-          const B = typeof par.to === 'string' && par.to !== c.targetId ? this.formulaOf(par.to) : undefined;
+          const A = posed(this.formulaOf(c.targetId));
+          const B = posed(typeof par.to === 'string' && par.to !== c.targetId ? this.formulaOf(par.to) : undefined);
           const recA = A && this.objs.get(A.id);
           const recB = B && this.objs.get(B.id);
           const geoA = recA ? this.geoOf(recA) : null;
@@ -2717,6 +2734,7 @@ export class SceneRuntime {
    */
   private applyGroupTransform(
     c: Clip, spec: GroupTransformSpec, raw: number, get: (id: string, ghost?: boolean) => NState, morphs: Morph[], hiddenIds: Set<string>,
+    posed: <T extends Obj2D | undefined>(o: T) => T,
   ) {
     if (raw < 0) return;
     const keep = spec.keepSource;
@@ -2738,7 +2756,13 @@ export class SceneRuntime {
       // Durante la deformación solo se ve la capa interpolada (el origen permanece si se mantiene).
       if (!keep) get(a.id).opacity *= 0;
       get(b.id).opacity *= 0;
-      const pts = ptsA.map((q, i) => ({ x: q.x + (ptsB[i].x - q.x) * e, y: q.y + (ptsB[i].y - q.y) * e }));
+      // El plan se calcula con las posiciones iniciales; aquí se suma el traslado de cada figura.
+      const oa = { x: posed(a).x - a.x, y: posed(a).y - a.y };
+      const ob = { x: posed(b).x - b.x, y: posed(b).y - b.y };
+      const pts = ptsA.map((q, i) => ({
+        x: q.x + oa.x + (ptsB[i].x + ob.x - q.x - oa.x) * e,
+        y: q.y + oa.y + (ptsB[i].y + ob.y - q.y - oa.y) * e,
+      }));
       const d = 'M' + pts.map((q) => `${q.x.toFixed(2)} ${q.y.toFixed(2)}`).join('L') + (closed ? 'Z' : '');
       morphs.push({ key: c.id, afterId: a.id, d, paint: mixPaint(paintA, paintB, e) });
     }
@@ -2746,15 +2770,22 @@ export class SceneRuntime {
       // Cada par viaja junto: el origen se desvanece mientras el destino aparece en la misma pose interpolada.
       const ratio = objSize(b) / objSize(a);
       const k = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+      const pa = posed(a);
+      const pb = posed(b);
       const sa = get(a.id, keep);
-      sa.dx += (b.x - a.x) * e;
-      sa.dy += (b.y - a.y) * e;
+      // La copia «Mantener grupo origen» no hereda el estado del origen: necesita su traslado.
+      if (keep) {
+        sa.dx += pa.x - a.x;
+        sa.dy += pa.y - a.y;
+      }
+      sa.dx += (pb.x - pa.x) * e;
+      sa.dy += (pb.y - pa.y) * e;
       sa.rot += (b.rotation - a.rotation) * e;
       sa.scale *= 1 + (k - 1) * e;
       sa.opacity *= 1 - e;
       const sb = get(b.id);
-      sb.dx += (a.x - b.x) * (1 - e);
-      sb.dy += (a.y - b.y) * (1 - e);
+      sb.dx += (pa.x - pb.x) * (1 - e);
+      sb.dy += (pa.y - pb.y) * (1 - e);
       sb.rot += (a.rotation - b.rotation) * (1 - e);
       sb.scale *= 1 + (1 / k - 1) * (1 - e);
       sb.opacity *= e;

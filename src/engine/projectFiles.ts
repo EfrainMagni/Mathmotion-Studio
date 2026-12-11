@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import {
+import { MOVE_EASINGS, MOVE_LIMIT,
   FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, REVOLUTION_LIMITS, SOLID_SUB_ID, planeSubElementOf, solidSubElementOf, sweepSpecOf, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
   pruneSavedGroups, type Obj2D, type Project, type TableData,
 } from '../types';
@@ -255,13 +255,17 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep', 'rotate3d', 'sweepSlice',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep', 'rotate3d', 'sweepSlice', 'move',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,
   }).refine((clip) => clip.parameters.targets === undefined || clip.type === 'focus', { message: 'Objetivos de enfoque en un clip que no es Focus.' })
     .refine((clip) => clip.type !== 'disappear' || clip.parameters.mode === undefined || clip.parameters.mode === 'fade' || clip.parameters.mode === 'shrink',
     { message: 'Modo de salida no válido.' })
+    // Mover / Trasladar: sobre un objeto completo, con destino numérico y curva conocida.
+    .refine((clip) => clip.type !== 'move' || (!clip.targetId.includes('.')
+      && [clip.parameters.toX, clip.parameters.toY].every((v) => typeof v === 'number' && Math.abs(v) <= MOVE_LIMIT)
+      && MOVE_EASINGS.some((e) => e.id === clip.parameters.easing)), { message: 'Clip «Mover» no válido.' })
     // Cámara 3D: solo sobre el objeto raíz (un plano cartesiano) y con ángulos dentro de sus límites.
     .refine((clip) => clip.type !== 'camera3d' || !clip.targetId.includes('.'), { message: 'La cámara 3D se aplica a un plano completo.' })
     .refine((clip) => clip.type !== 'projectCurve3d' || !clip.targetId.includes('.'), { message: 'La proyección de curva se aplica a un plano completo.' })

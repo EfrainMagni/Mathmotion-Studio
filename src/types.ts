@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep' | 'rotate3d' | 'sweepSlice';
+  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep' | 'rotate3d' | 'sweepSlice' | 'move';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -262,6 +262,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   revealTableStep: 'Revelar fila / columna',
   rotate3d: 'Rotar 3D',
   sweepSlice: 'Barrido de sección',
+  move: 'Mover / Trasladar',
 };
 
 /**
@@ -1580,3 +1581,100 @@ export interface Box {
 
 /** Calidad de exportación de vídeo (fps y tasa de bits en `QUALITY` de `engine/recorder.ts`). */
 export type RecordQuality = 'light' | 'standard' | 'hd' | 'max';
+
+// ------------------------------------------------------------------ coordenadas centradas y clips «Mover»
+
+/**
+ * El proyecto sigue guardando `x`/`y` de cada objeto en px del escenario (origen arriba a la izquierda). Las
+ * coordenadas matemáticas miden el centro de la caja del objeto respecto al centro del lienzo, con +Y hacia arriba.
+ */
+export function stageToCentered(format: StageFormat, point: Vertex): Vertex {
+  const { w, h } = STAGE_SIZES[format];
+  return { x: point.x - w / 2, y: h / 2 - point.y };
+}
+export function centeredToStage(format: StageFormat, point: Vertex): Vertex {
+  const { w, h } = STAGE_SIZES[format];
+  return { x: w / 2 + point.x, y: h / 2 - point.y };
+}
+
+export type MoveEasing = 'easeInOut' | 'linear' | 'easeOut';
+export const MOVE_EASINGS: { id: MoveEasing; label: string; manim: string; ease: (p: number) => number }[] = [
+  { id: 'easeInOut', label: 'easeInOut', manim: 'rate_functions.ease_in_out_cubic', ease: (p) => (p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2) },
+  { id: 'linear', label: 'linear', manim: 'linear', ease: (p) => p },
+  { id: 'easeOut', label: 'easeOut', manim: 'rate_functions.ease_out_cubic', ease: (p) => 1 - Math.pow(1 - p, 3) },
+];
+/** Desplazamiento en X con el que nace un clip «Mover», para que se vea al reproducir. */
+export const MOVE_DEFAULT_OFFSET = 150;
+export const MOVE_LIMIT = 100000;
+
+/** Parámetros de un clip `move`: destino en coordenadas centradas y curva de suavizado. */
+export function moveSpecOf(params: ClipParams): { x: number; y: number; easing: (typeof MOVE_EASINGS)[number] } {
+  const read = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  return { x: read(params.toX), y: read(params.toY), easing: MOVE_EASINGS.find((e) => e.id === params.easing) ?? MOVE_EASINGS[0] };
+}
+
+/** Clips «Mover» de un objeto en orden de inicio (a igual inicio, en orden de creación). */
+export const moveClipsOf = (clips: readonly Clip[], objectId: string): Clip[] =>
+  clips.filter((c) => c.type === 'move' && c.targetId === objectId).sort((a, b) => a.start - b.start);
+
+/**
+ * Centro del objeto en el instante `t` (px del escenario). Manda el último clip «Mover» ya iniciado: parte de donde
+ * estaba el objeto en ese momento (así los clips encadenados, incluso solapados, no dan saltos) y va a su destino.
+ */
+export function positionAt(project: Pick<Project, 'format' | 'clips'>, object: Pick<Obj2D, 'id' | 'x' | 'y'>, t: number): Vertex {
+  const moves = moveClipsOf(project.clips, object.id);
+  if (!moves.length || t <= moves[0].start) return { x: object.x, y: object.y };
+  const base = stageToCentered(project.format, object);
+  const valueAt = (clip: Clip, from: Vertex, time: number): Vertex => {
+    const to = moveSpecOf(clip.parameters);
+    const e = to.easing.ease(Math.min(1, Math.max(0, (time - clip.start) / clip.duration)));
+    return { x: from.x + (to.x - from.x) * e, y: from.y + (to.y - from.y) * e };
+  };
+  let clip = moves[0];
+  let from = base;
+  for (const next of moves.slice(1)) {
+    if (next.start > t) break;
+    from = valueAt(clip, from, next.start);
+    clip = next;
+  }
+  return centeredToStage(project.format, valueAt(clip, from, t));
+}
+
+/** Clip «Mover» cuyo destino se edita al arrastrar en `t`: el último que ya empezó; `null` = la posición inicial. */
+export function activeMoveClip(clips: readonly Clip[], objectId: string, t: number): Clip | null {
+  return moveClipsOf(clips, objectId).filter((c) => c.start < t - 1e-9).pop() ?? null;
+}
+
+/** `edit` = punto que cambian el arrastre y los campos X/Y; `shown` = centro que se ve en `t` (px del escenario). */
+export interface Placement { edit: Vertex; shown: Vertex }
+export function placementOf(project: Pick<Project, 'format' | 'clips'>, object: Pick<Obj2D, 'id' | 'x' | 'y'>, t: number): Placement {
+  const clip = activeMoveClip(project.clips, object.id, t);
+  const to = clip && moveSpecOf(clip.parameters);
+  return { edit: to ? centeredToStage(project.format, to) : { x: object.x, y: object.y }, shown: positionAt(project, object, t) };
+}
+
+/** Lleva el punto editable de cada objeto (px del escenario): su posición inicial o el destino del clip activo. */
+export function setEditPoints(project: Project, points: Record<string, Vertex>, t: number): Project {
+  const round = (v: number) => Math.round(v * 1000) / 1000;
+  const targets = new Map<string, Vertex>();
+  let changed = false;
+  const objects = project.objects.map((object) => {
+    const point = points[object.id];
+    if (!point) return object;
+    const clip = activeMoveClip(project.clips, object.id, t);
+    if (clip) {
+      targets.set(clip.id, stageToCentered(project.format, point));
+      return object;
+    }
+    if (point.x === object.x && point.y === object.y) return object;
+    changed = true;
+    return { ...object, x: point.x, y: point.y };
+  });
+  const clips = project.clips.map((clip) => {
+    const to = targets.get(clip.id);
+    if (!to || (round(to.x) === clip.parameters.toX && round(to.y) === clip.parameters.toY)) return clip;
+    changed = true;
+    return { ...clip, parameters: { ...clip.parameters, toX: round(to.x), toY: round(to.y) } };
+  });
+  return changed ? { ...project, objects, clips } : project;
+}
