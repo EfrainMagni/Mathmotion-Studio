@@ -203,6 +203,16 @@ function restoreHistory(direction: 'undo' | 'redo') {
   listeners.forEach((listener) => listener());
 }
 
+/**
+ * El autoguardado (IndexedDB) devuelve los objetos tal como se guardaron, sin pasar por `parseProject`: un sólido
+ * anterior a los ángulos y etiquetas no tiene esos campos y hay que completarlos antes de que nadie los lea.
+ */
+function completeSolids(p: Project): Project {
+  const stale = (o: Obj2D) => !!o.solid && !(o.solid.angles && o.solid.labels && o.solid.labelSize);
+  if (!p.objects.some(stale)) return p;
+  return { ...p, objects: p.objects.map((o) => (stale(o) ? { ...o, solid: normalizeSolid(o.solid) } : o)) };
+}
+
 export const store = {
   projectGeneration: () => projectGeneration,
   getState: () => state,
@@ -253,7 +263,8 @@ export const store = {
     listeners.forEach((l) => l());
   },
   /** Sustituye el proyecto y limpia la selección y los controles de reproducción. */
-  replaceProject(p: Project) {
+  replaceProject(input: Project) {
+    const p = completeSolids(input);
     projectGeneration++;
     history = new History<Project>();
     objectSerial = p.counters.obj;
@@ -627,7 +638,7 @@ export const actions = {
    * contenido no cambia, solo su dibujo (al editar, abrir un archivo o deshacer).
    */
   async refreshSolidLatex() {
-    const annotated = (o: Obj2D) => !!o.solid && (o.solid.labels.length > 0 || o.solid.angles.length > 0);
+    const annotated = (o: Obj2D) => !!(o.solid?.labels?.length || o.solid?.angles?.length);
     await Promise.all(state.project.objects.filter(annotated).map((o) => ensureSolidLatex(o.solid!).catch(() => false)));
     store.redrawSolids(annotated);
   },

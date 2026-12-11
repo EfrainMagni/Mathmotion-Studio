@@ -402,8 +402,8 @@ export const solidLatexFailed = (tex: string) => latexCache.get(cleanTex(tex)) =
 /** Todas las fórmulas que dibuja el sólido. */
 export function solidTexList(solid: SolidGeometry): string[] {
   const points = new Map(solidPointRefs(solid).map((entry) => [entry.ref, entry.at]));
-  const list = solid.labels.map((entry) => entry.tex);
-  for (const angle of solid.angles) {
+  const list = (solid.labels ?? []).map((entry) => entry.tex);
+  for (const angle of solid.angles ?? []) {
     const g = angle3d(points.get(angle.vertex)!, points.get(angle.a)!, points.get(angle.b)!, angle.radius);
     if (g) list.push(angleTex(angle, g.degrees));
   }
@@ -509,7 +509,7 @@ export function solidAnnotations(solid: SolidGeometry, angles: SolidAngles = sol
     result.labels.push({ key, tex, color, x: center + anchor.x, y: center + anchor.y, ...box, at: { x: anchor.x, y: -anchor.y, z: depth } });
   };
 
-  for (const label of solid.labels) {
+  for (const label of solid.labels ?? []) {
     const target = labelTarget(solid, label.target);
     const tex = cleanTex(label.tex);
     if (!target || !tex) continue;
@@ -539,7 +539,7 @@ export function solidAnnotations(solid: SolidGeometry, angles: SolidAngles = sol
     billboard(label.target, tex, solid.stroke, pushOut(flat(mid), normal, label.offset, box), mid.z, box);
   }
 
-  for (const angle of solid.angles) {
+  for (const angle of solid.angles ?? []) {
     const g = angle3d(view.get(angle.vertex)!, view.get(angle.a)!, view.get(angle.b)!, angle.radius);
     if (!g) continue;
     segment(angle.vertex, angle.a);

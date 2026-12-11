@@ -22,7 +22,7 @@ import { CLOSED_STROKE_WIDTH_MAX, CLOSED_STROKE_WIDTH_MIN, GRADIENT_PRESETS, LIN
 import { TABLE_PRESETS, compileTableFormula, firstDataRow, looksLikeLatex, resizeTable, tableFromText } from '../engine/mathTable';
 import { Field, NumberInput, btn, btnPrimary, input } from './ui';
 import {
-  angle3d, newSolidAngle, solidAnglePresets, solidDimensions, solidEdgePairs, solidPointRefs, withSolidLabel,
+  angle3d, newSolidAngle, normalizeSolid, solidAnglePresets, solidDimensions, solidEdgePairs, solidPointRefs, withSolidLabel,
 } from '../engine/solids3d';
 
 // ------------------------------------------------------------------ acordeones del Inspector
@@ -2127,7 +2127,8 @@ function SolidInspector() {
     return id ? s.project.objects.find((o) => o.id === id && o.solid) ?? null : null;
   });
   if (!object?.solid) return null;
-  const solid = object.solid;
+  // Geometría siempre completa: un campo ausente aquí dejaba toda la aplicación en negro.
+  const solid = normalizeSolid(object.solid);
   const patch = (change: Partial<SolidGeometry>, group?: symbol) => actions.editSolid(object, change, group);
   const dimension = (key: 'w' | 'd' | 'h' | 'r', label: string) => (
     <Field label={label}>
