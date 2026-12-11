@@ -2213,7 +2213,7 @@ function SolidPartControls({ objectId, subElementId, name }: { objectId: string;
   );
 }
 
-/** Caras de una pirámide o caja: selección, color propio y animaciones en el Timeline. */
+/** Caras o regiones de un sólido: selección, color propio y animaciones en el Timeline. */
 function SolidFacesSection({ objectId, solid, patch }: { objectId: string; solid: SolidGeometry; patch: SolidPatch }) {
   const picked = useStore((s) => (s.ui.solidFace?.objectId === objectId ? s.ui.solidFace.faceId : null));
   const hovered = useStore((s) => (s.ui.solidFaceHover?.objectId === objectId ? s.ui.solidFaceHover.faceId : null));
@@ -2227,7 +2227,7 @@ function SolidFacesSection({ objectId, solid, patch }: { objectId: string; solid
   const swatch = 'h-6 w-8 shrink-0 cursor-pointer rounded border border-bezel bg-transparent';
   const button = `${btn} flex-1 justify-center text-[10px]`;
   return (
-    <Section title="Caras del sólido" defaultOpen>
+    <Section title="Caras / Regiones del sólido" defaultOpen>
       {faces.map(({ id, name }) => {
         const own = solid.faceColors[id];
         const active = picked === id;

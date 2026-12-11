@@ -1156,11 +1156,11 @@ export function planeSubElementOf(clip: Pick<Clip, 'parameters'>): { kind: Plane
 
 /**
  * Sub-elemento de un sólido 3D al que apunta un clip (`parameters.subElementId`): `solid-angle:<angleId>` o
- * `solid-label:<target>` (`edge:0-1`, `dim:h`, `point:v2`) o `solid-face:<faceId>` (`base`, `side-0`, `top`…, solo
- * pirámide y caja). El sólido es siempre `targetId`, así que al duplicarlo
+ * `solid-label:<target>` (`edge:0-1`, `dim:h`, `point:v2`) o `solid-face:<faceId>` (`base`, `side-0`, `top`,
+ * `lateral`, `north`…). El sólido es siempre `targetId`, así que al duplicarlo
  * los clips de la copia apuntan a la copia. `part` es la clave que usan el SVG, el runtime y Manim.
  */
-export const SOLID_SUB_ID = /^solid-(?:angle:([A-Za-z0-9_-]{1,40})|label:((?:dim|edge|point):[A-Za-z0-9_-]{1,32})|face:(base|side-[0-5]|top|bottom|front|back|left|right))$/;
+export const SOLID_SUB_ID = /^solid-(?:angle:([A-Za-z0-9_-]{1,40})|label:((?:dim|edge|point):[A-Za-z0-9_-]{1,32})|face:(base|side-[0-5]|top|bottom|front|back|left|right|lateral|north|south))$/;
 export type SolidSubElement = { kind: 'angle' | 'label' | 'face'; id: string; part: string };
 
 export function solidSubElementOf(clip: Pick<Clip, 'parameters'>): SolidSubElement | null {

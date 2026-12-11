@@ -176,10 +176,17 @@ export function solidPolyhedron(solid: SolidGeometry): { vertices: Vec3[]; faces
 /** Caras de la caja en el orden de `solidPolyhedron`. */
 const BOX_FACES = [['front', 'Frontal'], ['back', 'Trasera'], ['right', 'Derecha'], ['left', 'Izquierda'], ['top', 'Superior'], ['bottom', 'Inferior']];
 
-/** Caras planas con identificador estable, en el mismo orden que `solidPolyhedron`. Vacío en las superficies curvas. */
+/** Regiones de los sólidos curvos. */
+const CURVED_FACES = {
+  cylinder: [['top', 'Base superior'], ['bottom', 'Base inferior'], ['lateral', 'Superficie lateral (manto)']],
+  cone: [['bottom', 'Base circular'], ['lateral', 'Manto cónico']],
+  sphere: [['north', 'Hemisferio norte'], ['south', 'Hemisferio sur']],
+};
+
+/** Caras o regiones con identificador estable; en caja y pirámide, en el mismo orden que `solidPolyhedron`. */
 export function solidFaces(solid: Pick<SolidGeometry, 'type' | 'sides'>): { id: string; name: string }[] {
   if (solid.type === 'box') return BOX_FACES.map(([id, name]) => ({ id, name }));
-  if (solid.type !== 'pyramid') return [];
+  if (solid.type !== 'pyramid') return CURVED_FACES[solid.type].map(([id, name]) => ({ id, name }));
   return [{ id: 'base', name: 'Base' }, ...Array.from({ length: solid.sides }, (_, i) => ({ id: `side-${i}`, name: `Cara lateral ${i + 1}` }))];
 }
 
@@ -656,10 +663,11 @@ function revolution(solid: SolidGeometry, m: Matrix3, cone: boolean): SolidMesh 
   const edges: SolidEdge[] = [];
   const normalAt = (t: number): Vec3 => apply(m, (cone ? h : 1) * Math.cos(t), cone ? r : 0, (cone ? h : 1) * Math.sin(t));
 
+  // El manto puede ir en dos mitades (delantera y trasera): ambas son la región `lateral`.
   const side = (from: number, to: number, front: boolean) => {
     const low = arc(rim(-h / 2), from, to);
     const points = cone ? [...low, apex] : [...low, ...arc(rim(h / 2), to, from)];
-    faces.push(face(points, front, shadeOf(normalAt((from + to) / 2))));
+    faces.push({ ...face(points, front, shadeOf(normalAt((from + to) / 2))), id: 'lateral' });
   };
   if (half >= Math.PI) side(phase - Math.PI, phase + Math.PI, true);
   else if (half <= 0) side(phase - Math.PI, phase + Math.PI, false);
@@ -667,9 +675,10 @@ function revolution(solid: SolidGeometry, m: Matrix3, cone: boolean): SolidMesh 
     side(phase - half, phase + half, true);
     side(phase + half, phase - half + 2 * Math.PI, false);
   }
-  const cap = (y: number, front: boolean, normal: Vec3) => faces.push(face(arc(rim(y), 0, 2 * Math.PI), front, shadeOf(normal)));
-  cap(-h / 2, bottomFront, { x: -axis.x, y: -axis.y, z: -axis.z });
-  if (!cone) cap(h / 2, topFront, axis);
+  const cap = (id: string, y: number, front: boolean, normal: Vec3) =>
+    faces.push({ ...face(arc(rim(y), 0, 2 * Math.PI), front, shadeOf(normal)), id });
+  cap('bottom', -h / 2, bottomFront, { x: -axis.x, y: -axis.y, z: -axis.z });
+  if (!cone) cap('top', h / 2, topFront, axis);
 
   // Borde de una base: visible si lo es la propia base o la superficie lateral contigua.
   const border = (y: number, capFront: boolean) => {
@@ -712,7 +721,33 @@ function sphere(solid: SolidGeometry, m: Matrix3): SolidMesh {
   };
   great(m[0], m[2]); // ecuador
   for (const deg of MERIDIANS) great(apply(m, Math.cos(deg * RAD), 0, Math.sin(deg * RAD)), m[1]);
-  return { faces: [{ points: outline, front: true, depth: 0, shade: 1 }], edges };
+  return { faces: hemispheres(r, m), edges };
+}
+
+/**
+ * Los dos hemisferios visibles: el disco partido por el arco delantero del ecuador. Cada uno es ese arco más el
+ * semicírculo del contorno de su lado. Visto desde un polo, uno ocupa todo el disco y el otro queda con área cero.
+ */
+function hemispheres(r: number, m: Matrix3): SolidFace[] {
+  const axis = m[1];
+  const tilt = Math.hypot(axis.x, axis.y);
+  // Dirección del norte en pantalla; mirando por el eje no está definida y sirve cualquiera.
+  const phi = tilt > 1e-7 ? Math.atan2(axis.y, axis.x) : Math.PI / 2;
+  const rim = (t: number): Vec3 => ({ x: r * Math.cos(t), y: r * Math.sin(t), z: 0 });
+  // Medio ecuador delantero, de `φ − 90°` a `φ + 90°` (los dos puntos donde toca el contorno). Al mirar desde el
+  // polo norte coincide con el semicírculo opuesto al norte; desde el polo sur, con el del norte.
+  const equator = arc((t) => {
+    const across = r * Math.sin(t), toward = -r * Math.cos(t) * axis.z;
+    return { x: -Math.sin(phi) * across + Math.cos(phi) * toward, y: Math.cos(phi) * across + Math.sin(phi) * toward, z: r * Math.cos(t) * tilt };
+  }, -Math.PI / 2, Math.PI / 2);
+  // Ambos contornos terminan en `φ + 90°`, así que los dos vuelven por el ecuador al revés.
+  const back = [...equator].reverse();
+  const region = (id: string, from: number, to: number): SolidFace =>
+    ({ id, points: [...arc(rim, from, to), ...back], front: true, depth: 0, shade: 1 });
+  return [
+    region('north', phi - Math.PI / 2, phi + Math.PI / 2),
+    region('south', phi + (3 * Math.PI) / 2, phi + Math.PI / 2),
+  ];
 }
 
 /** Caras y aristas en coordenadas de vista (ya giradas, centradas en el sólido). */
@@ -771,13 +806,16 @@ export function solidSvg(input: SolidGeometry, angles?: SolidAngles): string {
 
   let defs = '';
   let shine = '';
+  // El brillo no intercepta el puntero y acompaña a su región en el `FadeIn` propio.
+  const shineOver = (f: SolidFace) =>
+    `<path data-solid-face="shine" data-solid-shine-of="${f.id}" pointer-events="none" d="${path(f.points, true)}" fill="url(#shine)" stroke="none"/>`;
   const strength = clamp(solid.fillOpacity * 1.1, 0, 0.6);
   if (curved && strength > 0) {
     if (solid.type === 'sphere') {
       defs = `<defs><radialGradient id="shine" gradientUnits="userSpaceOnUse" cx="${num(c - solid.r * 0.35)}" cy="${num(c - solid.r * 0.4)}" r="${num(solid.r * 1.25)}">`
         + `<stop offset="0" stop-color="#FFFFFF" stop-opacity="${num(strength)}"/><stop offset="0.65" stop-color="#FFFFFF" stop-opacity="0"/>`
         + `<stop offset="1" stop-color="#000000" stop-opacity="${num(strength * 0.7)}"/></radialGradient></defs>`;
-      shine = `<path data-solid-face="shine" d="${path(mesh.faces[0].points, true)}" fill="url(#shine)" stroke="none"/>`;
+      shine = mesh.faces.map(shineOver).join('');
     } else {
       // Degradado perpendicular al eje proyectado, sobre la mitad visible de la superficie lateral.
       const axis = rotationMatrix(angles ?? solid)[1];
@@ -790,7 +828,7 @@ export function solidSvg(input: SolidGeometry, angles?: SolidAngles): string {
         defs = `<defs><linearGradient id="shine" gradientUnits="userSpaceOnUse" x1="${num(c - nx * r)}" y1="${num(c + ny * r)}" x2="${num(c + nx * r)}" y2="${num(c - ny * r)}">`
           + `<stop offset="0" stop-color="#000000" stop-opacity="${num(strength * 0.5)}"/><stop offset="0.35" stop-color="#FFFFFF" stop-opacity="${num(strength * 0.7)}"/>`
           + `<stop offset="1" stop-color="#000000" stop-opacity="${num(strength * 0.65)}"/></linearGradient></defs>`;
-        shine = `<path data-solid-face="shine" d="${path(lateral.points, true)}" fill="url(#shine)" stroke="none"/>`;
+        shine = shineOver(lateral);
       }
     }
   }

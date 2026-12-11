@@ -1221,7 +1221,7 @@ export class SceneRuntime {
   }
 
   /**
-   * Caras de pirámides y cajas. Antes de las mezclas del objeto pone el color propio de cada cara; la función devuelta,
+   * Caras y regiones de los sólidos. Antes de las mezclas del objeto pone el color propio de cada cara; la función devuelta,
    * después, pinta las que tienen `Indicate` o «Cambiar Color» propios.
    */
   private prepareSolidFaces(p: Project, t: number, P: (el: Element) => Props): () => void {
@@ -1255,7 +1255,7 @@ export class SceneRuntime {
   private animateSolid(svg: SVGSVGElement, progress: number, P: (el: Element) => Props, mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void, parts: ReadonlyMap<string, SolidPartState>) {
     // Los ángulos y etiquetas con entrada propia no siguen el `Create` del sólido.
     const inherits = (el: Element) => !solidPartEntrance(parts, el.getAttribute('data-solid-part')?.split(' ')
-      ?? [`face:${el.getAttribute('data-solid-face-id')}`]);
+      ?? [`face:${el.getAttribute('data-solid-face-id') ?? el.getAttribute('data-solid-shine-of')}`]);
     const edges = Array.from(svg.querySelectorAll('[data-solid-edge]')).filter(inherits);
     const lag = 0.06;
     const slice = 1 / (1 + Math.max(0, edges.length - 1) * lag);
@@ -1281,8 +1281,8 @@ export class SceneRuntime {
    */
   private animateSolidParts(svg: SVGSVGElement, parts: ReadonlyMap<string, SolidPartState>, P: (el: Element) => Props, mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void) {
     // FadeIn propio de una cara: oculta hasta que empieza su clip.
-    for (const el of Array.from(svg.querySelectorAll('[data-solid-face-id]'))) {
-      const entrance = parts.get(`face:${el.getAttribute('data-solid-face-id')}`)?.entrance;
+    for (const el of Array.from(svg.querySelectorAll('[data-solid-face-id], [data-solid-shine-of]'))) {
+      const entrance = parts.get(`face:${el.getAttribute('data-solid-face-id') ?? el.getAttribute('data-solid-shine-of')}`)?.entrance;
       if (entrance) mul(el, 'opacity', easeOut(entrance.progress), this.baseOpacity(el));
     }
     const elements = Array.from(svg.querySelectorAll('[data-solid-part]'));
