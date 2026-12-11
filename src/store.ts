@@ -7,7 +7,7 @@ import { ensureSolidLatex, newSolid, normalizeSolid, solidBoxSize, solidFaces, s
 import { booleanOp, bridgeHoles, isBooleanCompatible, objectRings, simplifyRing, SIMPLIFY_TOLERANCE } from './engine/booleanOps';
 import { ensureTableLatex, fillTableFormula, fillTableSeries, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
-import {
+import { ARC_LIMITS, migrateArcVector,
   SOLID_TYPES,
   STAGE_SIZES,
   MOVE_DEFAULT_OFFSET,
@@ -239,6 +239,13 @@ function restoreHistory(direction: 'undo' | 'redo') {
   listeners.forEach((listener) => listener());
 }
 
+/** Arcos del autoguardado anteriores a `arcMode`: misma conversión que al abrir un `.mathmotion`. */
+function completeArcs(p: Project): Project {
+  const stale = (o: Obj2D) => !!o.vector?.arc && o.vector.arc.sweepAngle === undefined;
+  if (!p.objects.some(stale)) return p;
+  return { ...p, objects: p.objects.map((o) => (stale(o) ? { ...o, vector: migrateArcVector(o.vector!) } : o)) };
+}
+
 /**
  * El autoguardado (IndexedDB) devuelve los objetos tal como se guardaron, sin pasar por `parseProject`: un sólido
  * anterior a los ángulos y etiquetas no tiene esos campos y hay que completarlos antes de que nadie los lea.
@@ -300,7 +307,7 @@ export const store = {
   },
   /** Sustituye el proyecto y limpia la selección y los controles de reproducción. */
   replaceProject(input: Project) {
-    const p = completeSolids(input);
+    const p = completeArcs(completeSolids(input));
     projectGeneration++;
     history = new History<Project>();
     objectSerial = p.counters.obj;
@@ -591,6 +598,15 @@ export const actions = {
     const vector = { ...object.vector, ...patch };
     const sourceSvg = vectorSvg(vector, object.bw, object.bh);
     actions.updateObject(object.id, { vector, sourceSvg, markup: prepareSvg(sourceSvg, object.id).markup }, group);
+  },
+
+  /** Radio exterior de un arco: la caja es el cuadrado de su círculo y el centro no se mueve. */
+  setArcRadius(object: Obj2D, radius: number, group?: symbol) {
+    if (object.vector?.tool !== 'arc' || !Number.isFinite(radius)) return;
+    const size = 2 * Math.max(ARC_LIMITS.radius.min, Math.min(ARC_LIMITS.radius.max, radius));
+    if (size === object.bw && size === object.bh) return;
+    const sourceSvg = vectorSvg(object.vector, size, size);
+    actions.updateObject(object.id, { bw: size, bh: size, sourceSvg, markup: prepareSvg(sourceSvg, object.id).markup }, group);
   },
 
   /**

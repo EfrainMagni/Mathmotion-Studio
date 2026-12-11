@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { MOVE_EASINGS, MOVE_LIMIT,
   FOCUS_LIMITS, FOCUS_TARGETS_RE, FONT_IDS, INDICATE_STROKE_LIMITS, PLANE_3D_LIMITS, PLANE_SUB_ID, REVOLUTION_LIMITS, SHAPE_SUB_ID, shapeSubElementOf, SOLID_SUB_ID, planeSubElementOf, solidSubElementOf, sweepSpecOf, SAVED_GROUP_NAME_MAX, SCENE_BG_LIMITS, SFX_VOLUME_MAX, SHIFT3D_LIMIT, SOUND_IDS, parseFocusTargets, parseObjectIds, projectionSpecOf, pruneFocusClips, pruneGroupClips, shift3dSpecOf,
-  pruneSavedGroups, type Obj2D, type Project, type TableData, type VectorGeometry,
+  pruneSavedGroups, migrateArcVector, type Obj2D, type Project, type TableData, type VectorGeometry,
 } from '../types';
 import { prepareSvg } from './svgImport';
 import { normalizePlane, planeSvg } from './cartesianPlane';
@@ -149,8 +149,14 @@ const object2D = z.object({
       x: number, y: number, type: z.enum(['corner', 'smooth']), in: vertex.optional(), out: vertex.optional(),
     })).min(2).max(4096).optional(),
     closed: z.boolean().optional(),
-    // Arco circular / flecha curva.
-    arc: z.object({ startAngle: number.min(0).max(360), sweep: number.min(-360).max(360) }).optional(),
+    // Arco / sector / segmento circular. La segunda forma es la de los archivos antiguos (se migra al abrir).
+    arc: z.union([
+      z.object({
+        startAngle: number.min(0).max(360), sweepAngle: number.min(-360).max(360),
+        arcMode: z.enum(['arc', 'sector', 'chord']), innerRadius: nonnegative,
+      }),
+      z.object({ startAngle: number.min(0).max(360), sweep: number.min(-360).max(360) }),
+    ]).optional(),
     marks: shapeMarks.optional(),
   }).refine((vector) => vector.tool !== 'polygon' || !!vector.vertices)
     .refine((vector) => (vector.tool !== 'pen' && vector.tool !== 'curve') || !!vector.nodes)
@@ -348,8 +354,11 @@ export function parseProject(text: string): Project {
         || !dropped.has(owner(clip.targetId)))
       && !dropped.has(String(clip.parameters.to ?? ''))),
   };
-  const objects = data.objects.flatMap((object): Obj2D[] => {
-    if (object.kind === 'shape3d') return [];
+  const objects = data.objects.flatMap((entry): Obj2D[] => {
+    if (entry.kind === 'shape3d') return [];
+    // Tras `migrateArcVector` el arco ya tiene la forma actual.
+    const object = (entry.vector ? { ...entry, vector: migrateArcVector(entry.vector) as VectorGeometry } : entry) as
+      Omit<typeof entry, 'vector'> & { vector?: VectorGeometry };
     if (object.plane) {
       // El SVG de un plano se regenera siempre desde su geometría (saneada).
       const plane = normalizePlane(object.plane);

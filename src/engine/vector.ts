@@ -1,15 +1,20 @@
-import { DEFAULT_ARC, fontStack, isPathTool, type FillGradient, type PathNode, type GradientStop, type LegacyLineTip, type LineTip, type VectorGeometry, type VectorTool, type Vertex } from '../types';
+import { ARC_FILL_OPACITY, ARC_FULL_SWEEP, ARC_LIMITS, DEFAULT_ARC, fontStack, isPathTool, type FillGradient, type PathNode, type GradientStop, type LegacyLineTip, type LineTip, type ArcGeometry, type VectorGeometry, type VectorTool, type Vertex } from '../types';
 
 export const VECTOR_LABEL: Record<VectorTool, string> = {
   rectangle: 'Rectángulo', ellipse: 'Círculo / Elipse', line: 'Línea / Vector',
   arrow: 'Flecha vectorial', text: 'Texto libre', polygon: 'Polígono',
-  pen: 'Pluma Bézier / Ángulos', curve: 'Curva suavizada', arc: 'Arco circular / Flecha curva',
+  pen: 'Pluma Bézier / Ángulos', curve: 'Curva suavizada', arc: 'Arco / Sector circular',
 };
 
 /** Líneas, flechas y trazados abiertos: su pintura principal es el trazo (degradado en el trazo, puntas de flecha). */
 export function isLinearVector(vector: VectorGeometry | undefined): boolean {
   if (!vector) return false;
-  return vector.tool === 'line' || vector.tool === 'arrow' || vector.tool === 'arc' || (isPathTool(vector.tool) && !vector.closed);
+  return vector.tool === 'line' || vector.tool === 'arrow' || isOpenArc(vector) || (isPathTool(vector.tool) && !vector.closed);
+}
+
+/** Arco en modo «solo curva» (los sectores y segmentos son figuras cerradas con relleno). */
+export function isOpenArc(vector: VectorGeometry): boolean {
+  return vector.tool === 'arc' && (vector.arc?.arcMode ?? 'arc') === 'arc';
 }
 
 export const VECTOR_FILL = '#38bdf8';
@@ -93,8 +98,7 @@ export function lineTips(vector: VectorGeometry) {
   const legacy = vector.tool === 'arrow' ? vector.tip ?? 'triangle' : 'none';
   return {
     start: normalizeTip(vector.startTip ?? (legacy === 'both' ? 'triangle' : 'none')),
-    // El arco lleva por defecto un triángulo recto sólido de base plana al final.
-    end: normalizeTip(vector.endTip ?? (vector.tool === 'arc' ? 'right' : legacy === 'both' ? 'triangle' : legacy)),
+    end: normalizeTip(vector.endTip ?? (legacy === 'both' ? 'triangle' : legacy)),
     scale: vector.tipScale ?? 1,
   };
 }
@@ -328,6 +332,8 @@ export function scaleVector(vector: VectorGeometry, sx: number, sy: number): Vec
   if (vector.vertices) scaled.vertices = vector.vertices.map(p);
   if (vector.endpoints) scaled.endpoints = [p(vector.endpoints[0]), p(vector.endpoints[1])];
   if (vector.nodes) scaled.nodes = vector.nodes.map((node) => ({ ...node, x: node.x * sx, y: node.y * sy, in: node.in && p(node.in), out: node.out && p(node.out) }));
+  // El radio exterior sigue a la caja (su lado menor): el interior se escala igual.
+  if (vector.arc) scaled.arc = { ...vector.arc, innerRadius: vector.arc.innerRadius * Math.min(sx, sy) };
   return scaled;
 }
 
@@ -340,43 +346,91 @@ export function nodesBounds(nodes: PathNode[]) {
   return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
 }
 
-// ------------------------------------------------------------------ arco circular / flecha curva
+// ------------------------------------------------------------------ arco / sector / segmento circular
 
-/**
- * Punto del arco. Ángulos en grados en coordenadas de pantalla (+X derecha, +Y abajo): 0° = derecha, 90° = abajo,
- * 135° = abajo a la izquierda. El barrido negativo gira en sentido horario en pantalla (el ángulo de pantalla crece).
- */
+/** Punto del arco. Grados en sentido matemático: 0° = derecha, 90° = arriba (el eje Y de la pantalla va hacia abajo). */
 export function arcPoint(cx: number, cy: number, r: number, degrees: number): Vertex {
   const t = (degrees * Math.PI) / 180;
-  return { x: cx + r * Math.cos(t), y: cy + r * Math.sin(t) };
+  return { x: cx + r * Math.cos(t), y: cy - r * Math.sin(t) };
 }
 
-/** Ángulo de pantalla del punto final: `startAngle − sweep` (−270 → 270° horario: 135° → 405° ≡ 45°). */
-export const arcEndAngle = (startAngle: number, sweep: number) => startAngle - sweep;
+export const arcEndAngle = (startAngle: number, sweepAngle: number) => startAngle + sweepAngle;
 
 /** Centro y radio del círculo inscrito en una caja `w×h`. */
 export const arcCircle = (w: number, h: number) => ({ cx: w / 2, cy: h / 2, r: Math.max(0.5, Math.min(w, h) / 2) });
 
+/** Apertura dentro de ±360°; las casi completas se redondean a la vuelta entera. */
+export function arcSweep(sweepAngle: number): number {
+  const sweep = Math.max(ARC_LIMITS.sweepAngle.min, Math.min(ARC_LIMITS.sweepAngle.max, sweepAngle)) || 0;
+  return Math.abs(sweep) >= ARC_FULL_SWEEP ? 360 * Math.sign(sweep) : sweep;
+}
+
+/** Radio interior efectivo: solo en `sector`, y siempre menor que el exterior. */
+export function arcInnerRadius(arc: ArcGeometry, radius: number): number {
+  return arc.arcMode === 'sector' ? Math.max(0, Math.min(arc.innerRadius, radius - 0.5)) : 0;
+}
+
 /**
- * Nodos Bézier de un arco circular exacto: tramos de ≤ 90° con manejadores `k = 4/3·tan(Δ/4)` (error < 0.03 %).
- * Así el arco reutiliza el recorte de puntas, la tangente real en los extremos y el dibujo progresivo de los trazados.
+ * Atributo `d` del arco, sector, sector anular o segmento. `progress` (0–1) abre la figura desde 0° hasta su
+ * apertura (`Create`). Una vuelta completa son dos arcos de 180°, porque SVG no dibuja un arco cuyos extremos
+ * coinciden; sin apertura solo queda el `M` inicial, que no pinta nada.
+ */
+export function arcPathD(arc: ArcGeometry, w: number, h: number, progress = 1): string {
+  const { cx, cy, r } = arcCircle(w, h);
+  const sweep = arcSweep(arc.sweepAngle) * Math.max(0, Math.min(1, progress));
+  const at = (radius: number, degrees: number) => {
+    const p = arcPoint(cx, cy, radius, degrees);
+    return `${fmt(p.x)} ${fmt(p.y)}`;
+  };
+  const { startAngle: from, arcMode } = arc;
+  if (!(Math.abs(sweep) > 1e-3)) return `M${at(r, from)}`;
+  const to = from + sweep;
+  const inner = arcInnerRadius(arc, r);
+  // sweep-flag 0 = antihorario en pantalla.
+  const flag = sweep > 0 ? 0 : 1;
+  const curve = (radius: number, large: number, direction: number, degrees: number) =>
+    `A${fmt(radius)} ${fmt(radius)} 0 ${large} ${direction} ${at(radius, degrees)}`;
+  if (Math.abs(sweep) >= ARC_FULL_SWEEP) {
+    const half = from + 180 * Math.sign(sweep);
+    const ring = (radius: number, direction: number) =>
+      `M${at(radius, from)} ${curve(radius, 0, direction, half)} ${curve(radius, 0, direction, from)}`;
+    if (arcMode === 'arc') return ring(r, flag);
+    // La corona gira al revés por dentro para que quede el hueco.
+    return inner > 0 ? `${ring(r, flag)} Z ${ring(inner, 1 - flag)} Z` : `${ring(r, flag)} Z`;
+  }
+  const large = Math.abs(sweep) > 180 ? 1 : 0;
+  const outer = curve(r, large, flag, to);
+  if (arcMode === 'arc') return `M${at(r, from)} ${outer}`;
+  if (arcMode === 'chord') return `M${at(r, from)} ${outer} Z`;
+  if (inner > 0) return `M${at(r, from)} ${outer} L${at(inner, to)} ${curve(inner, large, 1 - flag, from)} Z`;
+  return `M${fmt(cx)} ${fmt(cy)} L${at(r, from)} ${outer} Z`;
+}
+
+/** Arco abierto con puntas de flecha: usa las Bézier de `arcAsPath`, que saben recortar el trazo en la punta. */
+export function arcHasTips(vector: VectorGeometry): boolean {
+  if (!isOpenArc(vector)) return false;
+  const tips = lineTips(vector);
+  return tips.start !== 'none' || tips.end !== 'none';
+}
+
+/**
+ * Nodos Bézier de un arco circular: tramos de ≤ 90° con manejadores `k = 4/3·tan(Δ/4)` (error < 0.03 %).
+ * Los usan las puntas de flecha del arco abierto.
  */
 export function arcNodes(vector: VectorGeometry, w: number, h: number): PathNode[] {
-  const { startAngle, sweep } = vector.arc ?? DEFAULT_ARC;
+  const { startAngle, sweepAngle } = vector.arc ?? DEFAULT_ARC;
   const { cx, cy, r } = arcCircle(w, h);
-  const total = Math.max(-360, Math.min(360, sweep)) || 0.001;
+  const total = arcSweep(sweepAngle) || 0.001;
   const steps = Math.max(1, Math.ceil(Math.abs(total) / 90 - 1e-9));
   const delta = total / steps;
   const k = (4 / 3) * Math.tan((Math.abs(delta) * Math.PI) / 720) * r;
-  // El ángulo de pantalla avanza en −delta por tramo: con barrido negativo crece (giro horario en pantalla).
-  const dir = -Math.sign(delta);
+  const dir = Math.sign(delta);
   const tangent = (deg: number) => {
-    // Dirección de avance: d/dφ (cos φ, sin φ) = (−sin φ, cos φ), con el signo del avance angular.
     const t = (deg * Math.PI) / 180;
-    return { x: -Math.sin(t) * dir, y: Math.cos(t) * dir };
+    return { x: -Math.sin(t) * dir, y: -Math.cos(t) * dir };
   };
   return Array.from({ length: steps + 1 }, (_, i) => {
-    const deg = startAngle - delta * i;
+    const deg = startAngle + delta * i;
     const p = arcPoint(cx, cy, r, deg);
     const u = tangent(deg);
     return {
@@ -416,8 +470,14 @@ export function vectorSvg(vector: VectorGeometry, width: number, height: number)
   const line = `<line x1="${start.x}" y1="${start.y}" x2="${end.x}" y2="${end.y}" ${stroke}${layout?.clip ? ' clip-path="url(#tip-clip)"' : ''}/>`
     + (['start', 'end'] as const).map((k) => layout?.[k] ? `<polygon data-mm-tip="${k}" points="${layout[k]}" fill="${VECTOR_STROKE}" stroke="none"/>` : '').join('');
   const path = isPathTool(tool) ? pathLayout(vector, VECTOR_STROKE_WIDTH)
-    : tool === 'arc' ? pathLayout(arcAsPath(vector, width, height), VECTOR_STROKE_WIDTH) : null;
-  const pathMarkup = !path ? '' : vector.closed && tool !== 'arc'
+    : tool !== 'arc' ? null
+    : arcHasTips(vector) ? pathLayout(arcAsPath(vector, width, height), VECTOR_STROKE_WIDTH)
+    : { d: arcPathD(vector.arc ?? DEFAULT_ARC, width, height), start: null, end: null };
+  // Sectores y segmentos: relleno translúcido y contorno nítido desde el principio.
+  const filledArc = tool === 'arc' && !isOpenArc(vector);
+  const pathMarkup = !path ? '' : filledArc
+    ? `<path d="${path.d}" ${fill} fill-opacity="${ARC_FILL_OPACITY}" ${stroke}/>`
+    : vector.closed && tool !== 'arc'
     ? `<path d="${path.d}" ${shape}/>`
     : `<path d="${path.d}" fill="none" ${stroke}/>`
       + (['start', 'end'] as const).map((k) => path[k] ? `<polygon data-mm-tip="${k}" points="${path[k]}" fill="${VECTOR_STROKE}" stroke="none"/>` : '').join('');

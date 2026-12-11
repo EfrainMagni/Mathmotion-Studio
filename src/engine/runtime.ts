@@ -1,6 +1,6 @@
 import { STAGE_SIZES, disappearModeOf, focusEnvelope, focusSpecOf, groupTransformOf, indicateSpecOf, isEntranceClip, isPathTool, planeProjectionsAt, planeShiftsAt, planeSlicesAt, planeSubElementOf, planeViewAt, positionAt, shapeSubElementOf, tableHighlightOf, tableRevealOf, type Box, type Clip, type GroupTransformSpec, type NodeStyle, type Obj2D, type Project, type TableRevealSpec, type Vertex } from '../types';
 import { vertexAttributes, vertexGeometry } from './vertices';
-import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
+import { arcAsPath, arcCircle, arcEndAngle, arcHasTips, arcPathD, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
 import { applySliceSectors, planeSvg, revolutionSlice } from './cartesianPlane';
 import { solidAnglesAt, solidFacePaint, solidPartEntrance, solidPartPulse, solidPartsAt, solidSvg, type SolidPartState } from './solids3d';
@@ -574,6 +574,8 @@ export class SceneRuntime {
   private restoreProp(el: Element, k: string) {
     const st = (el as HTMLElement).style;
     const orig = this.origInline.get(el)?.get(k);
+    // `d` (apertura de un arco) es el atributo del path, no una propiedad de estilo.
+    if (k === 'd') { if (orig) el.setAttribute('d', orig); return; }
     if (orig) st.setProperty(k, orig);
     else st.removeProperty(k);
   }
@@ -663,8 +665,8 @@ export class SceneRuntime {
     if (object.vector?.tool === 'arc' && object.vector.arc) {
       const matrix = svg?.querySelector<SVGGraphicsElement>('path')?.getScreenCTM();
       const { cx, cy, r } = arcCircle(object.bw, object.bh);
-      const { startAngle, sweep } = object.vector.arc;
-      const points = [arcPoint(cx, cy, r, startAngle), arcPoint(cx, cy, r, arcEndAngle(startAngle, sweep))];
+      const { startAngle, sweepAngle } = object.vector.arc;
+      const points = [arcPoint(cx, cy, r, startAngle), arcPoint(cx, cy, r, arcEndAngle(startAngle, sweepAngle))];
       return matrix ? { id: object.id, native: object, points, matrix, linear: false, arc: true } : null;
     }
     // Trazados Bézier (pluma / curva suavizada): solo con Selección Directa; los puntos son los nodos.
@@ -982,7 +984,7 @@ export class SceneRuntime {
         this.syncPathTips(object.id, vector, next, P);
         continue;
       }
-      if (vector?.tool === 'arc') {
+      if (vector && arcHasTips(vector)) {
         this.syncPathTips(object.id, arcAsPath(vector, object.bw, object.bh), next, P);
         continue;
       }
@@ -1652,6 +1654,18 @@ export class SceneRuntime {
         if (svg) this.animateSolid(svg, st.draw, P, mul, solidParts.get(id)!);
         continue;
       }
+      // Arco / sector / segmento: `Create` abre la figura desde 0° hasta su apertura, con su relleno y su patrón
+      // de línea. Las flechas curvas conservan el trazado progresivo, que ya recorre el arco y funde las puntas.
+      const arcObject = n.isRoot ? this.project?.objects.find((o) => o.id === id && o.vector?.tool === 'arc') : undefined;
+      if (arcObject?.vector?.arc && !arcHasTips(arcObject.vector)) {
+        const el = this.objs.get(id)?.svg.querySelector('path');
+        if (el) {
+          const pr = P(el);
+          pr.d = arcPathD(arcObject.vector.arc, arcObject.bw, arcObject.bh, st.draw);
+          if (st.draw <= 0) { pr['stroke-opacity'] = '0'; pr['fill-opacity'] = '0'; }
+        }
+        continue;
+      }
       // `Create` de una figura anotada: sus marcas sin entrada propia se trazan con ella.
       if (n.isRoot && shapeParts.has(id)) {
         const svg = this.objs.get(id)?.svg;
@@ -1908,8 +1922,9 @@ export class SceneRuntime {
       for (const k of keys) {
         if (old && old[k] === props[k]) continue;
         if (!orig) this.origInline.set(el, (orig = new Map()));
-        if (!orig.has(k)) orig.set(k, st.getPropertyValue(k));
-        st.setProperty(k, props[k]);
+        if (!orig.has(k)) orig.set(k, k === 'd' ? el.getAttribute('d') ?? '' : st.getPropertyValue(k));
+        if (k === 'd') el.setAttribute('d', props[k]);
+        else st.setProperty(k, props[k]);
       }
     }
     for (const [el, props] of Array.from(next)) if (!Object.keys(props).length) next.delete(el);
