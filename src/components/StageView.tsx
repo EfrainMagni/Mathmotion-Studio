@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { BACKGROUND_COLOR, STAGE_SIZES } from '../types';
 import { SceneRuntime } from '../engine/runtime';
 import { channelName, type EditorToStage, type StageToEditor } from '../engine/stageLink';
-import { store, useStore } from '../store';
+import { actions, store, useStore } from '../store';
 
 /**
  * Vista limpia del escenario (ventana de grabación): solo capas visuales, sin guías,
@@ -26,11 +26,16 @@ export function StageView({ sessionId }: { sessionId: string }) {
       fx: fxRef.current!,
     });
     const ch = new BroadcastChannel(channelName(sessionId));
+    let latest = 0;
     const onMsg = async (e: MessageEvent<EditorToStage>) => {
       const m = e.data;
       if (m.type === 'project') {
+        const current = ++latest;
         store.replaceProject(m.project);
-        rt.setProject(m.project);
+        // Esta ventana tiene su propia caché MathJax: no se confirma hasta que las etiquetas estén compuestas.
+        await actions.refreshSolidLatex();
+        if (current !== latest) return;
+        rt.setProject(store.getState().project);
         rt.renderAt(rt.time);
         setReady(true);
         ch.postMessage({ type: 'applied', token: m.token } satisfies StageToEditor);

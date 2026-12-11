@@ -5,7 +5,7 @@ import {
 import { svgWithVertices } from './vertices';
 import { cellTex } from './mathTable';
 import { dashPattern, expressionToPython, expressionToPython2, expressionToPython3, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, vectorFieldSamples, zAxisOf } from './cartesianPlane';
-import { solidAnglesAt, solidMesh, solidPolyhedron } from './solids3d';
+import { RIGHT_ANGLE_SIDE, solidAnglesAt, solidAnnotations, solidLatexFailed, solidMesh, solidPolyhedron } from './solids3d';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
 
@@ -670,6 +670,8 @@ const SOLID_CREATE_HELPER = `def create_solid(solid, run_time):
     # Primero se trazan las aristas y después se rellenan las caras.
     faces, edges = solid[0], solid[1]
     full_faces, full_edges = faces.copy(), edges.copy()
+    if len(solid) > 4:
+        full_notes, full_labels = solid[2].copy(), solid[4].copy()
 
     def update(_mob, alpha):
         drawn = min(1, alpha / 0.65)
@@ -678,6 +680,12 @@ const SOLID_CREATE_HELPER = `def create_solid(solid, run_time):
             part.pointwise_become_partial(full, 0, drawn)
         for part, full in zip(faces.family_members_with_points(), full_faces.family_members_with_points()):
             part.set_fill(opacity=full.get_fill_opacity() * filled)
+        if len(solid) > 4:
+            # Arcos y segmentos auxiliares con las aristas; etiquetas con las caras.
+            for part, full in zip(solid[2].family_members_with_points(), full_notes.family_members_with_points()):
+                part.pointwise_become_partial(full, 0, drawn)
+            for part, full in zip(solid[4].family_members_with_points(), full_labels.family_members_with_points()):
+                part.set_fill(opacity=full.get_fill_opacity() * filled)
 
     return UpdateFromAlphaFunc(solid, update, run_time=run_time, rate_func=linear)
 `;
@@ -688,7 +696,15 @@ const SOLID_ROTATE_HELPER = `def rotate_solid(solid, start, delta, center, roll,
 
     def update(mob, alpha):
         now = solid_matrix(*(np.array(start) + np.array(delta) * alpha))
-        mob.apply_matrix(screen @ now @ state["matrix"].T @ screen.T, about_point=center)
+        matrix = screen @ now @ state["matrix"].T @ screen.T
+        if len(mob) > 4:
+            # Las etiquetas no se deforman: siguen a su punto de anclaje, que sí gira.
+            for part in mob.submobjects[:4]:
+                part.apply_matrix(matrix, about_point=center)
+            for anchor, label in zip(mob[3], mob[4]):
+                label.move_to(anchor.get_center())
+        else:
+            mob.apply_matrix(matrix, about_point=center)
         state["matrix"] = now
 
     return UpdateFromAlphaFunc(solid, update, run_time=run_time)
@@ -741,8 +757,42 @@ function solidCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
       const length = edge.points.slice(1).reduce((sum, p, i) => sum + Math.hypot(p.x - edge.points[i].x, p.y - edge.points[i].y), 0);
       return `solid_dashed(${line}, ${Math.max(2, Math.min(60, Math.round(length / 14)))})`;
     });
-  lines.push(`${edges} = VGroup(${parts.length ? `\n            ${parts.join(',\n            ')},\n        ` : ''})`,
-    `${name} = VGroup(${faces}, ${edges})`);
+  const group = (items: string[]) => `VGroup(${items.length ? `\n            ${items.join(',\n            ')},\n        ` : ''})`;
+  lines.push(`${edges} = ${group(parts)}`);
+  const notes = solidAnnotations(solid);
+  if (notes.angles.length || notes.segments.length || notes.labels.length) {
+    const auxWidth = Math.max(1, solid.strokeWidth * 0.7) * object.scale;
+    const strokes = notes.segments.map(([a, b]) => {
+      const num = Math.max(2, Math.min(60, Math.round(Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z) / 14)));
+      return `solid_dashed(Line(${vec(a)}, ${vec(b)}).set_stroke(color=${color}, width=${n(auxWidth)}, opacity=0.85), ${num})`;
+    });
+    for (const angle of notes.angles) {
+      if (!angle.points.length) continue;
+      const g = angle.geometry;
+      // `Angle` y `RightAngle` solo calculan en el plano XY: se construyen ahí y se llevan al plano real.
+      const length = g.radius * 1.5;
+      const end = `[${u(length * Math.cos(g.theta))}, ${u(length * Math.sin(g.theta))}, 0]`;
+      const rays = `Line(ORIGIN, [${u(length)}, 0, 0]), Line(ORIGIN, ${end})`;
+      const shape = Math.PI - g.theta < 1e-4 ? `Arc(radius=${u(g.radius)}, start_angle=0, angle=PI)`
+        : angle.right ? `RightAngle(${rays}, length=${u(g.radius * RIGHT_ANGLE_SIDE)})`
+          : `Angle(${rays}, radius=${u(g.radius)})`;
+      const normal = { x: g.u.y * g.w.z - g.u.z * g.w.y, y: g.u.z * g.w.x - g.u.x * g.w.z, z: g.u.x * g.w.y - g.u.y * g.w.x };
+      const basis = [g.u, g.w, normal].map((p) => `[${n(p.x)}, ${n(p.y)}, ${n(p.z)}]`).join(', ');
+      strokes.push(`${shape}.set_stroke(color=${quoted(cssColor(angle.color) ?? '#FFD166')}, width=${n(angle.width * object.scale)})`
+        + `.apply_matrix(np.column_stack([${basis}]), about_point=ORIGIN).shift(${vec(g.vertex)})`);
+    }
+    const labels = notes.labels.filter((label) => !solidLatexFailed(label.tex));
+    // Misma altura de letra que en el editor (en Manim, `font_size=48` equivale a 0,5 unidades de em).
+    const fontSize = n(solid.labelSize * unit * 96);
+    lines.push(
+      `${name}_notes = ${group(strokes)}`,
+      `${name}_anchors = ${group(labels.map((label) => `VectorizedPoint(${vec(label.at)})`))}`,
+      `${name}_labels = ${group(labels.map((label) => `MathTex(${quoted(label.tex)}, font_size=${fontSize}, color=${quoted(cssColor(label.color) ?? '#FFFFFF')}).move_to(${vec(label.at)})`))}`,
+      `${name} = VGroup(${faces}, ${edges}, ${name}_notes, ${name}_anchors, ${name}_labels)`,
+    );
+  } else {
+    lines.push(`${name} = VGroup(${faces}, ${edges})`);
+  }
   const opacity = style.opacity ?? 1;
   if (opacity !== 1) lines.push(`${name}.fade(${n(1 - opacity)})`);
   if (object.scale !== 1) lines.push(`${name}.scale(${n(object.scale)}, about_point=ORIGIN)`);
@@ -1508,6 +1558,10 @@ export function generateManim(project: Project): { script: string; notes: string
   events.sort((a, b) => a.start - b.start);
   if (project.objects.some((object) => object.plane?.plots?.length)) notes.add('Gráficas f(x): Manim no recorta al área del plano; las funciones con dominio restringido o asíntotas pueden requerir ajustar x_range o discontinuities.');
   if (solids.length) notes.add('Sólidos 3D: las aristas visibles y ocultas se calculan para la vista inicial; durante una rotación giran con el sólido sin recalcularse, y el sombreado es el de Manim.');
+  if (solids.some((object) => object.solid!.labels.length || object.solid!.angles.length)) {
+    notes.add('Ángulos y etiquetas 3D: requieren LaTeX para MathTex; la separación de cada etiqueta se calcula para la vista inicial.');
+    if (solids.some((object) => solidAnnotations(object.solid!).labels.some((label) => solidLatexFailed(label.tex)))) notes.add('Se omitieron etiquetas de sólidos con LaTeX no válido.');
+  }
   if (threeDIds.size > 0) {
     notes.add('Modo 3D: el plano se exporta como ThreeDAxes (con un NumberPlane como suelo) en una ThreeDScene; Manim usa su propia perspectiva y no recorta las superficies a [zMin, zMax].');
     notes.add('Modo 3D: los objetos que no son planos se fijan al marco (add_fixed_in_frame_mobjects) y no giran con la cámara; las etiquetas de ejes y puntos giran con la escena.');
@@ -1542,6 +1596,10 @@ export function generateManim(project: Project): { script: string; notes: string
     ...project.objects.flatMap((object, index) =>
       [...objectCode(object, project.styles[object.id] ?? {}, w, h, project.styles, ownGuides.get(object.id), threeDIds.has(object.id), project.clips), `${object.id}.set_z_index(${index})`, '']),
   ];
+  // Etiquetas de sólidos: siempre de frente. Va antes de fijar al marco para no separar los grupos en la escena.
+  for (const object of solids) {
+    if (object.solid!.labels.length || object.solid!.angles.length) body.push(`self.add_fixed_orientation_mobjects(*${object.id}_labels)`);
+  }
   if (scene3d) {
     // Lo que no es un plano 3D (textos, figuras, fondo) se queda quieto en pantalla mientras la cámara se mueve.
     const fixed = [...project.objects.filter((object) => !threeDIds.has(object.id)).map((object) => object.id), ...(background.type === 'solid' ? [] : ['scene_grid'])];

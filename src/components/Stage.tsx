@@ -342,6 +342,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     let lastVoice = lastProject.voice;
     rt.setProject(lastProject);
     pb.rebuild(lastProject);
+    void actions.refreshSolidLatex();
 
     const updateBox = () => {
       const s = store.getState();
@@ -366,6 +367,8 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       if (p !== lastProject) {
         lastProject = p;
         rt.setProject(p);
+        // Etiquetas LaTeX de los sólidos: al terminar MathJax se redibujan (si no cambia nada, no hace nada).
+        void actions.refreshSolidLatex();
         if (p.clips !== lastClips || p.voice !== lastVoice) {
           lastClips = p.clips;
           lastVoice = p.voice;

@@ -5,9 +5,13 @@
  * y hacia arriba y z hacia la cámara (mayor = más cerca). Al ser ortográfica, las siluetas de las superficies curvas
  * se calculan de forma exacta: una generatriz es de contorno donde la normal es perpendicular a la visual.
  *
- * Módulo puro (sin DOM): el SVG es una función de la geometría y de los ángulos.
+ * Módulo puro: el SVG es una función de la geometría, los ángulos y la caché de fórmulas. Solo `ensureSolidLatex`
+ * usa el DOM y MathJax (importado bajo demanda).
  */
-import { SOLID_BASE_SIDES, SOLID_DEFAULTS, SOLID_LIMITS, SOLID_TYPES, rotate3dSpecOf, type Clip, type SolidGeometry } from '../types';
+import {
+  SOLID_BASE_SIDES, SOLID_DEFAULTS, SOLID_LIMITS, SOLID_TYPES, rotate3dSpecOf,
+  type Clip, type SolidAngle3D, type SolidGeometry, type SolidLabel, type SolidPointRef,
+} from '../types';
 
 export interface Vec3 { x: number; y: number; z: number }
 export interface SolidAngles { rotX: number; rotY: number; rotZ: number }
@@ -45,7 +49,7 @@ export function normalizeSolid(input: Partial<SolidGeometry> = {}): SolidGeometr
   const color = (v: unknown, d: string) => (typeof v === 'string' && HEX.test(v) ? v : d);
   const type = SOLID_TYPES.some((entry) => entry.id === input.type) ? input.type! : dflt.type;
   const sides = (SOLID_BASE_SIDES as readonly number[]).includes(input.sides as number) ? input.sides! : dflt.sides;
-  return {
+  const solid: SolidGeometry = {
     type, sides,
     w: size(input.w, dflt.w), d: size(input.d, dflt.d), h: size(input.h, dflt.h), r: size(input.r, dflt.r),
     rotX: angle(input.rotX, dflt.rotX), rotY: angle(input.rotY, dflt.rotY), rotZ: angle(input.rotZ, dflt.rotZ),
@@ -53,7 +57,36 @@ export function normalizeSolid(input: Partial<SolidGeometry> = {}): SolidGeometr
     stroke: color(input.stroke, dflt.stroke),
     strokeWidth: clamp(finite(input.strokeWidth, dflt.strokeWidth), SOLID_LIMITS.strokeWidth.min, SOLID_LIMITS.strokeWidth.max),
     dashedHiddenEdges: typeof input.dashedHiddenEdges === 'boolean' ? input.dashedHiddenEdges : dflt.dashedHiddenEdges,
+    angles: [], labels: [],
+    labelSize: clamp(finite(input.labelSize, dflt.labelSize), SOLID_LIMITS.labelSize.min, SOLID_LIMITS.labelSize.max),
   };
+  // Se descarta lo que apunta a puntos o dimensiones que este sólido no tiene (p. ej. al cambiar de tipo).
+  const refs = new Set(solidPointRefs(solid).map((entry) => entry.ref));
+  const text = (v: unknown) => (typeof v === 'string' ? v.slice(0, SOLID_LIMITS.tex) : '');
+  const offset = (v: unknown) => clamp(finite(v, DEFAULT_OFFSET), SOLID_LIMITS.labelOffset.min, SOLID_LIMITS.labelOffset.max);
+  const ids = new Set<string>();
+  for (const item of Array.isArray(input.angles) ? input.angles : []) {
+    if (solid.angles.length >= SOLID_LIMITS.angles) break;
+    if (!item || ids.has(item.id) || ![item.vertex, item.a, item.b].every((ref) => refs.has(ref))) continue;
+    if (item.a === item.vertex || item.b === item.vertex) continue;
+    ids.add(item.id);
+    solid.angles.push({
+      id: item.id, vertex: item.vertex, a: item.a, b: item.b,
+      radius: clamp(finite(item.radius, DEFAULT_RADIUS), SOLID_LIMITS.angleRadius.min, SOLID_LIMITS.angleRadius.max),
+      color: color(item.color, DEFAULT_ANGLE_COLOR),
+      width: clamp(finite(item.width, 3), SOLID_LIMITS.angleWidth.min, SOLID_LIMITS.angleWidth.max),
+      ...(typeof item.rightAngle === 'boolean' ? { rightAngle: item.rightAngle } : {}),
+      label: text(item.label), showValue: item.showValue === true, offset: offset(item.offset),
+    });
+  }
+  const targets = new Set<string>();
+  for (const item of Array.isArray(input.labels) ? input.labels : []) {
+    if (solid.labels.length >= SOLID_LIMITS.labels) break;
+    if (!item || targets.has(item.target) || !text(item.tex).trim() || !labelTarget(solid, item.target)) continue;
+    targets.add(item.target);
+    solid.labels.push({ target: item.target, tex: text(item.tex), offset: offset(item.offset) });
+  }
+  return solid;
 }
 
 /** Valores iniciales de cada tipo al insertarlo. */
@@ -134,6 +167,421 @@ export function solidPolyhedron(solid: SolidGeometry): { vertices: Vec3[]; faces
     };
   }
   return null;
+}
+
+// ------------------------------------------------------------------ puntos, dimensiones y presets
+
+const DEFAULT_RADIUS = 45;
+const DEFAULT_OFFSET = 8;
+const DEFAULT_ANGLE_COLOR = '#FFD166';
+/** Tolerancia (grados) del ángulo recto automático. */
+const RIGHT_TOLERANCE = 0.5;
+
+export interface SolidPoint { ref: SolidPointRef; label: string; at: Vec3 }
+
+/** Aristas reales de la caja y la pirámide como pares de índices `[menor, mayor]`. */
+export function solidEdgePairs(solid: SolidGeometry): [number, number][] {
+  const model = solidPolyhedron(solid);
+  if (!model) return [];
+  const pairs = new Map<string, [number, number]>();
+  for (const loop of model.faces) loop.forEach((a, i) => {
+    const b = loop[(i + 1) % loop.length];
+    const pair: [number, number] = a < b ? [a, b] : [b, a];
+    pairs.set(pair.join('-'), pair);
+  });
+  return [...pairs.values()];
+}
+
+/** Nombre corto de un vértice: A, B, C… (el ápice de la pirámide es V). */
+const vertexName = (solid: SolidGeometry, i: number) =>
+  solid.type === 'pyramid' && i === solid.sides ? 'V' : String.fromCharCode(65 + i);
+
+/** Puntos con nombre del sólido, en coordenadas del modelo (sin girar). */
+export function solidPointRefs(solid: SolidGeometry): SolidPoint[] {
+  const { type, h, r } = solid;
+  const points: SolidPoint[] = [];
+  const add = (ref: string, label: string, x: number, y: number, z: number) => points.push({ ref, label, at: { x, y, z } });
+  const model = solidPolyhedron(solid);
+  add('center', 'Centro', 0, 0, 0);
+  if (model) {
+    model.vertices.forEach((p, i) => add(`v${i}`, `Vértice ${vertexName(solid, i)}`, p.x, p.y, p.z));
+    for (const [i, j] of solidEdgePairs(solid)) {
+      const a = model.vertices[i], b = model.vertices[j];
+      add(`m${i}-${j}`, `Punto medio ${vertexName(solid, i)}${vertexName(solid, j)}`, (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
+    }
+    const half = type === 'box' ? solid.h / 2 : h / 2;
+    add('base', 'Centro de la base', 0, -half, 0);
+    if (type === 'box') add('top', 'Centro de la tapa', 0, half, 0);
+    return points;
+  }
+  const ys = type === 'sphere' ? 0 : -h / 2;
+  const turns = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+  turns.forEach(([c, s], i) => add(`rim${i}`, `${type === 'sphere' ? 'Ecuador' : 'Borde de la base'} ${i * 90}°`, r * c, ys, r * s));
+  if (type === 'sphere') {
+    add('top', 'Polo norte', 0, r, 0);
+    add('base', 'Polo sur', 0, -r, 0);
+    return points;
+  }
+  add('base', 'Centro de la base', 0, -h / 2, 0);
+  if (type === 'cone') add('apex', 'Ápice', 0, h / 2, 0);
+  else {
+    add('top', 'Centro de la tapa', 0, h / 2, 0);
+    turns.forEach(([c, s], i) => add(`top${i}`, `Borde de la tapa ${i * 90}°`, r * c, h / 2, r * s));
+  }
+  return points;
+}
+
+/** Dimensiones principales etiquetables: segmento `a`–`b`. */
+export interface SolidDimension { key: string; label: string; a: SolidPointRef; b: SolidPointRef }
+
+export function solidDimensions(solid: SolidGeometry): SolidDimension[] {
+  const dim = (key: string, label: string, a: string, b: string): SolidDimension => ({ key, label, a, b });
+  const n = solid.sides;
+  switch (solid.type) {
+    case 'box': return [dim('w', 'Ancho (w)', 'v4', 'v5'), dim('h', 'Alto (h)', 'v5', 'v7'), dim('d', 'Profundidad (d)', 'v1', 'v5'), dim('diag', 'Diagonal', 'v0', 'v7')];
+    case 'pyramid': return [
+      dim('a', 'Arista de la base', 'v0', 'v1'), dim('l', 'Arista lateral', 'v1', `v${n}`), dim('h', 'Altura (h)', 'base', `v${n}`),
+      dim('r', 'Radio (r)', 'base', 'v1'), dim('ap', 'Apotema de la base', 'base', 'm0-1'), dim('g', 'Apotema lateral', 'm0-1', `v${n}`),
+    ];
+    case 'cylinder': return [dim('r', 'Radio (r)', 'base', 'rim0'), dim('h', 'Altura (h)', 'base', 'top'), dim('g', 'Generatriz (g)', 'rim0', 'top0')];
+    case 'cone': return [dim('r', 'Radio (r)', 'base', 'rim0'), dim('h', 'Altura (h)', 'base', 'apex'), dim('g', 'Generatriz (g)', 'rim0', 'apex')];
+    default: return [dim('r', 'Radio (r)', 'center', 'rim0')];
+  }
+}
+
+export interface SolidAnglePreset { id: string; label: string; vertex: SolidPointRef; a: SolidPointRef; b: SolidPointRef }
+
+export function solidAnglePresets(solid: SolidGeometry): SolidAnglePreset[] {
+  const p = (id: string, label: string, vertex: string, a: string, b: string): SolidAnglePreset => ({ id, label, vertex, a, b });
+  const apex = `v${solid.sides}`;
+  switch (solid.type) {
+    case 'box': return [
+      p('diag-base', 'Diagonal con la base', 'v0', 'v5', 'v7'), p('diag-edge', 'Diagonal con una arista', 'v0', 'v1', 'v7'),
+      p('edges', 'Entre aristas', 'v4', 'v5', 'v6'),
+    ];
+    case 'pyramid': return [
+      p('lateral-base', 'Arista lateral con la base', 'v1', 'base', apex), p('face-base', 'Cara lateral con la base', 'm0-1', 'base', apex),
+      p('apex', 'En el ápice, entre aristas', apex, 'v0', 'v1'), p('base-edges', 'Entre aristas de la base', 'v1', 'v0', 'v2'),
+      p('height-base', 'Altura con la base', 'base', 'v1', apex),
+    ];
+    case 'cylinder': return [
+      p('generatrix-base', 'Generatriz con la base', 'rim0', 'base', 'top0'), p('diagonal', 'Diagonal con la base', 'rim2', 'rim0', 'top0'),
+      p('axis-radius', 'Eje con el radio', 'base', 'rim0', 'top'),
+    ];
+    case 'cone': return [
+      p('generatrix-base', 'Generatriz con la base', 'rim0', 'base', 'apex'), p('half-apex', 'Semiángulo del vértice', 'apex', 'base', 'rim0'),
+      p('aperture', 'Abertura del cono', 'apex', 'rim2', 'rim0'), p('axis-radius', 'Altura con el radio', 'base', 'rim0', 'apex'),
+    ];
+    default: return [p('radii', 'Entre radios', 'center', 'rim0', 'rim1'), p('radius-axis', 'Radio con el eje', 'center', 'rim0', 'top')];
+  }
+}
+
+/** Ángulo nuevo (id libre) a partir de un preset. */
+export function newSolidAngle(solid: SolidGeometry, preset: SolidAnglePreset = solidAnglePresets(solid)[0]): SolidAngle3D {
+  let n = 1;
+  while (solid.angles.some((entry) => entry.id === `ang${n}`)) n++;
+  return {
+    id: `ang${n}`, vertex: preset.vertex, a: preset.a, b: preset.b, radius: DEFAULT_RADIUS,
+    color: DEFAULT_ANGLE_COLOR, width: 3, label: '', showValue: true, offset: DEFAULT_OFFSET,
+  };
+}
+
+/** Añade, cambia o (con LaTeX vacío) quita la etiqueta de un destino. */
+export function withSolidLabel(labels: SolidLabel[], target: string, change: Partial<Omit<SolidLabel, 'target'>>): SolidLabel[] {
+  const found = labels.find((entry) => entry.target === target);
+  const next = { target, tex: '', offset: DEFAULT_OFFSET, ...found, ...change };
+  if (!next.tex.trim()) return labels.filter((entry) => entry.target !== target);
+  return found ? labels.map((entry) => (entry === found ? next : entry)) : [...labels, next];
+}
+
+/** Extremos (o punto) al que apunta una etiqueta; `null` si el sólido no los tiene. */
+function labelTarget(solid: SolidGeometry, target: string): { a: SolidPointRef; b?: SolidPointRef } | null {
+  const [kind, key] = String(target).split(':');
+  if (kind === 'dim') {
+    const dim = solidDimensions(solid).find((entry) => entry.key === key);
+    return dim ? { a: dim.a, b: dim.b } : null;
+  }
+  if (kind === 'edge') {
+    const pair = solidEdgePairs(solid).find((entry) => entry.join('-') === key);
+    return pair ? { a: `v${pair[0]}`, b: `v${pair[1]}` } : null;
+  }
+  return kind === 'point' && solidPointRefs(solid).some((entry) => entry.ref === key) ? { a: key } : null;
+}
+
+// ------------------------------------------------------------------ ángulos espaciales
+
+const sub3 = (a: Vec3, b: Vec3): Vec3 => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
+const along = (origin: Vec3, ...terms: [Vec3, number][]): Vec3 =>
+  terms.reduce((p, [d, k]) => ({ x: p.x + d.x * k, y: p.y + d.y * k, z: p.z + d.z * k }), origin);
+const dot3 = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z;
+const length3 = (a: Vec3) => Math.hypot(a.x, a.y, a.z);
+const unit3 = (a: Vec3): Vec3 => {
+  const l = length3(a);
+  return l > EPS ? { x: a.x / l, y: a.y / l, z: a.z / l } : { x: 0, y: 0, z: 0 };
+};
+
+export interface Angle3DGeometry {
+  vertex: Vec3;
+  /** Lados unitarios `V→A` y `V→B`. */
+  u: Vec3;
+  v: Vec3;
+  /** Unitario perpendicular a `u` en el plano del ángulo, hacia `v`. */
+  w: Vec3;
+  theta: number;
+  degrees: number;
+  /** Radio ya recortado al lado más corto. */
+  radius: number;
+}
+
+/**
+ * Ángulo `A–V–B`: `θ = atan2(|u×v|, u·v)` (estable cerca de 0° y 180°). A 180° el plano no está definido y se usa el
+ * que contiene la vertical del sólido (o su eje z si los lados son verticales). `null` si un lado tiene longitud nula.
+ */
+export function angle3d(vertex: Vec3, a: Vec3, b: Vec3, radius: number): Angle3DGeometry | null {
+  const da = sub3(a, vertex), db = sub3(b, vertex);
+  const la = length3(da), lb = length3(db);
+  if (!(la > EPS) || !(lb > EPS)) return null;
+  const u = unit3(da), v = unit3(db);
+  const cross = { x: u.y * v.z - u.z * v.y, y: u.z * v.x - u.x * v.z, z: u.x * v.y - u.y * v.x };
+  const theta = Math.atan2(length3(cross), dot3(u, v));
+  let w = along(v, [u, -dot3(u, v)]);
+  if (length3(w) < 1e-7) {
+    const up = Math.abs(u.y) < 0.999 ? { x: 0, y: 1, z: 0 } : { x: 0, y: 0, z: 1 };
+    w = along(up, [u, -dot3(u, up)]);
+  }
+  return { vertex, u, v, w: unit3(w), theta, degrees: theta / RAD, radius: clamp(finite(radius, 0), 0, Math.min(la, lb)) };
+}
+
+/** Punto del arco por interpolación esférica (SLERP) entre `u` y `v`, `t ∈ [0, 1]`. */
+export function angleArcPoint(g: Angle3DGeometry, t: number, radius = g.radius): Vec3 {
+  const sin = Math.sin(g.theta);
+  if (sin < 1e-6) return along(g.vertex, [g.u, radius * Math.cos(t * g.theta)], [g.w, radius * Math.sin(t * g.theta)]);
+  return along(g.vertex, [g.u, (radius * Math.sin((1 - t) * g.theta)) / sin], [g.v, (radius * Math.sin(t * g.theta)) / sin]);
+}
+
+export const isRightAngle = (angle: SolidAngle3D, g: Angle3DGeometry) =>
+  angle.rightAngle ?? Math.abs(g.degrees - 90) <= RIGHT_TOLERANCE;
+
+/** Lado del cuadradito respecto al radio del arco. */
+export const RIGHT_ANGLE_SIDE = 0.7;
+
+/** Trazo del ángulo: arco, o los dos lados del cuadradito. Vacío si el ángulo es nulo. */
+export function angleOutline(g: Angle3DGeometry, right: boolean): Vec3[] {
+  if (g.theta < 1e-4 || g.radius <= 0) return [];
+  if (right && Math.PI - g.theta > 1e-4) {
+    const s = g.radius * RIGHT_ANGLE_SIDE;
+    return [along(g.vertex, [g.u, s]), along(g.vertex, [g.u, s], [g.v, s]), along(g.vertex, [g.v, s])];
+  }
+  const steps = Math.max(8, Math.ceil(g.theta / (4 * RAD)));
+  return Array.from({ length: steps + 1 }, (_, i) => angleArcPoint(g, i / steps));
+}
+
+const degreesTex = (degrees: number) => `${Math.round(degrees * 10) / 10}^{\\circ}`;
+
+/** LaTeX que muestra un ángulo: su etiqueta, el valor automático o `etiqueta = valor`. */
+export function angleTex(angle: SolidAngle3D, degrees: number): string {
+  const label = angle.label.trim();
+  if (!angle.showValue) return label;
+  return label ? `${label} = ${degreesTex(degrees)}` : degreesTex(degrees);
+}
+
+// ------------------------------------------------------------------ fórmulas LaTeX (MathJax)
+
+export interface SolidLatex { inner: string; vb: [number, number, number, number]; w: number; h: number }
+/** `null` = LaTeX inválido (se muestra como texto plano). */
+const latexCache = new Map<string, SolidLatex | null>();
+const pendingLatex = new Map<string, Promise<void>>();
+/** Un ex de MathJax en fracciones de em (igual que en las tablas). */
+const EX_EM = 0.45;
+
+/** El símbolo `°` no es LaTeX: se traduce a `^{\circ}`. */
+export const cleanTex = (tex: string) => tex.trim().replace(/^\$+|\$+$/g, '').replace(/\^?\s*°/g, '^{\\circ}').trim();
+export const setSolidLatex = (tex: string, entry: SolidLatex | null) => { latexCache.set(cleanTex(tex), entry); };
+export const solidLatexFailed = (tex: string) => latexCache.get(cleanTex(tex)) === null;
+
+/** Todas las fórmulas que dibuja el sólido. */
+export function solidTexList(solid: SolidGeometry): string[] {
+  const points = new Map(solidPointRefs(solid).map((entry) => [entry.ref, entry.at]));
+  const list = solid.labels.map((entry) => entry.tex);
+  for (const angle of solid.angles) {
+    const g = angle3d(points.get(angle.vertex)!, points.get(angle.a)!, points.get(angle.b)!, angle.radius);
+    if (g) list.push(angleTex(angle, g.degrees));
+  }
+  return [...new Set(list.map(cleanTex).filter(Boolean))];
+}
+
+function parseLatexSvg(svgText: string): SolidLatex | null {
+  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  const svg = doc.documentElement;
+  if (!svg || svg.localName !== 'svg' || doc.querySelector('parsererror')) return null;
+  const vb = (svg.getAttribute('viewBox') ?? '').trim().split(/[\s,]+/).map(Number);
+  const w = parseFloat(svg.getAttribute('width') ?? '');
+  const h = parseFloat(svg.getAttribute('height') ?? '');
+  if (vb.length !== 4 || vb.some((v) => !Number.isFinite(v)) || !(vb[2] > 0) || !(w > 0) || !(h > 0)) return null;
+  const inner = Array.from(svg.childNodes).map((node) => new XMLSerializer().serializeToString(node)).join('');
+  return { inner, vb: vb as SolidLatex['vb'], w, h };
+}
+
+/** Compone con MathJax las fórmulas que falten. Devuelve `true` si había alguna pendiente. */
+export async function ensureSolidLatex(solid: SolidGeometry): Promise<boolean> {
+  const todo = solidTexList(solid).filter((tex) => !latexCache.has(tex));
+  if (!todo.length) return false;
+  const { texToSvg } = await import('./mathjax');
+  await Promise.all(todo.map((tex) => {
+    let job = pendingLatex.get(tex);
+    if (!job) {
+      job = texToSvg(tex, 'currentColor')
+        .then(({ svgText }) => { latexCache.set(tex, parseLatexSvg(svgText)); })
+        .catch(() => { latexCache.set(tex, null); })
+        .finally(() => { pendingLatex.delete(tex); });
+      pendingLatex.set(tex, job);
+    }
+    return job;
+  }));
+  return true;
+}
+
+function latexSize(tex: string, size: number): { w: number; h: number } {
+  const entry = latexCache.get(tex);
+  if (entry) return { w: entry.w * size * EX_EM, h: entry.h * size * EX_EM };
+  return { w: Math.max(1, tex.length) * size * 0.5, h: size };
+}
+
+// ------------------------------------------------------------------ anclajes y anotaciones
+
+/** Punto en coordenadas de pantalla relativas al centro del sólido (x a la derecha, y hacia abajo). */
+interface Flat { x: number; y: number }
+const flat = (p: Vec3): Flat => ({ x: p.x, y: -p.y });
+const flatUnit = (p: Flat, fallback: Flat = { x: 0, y: -1 }): Flat => {
+  const l = Math.hypot(p.x, p.y);
+  return l > 1e-6 ? { x: p.x / l, y: p.y / l } : fallback;
+};
+/** Desplaza el centro del cartel en `dir` hasta que su caja quede a `gap` px del punto. */
+const pushOut = (from: Flat, dir: Flat, gap: number, box: { w: number; h: number }): Flat => {
+  const distance = gap + (Math.abs(dir.x) * box.w + Math.abs(dir.y) * box.h) / 2;
+  return { x: from.x + dir.x * distance, y: from.y + dir.y * distance };
+};
+
+export interface SolidAngleShape {
+  id: string;
+  color: string;
+  width: number;
+  right: boolean;
+  /** Geometría en coordenadas de vista (ya girada). */
+  geometry: Angle3DGeometry;
+  points: Vec3[];
+}
+export interface SolidBillboard {
+  key: string;
+  tex: string;
+  color: string;
+  /** Centro del cartel en el SVG (px). */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** El mismo centro en coordenadas de vista (lo usa Manim). */
+  at: Vec3;
+}
+export interface SolidAnnotations { segments: [Vec3, Vec3][]; angles: SolidAngleShape[]; labels: SolidBillboard[] }
+
+/**
+ * Ángulos, segmentos auxiliares y carteles en la vista indicada. Un lado o dimensión que no es una arista real
+ * (radio, altura, generatriz, diagonal…) se añade como segmento auxiliar.
+ */
+export function solidAnnotations(solid: SolidGeometry, angles: SolidAngles = solid): SolidAnnotations {
+  const result: SolidAnnotations = { segments: [], angles: [], labels: [] };
+  if (!solid.angles?.length && !solid.labels?.length) return result;
+  const m = rotationMatrix(angles);
+  const center = solidBoxSize(solid) / 2;
+  const view = new Map(solidPointRefs(solid).map((entry) => [entry.ref, apply(m, entry.at.x, entry.at.y, entry.at.z)]));
+  const real = new Set(solidEdgePairs(solid).map(([i, j]) => `v${i}|v${j}`));
+  // Un tramo que va de un vértice al punto medio de su arista también está ya dibujado.
+  for (const [i, j] of solidEdgePairs(solid)) for (const end of [i, j]) real.add(`m${i}-${j}|v${end}`);
+  const drawn = new Set<string>();
+  const segment = (a: string, b: string) => {
+    const key = [a, b].sort().join('|');
+    if (real.has(`${a}|${b}`) || real.has(`${b}|${a}`) || drawn.has(key)) return;
+    drawn.add(key);
+    result.segments.push([view.get(a)!, view.get(b)!]);
+  };
+  const billboard = (key: string, tex: string, color: string, anchor: Flat, depth: number, box: { w: number; h: number }) => {
+    result.labels.push({ key, tex, color, x: center + anchor.x, y: center + anchor.y, ...box, at: { x: anchor.x, y: -anchor.y, z: depth } });
+  };
+
+  for (const label of solid.labels) {
+    const target = labelTarget(solid, label.target);
+    const tex = cleanTex(label.tex);
+    if (!target || !tex) continue;
+    const box = latexSize(tex, solid.labelSize);
+    const a = view.get(target.a)!;
+    if (target.b === undefined) {
+      // Vértice o punto: hacia fuera desde el centro del sólido.
+      billboard(label.target, tex, solid.stroke, pushOut(flat(a), flatUnit(flat(a)), label.offset, box), a.z, box);
+      continue;
+    }
+    const b = view.get(target.b)!;
+    segment(target.a, target.b);
+    const mid = along(a, [sub3(b, a), 0.5]);
+    // La normal 3D (del centro hacia la arista, perpendicular a ella) elige el lado; la separación se mide en pantalla.
+    const dir3 = unit3(sub3(b, a));
+    const outward = unit3(along(mid, [dir3, -dot3(mid, dir3)]));
+    const tangent = flatUnit(flat(sub3(b, a)), { x: 0, y: 0 });
+    let normal: Flat;
+    if (!tangent.x && !tangent.y) normal = flatUnit(flat(outward));
+    else {
+      normal = { x: -tangent.y, y: tangent.x };
+      const from = flatUnit(flat(mid), { x: 0, y: 0 });
+      let score = flat(outward).x * normal.x + flat(outward).y * normal.y + 0.25 * (from.x * normal.x + from.y * normal.y);
+      if (Math.abs(score) < 1e-6) score = -normal.x || -normal.y;
+      if (score < 0) normal = { x: -normal.x, y: -normal.y };
+    }
+    billboard(label.target, tex, solid.stroke, pushOut(flat(mid), normal, label.offset, box), mid.z, box);
+  }
+
+  for (const angle of solid.angles) {
+    const g = angle3d(view.get(angle.vertex)!, view.get(angle.a)!, view.get(angle.b)!, angle.radius);
+    if (!g) continue;
+    segment(angle.vertex, angle.a);
+    segment(angle.vertex, angle.b);
+    const right = isRightAngle(angle, g);
+    const points = angleOutline(g, right);
+    result.angles.push({ id: angle.id, color: angle.color, width: angle.width, right, geometry: g, points });
+    const tex = cleanTex(angleTex(angle, g.degrees));
+    if (!tex) continue;
+    const box = latexSize(tex, solid.labelSize);
+    // Punto medio radial: el del arco, o la esquina exterior del cuadradito.
+    const middle = right && points.length === 3 ? points[1] : angleArcPoint(g, 0.5);
+    const outward = flatUnit(flat(sub3(middle, g.vertex)));
+    billboard(`angle:${angle.id}`, tex, angle.color, pushOut(flat(middle), outward, angle.offset, box), middle.z, box);
+  }
+  return result;
+}
+
+const escapeXml = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** Capa de ángulos y etiquetas, delante del sólido. Cadena vacía si no hay ninguno. */
+function annotationSvg(solid: SolidGeometry, angles: SolidAngles): string {
+  const notes = solidAnnotations(solid, angles);
+  const c = solidBoxSize(solid) / 2;
+  const line = (points: Vec3[]) => points.map((p, i) => `${i ? 'L' : 'M'}${num(c + p.x)} ${num(c - p.y)}`).join(' ');
+  const auxWidth = Math.max(1, solid.strokeWidth * 0.7);
+  const dash = `${num(Math.max(4, auxWidth * 3.5))} ${num(Math.max(3, auxWidth * 2.8))}`;
+  const segments = notes.segments.map((points) =>
+    `<path data-solid-edge="aux" data-solid-kind="aux" d="${line(points)}" fill="none" stroke="${solid.stroke}" stroke-width="${num(auxWidth)}" stroke-opacity="0.85" stroke-dasharray="${dash}" data-mm-dash="${dash}"/>`);
+  const arcs = notes.angles.filter((a) => a.points.length).map((a) =>
+    `<path data-solid-edge="angle" data-solid-kind="angle" d="${line(a.points)}" fill="none" stroke="${a.color}" stroke-width="${num(a.width)}" stroke-linecap="round" stroke-linejoin="round"/>`);
+  // Cartel plano: solo se traslada y escala en pantalla, nunca se deforma con el giro 3D.
+  const labels = notes.labels.map((label) => {
+    const entry = latexCache.get(label.tex);
+    if (!entry) {
+      return `<text data-solid-label="" x="${num(label.x)}" y="${num(label.y)}" text-anchor="middle" dominant-baseline="central" font-family="serif" font-style="italic" font-size="${num(solid.labelSize)}" fill="${label.color}">${escapeXml(label.tex)}</text>`;
+    }
+    const [vx, vy, vw] = entry.vb;
+    return `<g data-solid-label="" color="${label.color}" transform="translate(${num(label.x - label.w / 2)} ${num(label.y - label.h / 2)}) scale(${Number((label.w / vw).toPrecision(6))}) translate(${num(-vx)} ${num(-vy)})">${entry.inner}</g>`;
+  });
+  const content = [...segments, ...arcs, ...labels].join('');
+  return content ? `<g data-name="Ángulos y etiquetas" data-solid-annotations="">${content}</g>` : '';
 }
 
 /** Arco `[from, to]` (radianes) muestreado, con los extremos exactos. */
@@ -314,6 +762,7 @@ export function solidSvg(input: SolidGeometry, angles?: SolidAngles): string {
     + `<g data-name="Aristas ocultas">${edges(true)}</g>`
     + `<g data-name="Caras frontales">${faces(true)}${shine}</g>`
     + `<g data-name="Aristas visibles">${edges(false)}</g>`
+    + annotationSvg(solid, angles ?? solid)
     + '</svg>';
 }
 
