@@ -1,6 +1,6 @@
 import { VECTOR_STROKE_WIDTH, arcCircle, nodesBounds, pathLayout, regularPolygon, translateNodes, vectorSvg } from '../engine/vector';
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
-import {
+import { type Placement, placementOf,
   SCENE_GRID_LINE_WIDTH, STAGE_SIZES, resolveSceneBackground, sceneBackgroundGeometry, sceneBackgroundTile,
   ARC_LIMITS, DEFAULT_ARC, type Box, type SceneBackground, type Obj2D, type PathNode, type VectorGeometry, type Vertex } from '../types';
 import { MIN_SCALED_SIZE, actions, isScalable, selectedObjectIds, store, useStore } from '../store';
@@ -54,7 +54,7 @@ type Drag =
    * Escalado no uniforme desde un tirador de la caja de selección (`hx`/`hy`: −1 oeste/norte, 0 centro, 1 este/sur).
    * `bases` = objetos al empezar, `box` = caja de la selección, `at` = posición del tirador y `grab` = del puntero.
    */
-  | { kind: 'scale'; hx: -1 | 0 | 1; hy: -1 | 0 | 1; bases: Obj2D[]; box: Box; at: Vertex; grab: Vertex }
+  | { kind: 'scale'; hx: -1 | 0 | 1; hy: -1 | 0 | 1; bases: Obj2D[]; from: Record<string, Placement>; box: Box; at: Vertex; grab: Vertex }
   | { kind: 'group'; ids: string[]; sx: number; sy: number; origins: Record<string, Vertex>; copyOnMove?: boolean }
   | { kind: 'marquee'; start: Vertex; base: string[] }
   | { kind: 'vertex'; id: string; native: Obj2D | null; index: number; points: Vertex[]; start: Vertex; inverse: DOMMatrix; matrix: DOMMatrix; linear: boolean }
@@ -616,6 +616,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       const [, hx, hy] = handle;
       dragRef.current = {
         kind: 'scale', hx, hy, bases, box: b, grab: rawPosition(e),
+        from: Object.fromEntries(bases.map((base) => [base.id, placementOf(project, base, ui.time)])),
         at: { x: b.x + (hx + 1) / 2 * b.w, y: b.y + (hy + 1) / 2 * b.h },
       };
       return;
@@ -703,7 +704,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     const startGroupDrag = (ids: string[], copyOnMove = false) => {
       const objects = store.getState().project.objects;
       const origins: Record<string, Vertex> = {};
-      for (const object of objects) if (ids.includes(object.id)) origins[object.id] = { x: object.x, y: object.y };
+      for (const object of objects) if (ids.includes(object.id)) origins[object.id] = placementOf(store.getState().project, object, ui.time).edit;
       dragRef.current = { kind: 'group', ids, sx: e.clientX, sy: e.clientY, origins, copyOnMove };
       if (selectTool) snapRef.current = buildSnapContext(rt, ids, W, H);
     };
@@ -738,7 +739,8 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     if (selectTool && faceId && solidObject && ui.selection === root) {
       faceClick.current = { objectId: root, faceId, x: e.clientX, y: e.clientY };
       lastClick.current = null;
-      dragRef.current = { kind: 'root', id: root, sx: e.clientX, sy: e.clientY, ox: solidObject.x, oy: solidObject.y };
+      const { x: ox, y: oy } = placementOf(project, solidObject, ui.time).edit;
+      dragRef.current = { kind: 'root', id: root, sx: e.clientX, sy: e.clientY, ox, oy };
       snapRef.current = buildSnapContext(rt, [root], W, H);
       return;
     }
@@ -761,7 +763,8 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     const obj = project.objects.find((o) => o.id === info.objId);
     if (info.isRoot) {
       if (obj) {
-        dragRef.current = { kind: 'root', id, sx: e.clientX, sy: e.clientY, ox: obj.x, oy: obj.y };
+        const { x: ox, y: oy } = placementOf(project, obj, ui.time).edit;
+        dragRef.current = { kind: 'root', id, sx: e.clientX, sy: e.clientY, ox, oy };
         if (selectTool) snapRef.current = buildSnapContext(rt, [id], W, H);
       }
     } else {
@@ -868,7 +871,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       const kx = r.width / W;
       const ky = r.height / H;
       const moved = snapMove(dx / kx, dy / ky, kx, e);
-      actions.updateObject(d.id, { x: d.ox + moved.dx, y: d.oy + moved.dy }, active.group);
+      actions.translateObjects([d.id], moved.dx, moved.dy, active.group, { [d.id]: { x: d.ox, y: d.oy } });
     } else {
       const lx = d.inv.a * dx + d.inv.c * dy;
       const ly = d.inv.b * dx + d.inv.d * dy;
@@ -914,7 +917,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       const uniform = Math.abs(fx - 1) >= Math.abs(fy - 1) ? fx : fy;
       fx = fy = uniform;
     }
-    actions.scaleObjects(drag.bases, anchor, fx, fy, group);
+    actions.scaleObjects(drag.bases, anchor, fx, fy, group, drag.from);
   }
 
   function moveVertex(drag: Extract<Drag, { kind: 'vertex' }>, event: PointerEvent, group: symbol) {

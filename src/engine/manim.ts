@@ -1,4 +1,4 @@
-import {
+import { centeredToStage, moveSpecOf, stageToCentered,
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground, solidSubElementOf,
   sceneBackgroundGeometry, sceneDuration, sweepSpecOf, type PlaneRevolution, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, rotate3dSpecOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
 } from '../types';
@@ -1414,11 +1414,21 @@ const TIMELINE_HELPER = `def play_timeline(scene, objects, events, duration):
     hidden = {}
     exits = {}
     seen = set()
+    moved = set()
+
+    def restore(mob, state):
+        # Recupera la apariencia guardada sin deshacer un traslado (Mover) posterior a la copia.
+        center = mob.get_center() if mob in moved else None
+        mob.become(state)
+        if center is not None:
+            mob.move_to(center)
+
     for start, length, mob, entrance, build, opts in events:
-        if mob not in seen and entrance:
+        if mob not in seen and entrance and not opts.get("move"):
             hidden[mob] = mob.copy()
             mob.set_opacity(0)
-        seen.add(mob)
+        if not opts.get("move"):
+            seen.add(mob)
         for other in opts.get("reveal", []):
             # Destino de una transformación: solo aparece cuando esta empieza.
             if other not in hidden:
@@ -1447,16 +1457,18 @@ const TIMELINE_HELPER = `def play_timeline(scene, objects, events, duration):
         while cursor < len(events) and events[cursor][0] <= time + 1e-9:
             start, length, mob, entrance, build, opts = events[cursor]
             finish_until(start)
-            if mob in hidden:
-                mob.become(hidden.pop(mob))
+            if opts.get("move"):
+                moved.add(mob)
+            elif mob in hidden:
+                restore(mob, hidden.pop(mob))
             if opts.get("exit"):
                 # Salida (FadeOut / ShrinkToCenter): se guarda el estado previo para una re-entrada posterior.
                 exits[mob] = mob.copy()
             elif entrance and mob in exits:
-                mob.become(exits.pop(mob))
+                restore(mob, exits.pop(mob))
             for other in opts.get("reveal", []):
                 if other in hidden:
-                    other.become(hidden.pop(other))
+                    restore(other, hidden.pop(other))
             if opts.get("keep"):
                 opts = dict(opts)
                 opts["finals"] = [(other, other.copy()) for other in opts.get("reveal", [])]
@@ -1578,7 +1590,7 @@ export function generateManim(project: Project): { script: string; notes: string
   const notes = new Set<string>();
   const byId = new Map(project.objects.map((object) => [object.id, object]));
   const ends = new Map<string, number>();
-  const events: { start: number; time: number; id: string; code: string; entrance: boolean; overlay: boolean; keep?: boolean; stay?: boolean; exit?: boolean; reveal: string[] }[] = [];
+  const events: { start: number; time: number; id: string; code: string; entrance: boolean; overlay: boolean; keep?: boolean; stay?: boolean; exit?: boolean; move?: boolean; reveal: string[] }[] = [];
   const infos = new Map<string, TexInfo>();
   const infoOf = (object: Obj2D) => {
     let info = infos.get(object.id);
@@ -1591,9 +1603,35 @@ export function generateManim(project: Project): { script: string; notes: string
   const targeted = directedTargets(directed);
   const isEntrance = isEntranceClip;
   let spotlight = false;
+  // Centro vigente de cada objeto trasladado: los giros con pivote explícito usan el punto al que ya se movió.
+  const placed = new Map<string, { x: number; y: number }>();
+  const posed = (object: Obj2D): Obj2D => ({ ...object, ...placed.get(object.id) });
   for (const clip of [...project.clips].sort((a, b) => a.start - b.start)) {
     const object = byId.get(clip.targetId.split('.')[0]);
     if (!object) continue;
+    if (clip.type === 'move') {
+      const spec = moveSpecOf(clip.parameters);
+      const unit = FRAME_HEIGHT / h;
+      const from = stageToCentered(project.format, posed(object));
+      const start = [...ends].filter(([key]) => key === object.id || key.startsWith(`${object.id}:solid-`))
+        .reduce((max, [, end]) => Math.max(max, end), clip.start);
+      if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+      ends.set(object.id, start + clip.duration);
+      // Sólidos, polígonos, trazados, arcos y planos 3D se colocan con `shift` (el centro de su geometría no es el de
+      // la caja del editor): se desplazan la diferencia. El resto usa `move_to` hacia el destino.
+      const tool = object.vector?.tool;
+      const relative = !!object.solid || tool === 'polygon' || tool === 'arc' || isPathTool(tool) || threeDIds.has(object.id);
+      const call = relative
+        ? `shift([${n((spec.x - from.x) * unit)}, ${n((spec.y - from.y) * unit)}, 0])`
+        : `move_to([${n(spec.x * unit)}, ${n(spec.y * unit)}, 0])`;
+      events.push({ start, time: clip.duration, id: object.id, entrance: false, overlay: false, move: true, reveal: [],
+        code: `${object.id}.animate(run_time=${n(clip.duration)}, rate_func=${spec.easing.manim}).${call}.build()` });
+      placed.set(object.id, centeredToStage(project.format, spec));
+      if (project.clips.some((c) => c.type === 'projectCurve3d' && c.targetId === object.id)) {
+        notes.add('Las curvas proyectadas son objetos aparte y no se trasladan con su plano.');
+      }
+      continue;
+    }
     if (clip.type === 'camera3d') {
       // Cámara 3D: orientación (φ, θ) de ThreeDScene. Equivale a `self.move_camera(phi=..., theta=...)`, pero como
       // animaciones interpolables (ApplyMethod sobre los trackers de la cámara, justo lo que usa move_camera por
@@ -1657,7 +1695,7 @@ export function generateManim(project: Project): { script: string; notes: string
       continue;
     }
     if (object.solid) {
-      const code = solidAnimation(clip, object, project.clips, w, h);
+      const code = solidAnimation(clip, posed(object), project.clips, w, h);
       if (code !== undefined) {
         if (!code) continue;
         // El sólido espera a los clips de sus ángulos y etiquetas que ya estén en marcha.
@@ -1808,7 +1846,7 @@ export function generateManim(project: Project): { script: string; notes: string
         scoped = target = ref;
       }
     }
-    const code = animation(clip, object, w, h, scoped);
+    const code = animation(clip, posed(object), w, h, scoped);
     if (clip.targetId !== object.id) notes.add('Los clips de nodos SVG se aplican al objeto completo.');
     if (clip.type === 'radar' || clip.type === 'glow') notes.add('Radar y brillo se aproximan con Indicate.');
     const start = Math.max(clip.start, ends.get(target) ?? 0);
@@ -1909,7 +1947,7 @@ export function generateManim(project: Project): { script: string; notes: string
   const length = [...ends.values()].reduce((max, end) => Math.max(max, end), sceneDuration(project));
   if (events.length) {
     const options = (event: (typeof events)[number]) => {
-      const entries = [event.overlay && '"overlay": True', event.stay && '"stay": True', event.keep && '"keep": True', event.exit && '"exit": True',
+      const entries = [event.overlay && '"overlay": True', event.stay && '"stay": True', event.keep && '"keep": True', event.exit && '"exit": True', event.move && '"move": True',
         event.reveal.length && `"reveal": [${event.reveal.join(', ')}]`].filter(Boolean);
       return `{${entries.join(', ')}}`;
     };
@@ -1925,6 +1963,7 @@ export function generateManim(project: Project): { script: string; notes: string
       '# Ejecutar: manim escena.py EscenaMathMotion',
       ...[...notes].map((note) => '# ' + note),
       'from manim import *', 'import numpy as np',
+      ...(project.clips.some((clip) => clip.type === 'move') ? ['from manim.utils import rate_functions'] : []),
       ...(svg ? ['from pathlib import Path', 'from tempfile import TemporaryDirectory'] : []),
       '',
       `config.pixel_width = ${w}`, `config.pixel_height = ${h}`,

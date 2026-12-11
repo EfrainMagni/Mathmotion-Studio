@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ChangeEven
 import { Palette, AlignCenter, AlignLeft, AlignRight, ChevronDown, ChevronRight, Copy, Italic, PenTool, Radio, RotateCw, Sparkles, MoveRight, Maximize, Minimize2, EyeOff, Trash2, Shapes, X, Bookmark, Pencil, Plus, Link, Unlink } from 'lucide-react';
 import { GROUP_STAGGER_MAX, MIN_SCALED_SIZE, actions, booleanOperands, defaultClipParams, isScalable, selectedObjectIds, store, useStore, type AlignMode, type GroupAnimKind } from '../store';
 import { ColorChangeFields, FocusStrokeFields, IndicateFields, patchParams } from './Timeline';
-import {
+import { activeMoveClip, placementOf, stageToCentered,
   PROJECTION_PLANES, SHIFT3D_LIMIT, type ProjectionPlaneId,
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
@@ -600,7 +600,10 @@ function SizeFields({ obj }: { obj: Obj2D }) {
   const [linked, setLinked] = useState(true);
   const width = obj.bw * obj.scale;
   const height = obj.bh * obj.scale;
-  const apply = (fx: number, fy: number) => actions.scaleObjects([obj], { x: obj.x, y: obj.y }, fx, fy);
+  const apply = (fx: number, fy: number) => {
+    const { project, ui } = store.getState();
+    actions.scaleObjects([obj], placementOf(project, obj, ui.time).shown, fx, fy);
+  };
   const setWidth = (v: number) => {
     if (!(v > 0) || !(width > 0)) return;
     const f = v / width;
@@ -677,6 +680,32 @@ export function BooleanBar() {
         <p className="text-[10px] text-slate-500">{skipped === 1 ? '1 objeto seleccionado no es una figura cerrada y se ignora.' : `${skipped} objetos seleccionados no son figuras cerradas y se ignoran.`}</p>
       )}
     </div>
+  );
+}
+
+/** Coordenadas matemáticas del centro del objeto: (0, 0) = centro del lienzo, +X derecha, +Y arriba. */
+function PositionSection({ object }: { object: Obj2D }) {
+  const project = useStore((s) => s.project);
+  const time = useStore((s) => s.ui.time);
+  const clip = activeMoveClip(project.clips, object.id, time);
+  const at = stageToCentered(project.format, placementOf(project, object, time).edit);
+  return (
+    <Section title="Posición (Centro = 0, 0)" defaultOpen>
+      {(['x', 'y'] as const).map((axis) => (
+        <Field key={axis} label={axis.toUpperCase()}>
+          <NumberInput className={`${input} w-20`} value={Math.round(at[axis] * 100) / 100} step={10} ariaLabel={`Posición ${axis.toUpperCase()}`}
+            onChange={(v) => actions.setObjectPosition(object.id, { [axis]: v })} />
+        </Field>
+      ))}
+      <button className={`${btn} w-full justify-center`} onClick={() => actions.setObjectPosition(object.id, { x: 0, y: 0 })}>
+        Centrar (0, 0)
+      </button>
+      <p className="text-[10px] leading-snug text-slate-500" aria-live="polite">
+        {clip
+          ? `Editando el destino del clip Mover de ${clip.start.toFixed(2)}–${(clip.start + clip.duration).toFixed(2)} s.`
+          : 'Editando la posición inicial.'}
+      </p>
+    </Section>
   );
 }
 
@@ -760,6 +789,8 @@ function Inspector() {
         </Section>
       )}
 
+      {info.isRoot && <PositionSection key={obj.id} object={obj} />}
+
       <Section title="Transformación">
         <Field label="Escala">
           <input type="range" className="min-w-0 flex-1 accent-sky-400" aria-label="Escala (control deslizante)"
@@ -782,12 +813,12 @@ function Inspector() {
               className={btn}
               onClick={() => {
                 const { w, h } = STAGE_SIZES[store.getState().project.format];
+                const gesture = Symbol('fit');
                 actions.updateObject(obj.id, {
-                  x: w / 2,
-                  y: h / 2,
                   rotation: 0,
                   scale: obj.kind === 'formula' ? Math.min((w * 0.7) / obj.bw, (h * 0.35) / obj.bh) : Math.min(w / obj.bw, h / obj.bh),
-                });
+                }, gesture);
+                actions.setObjectPosition(obj.id, { x: 0, y: 0 }, gesture);
               }}
               title="Centra el objeto y lo encaja completo en el lienzo"
             >
@@ -2583,6 +2614,14 @@ function Animations() {
         </select>
       </Field>
       </div>
+
+      <Section title="Movimiento" defaultOpen>
+        <button className={button} disabled={!enabled}
+          title={reason ?? 'Traslada el objeto hasta (Destino X, Destino Y); edítalos en la línea de tiempo o arrastrando con el cabezal pasado el inicio'}
+          onClick={() => selection && actions.addMoveClip(selection.split('.')[0], { start, duration, sound: sound || null })}>
+          <MoveRight size={14} /> + Mover / Trasladar
+        </button>
+      </Section>
 
       <Section title="Entrada">
         <button className={button} disabled={!enabled} title={reason ?? 'Create / Write: dibuja el contorno (o escribe el texto) y rellena al final'} onClick={() => add('draw')}>
