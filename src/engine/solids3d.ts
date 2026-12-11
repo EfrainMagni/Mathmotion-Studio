@@ -10,7 +10,7 @@
  */
 import {
   SOLID_BASE_SIDES, SOLID_DEFAULTS, SOLID_LIMITS, SOLID_TYPES, rotate3dSpecOf,
-  type Clip, type SolidAngle3D, type SolidGeometry, type SolidLabel, type SolidPointRef,
+  type Clip, type SolidAngle3D, type SolidGeometry, type SolidLabel, type SolidPointRef, indicateSpecOf, solidSubElementOf,
 } from '../types';
 
 export interface Vec3 { x: number; y: number; z: number }
@@ -482,15 +482,25 @@ export interface SolidBillboard {
   h: number;
   /** El mismo centro en coordenadas de vista (lo usa Manim). */
   at: Vec3;
+  /** Parte animable a la que pertenece (`angle:<id>` o `label:<target>`). */
+  part: string;
+  /** Extremos de la arista o dimensión etiquetada (para resaltarla); no lo tienen los vértices ni los ángulos. */
+  ends?: [Vec3, Vec3];
 }
-export interface SolidAnnotations { segments: [Vec3, Vec3][]; angles: SolidAngleShape[]; labels: SolidBillboard[] }
+export interface SolidAnnotations {
+  segments: [Vec3, Vec3][];
+  /** Partes que usan cada segmento auxiliar (mismo índice que `segments`). */
+  segmentOwners: string[][];
+  angles: SolidAngleShape[];
+  labels: SolidBillboard[];
+}
 
 /**
  * Ángulos, segmentos auxiliares y carteles en la vista indicada. Un lado o dimensión que no es una arista real
  * (radio, altura, generatriz, diagonal…) se añade como segmento auxiliar.
  */
 export function solidAnnotations(solid: SolidGeometry, angles: SolidAngles = solid): SolidAnnotations {
-  const result: SolidAnnotations = { segments: [], angles: [], labels: [] };
+  const result: SolidAnnotations = { segments: [], segmentOwners: [], angles: [], labels: [] };
   if (!solid.angles?.length && !solid.labels?.length) return result;
   const m = rotationMatrix(angles);
   const center = solidBoxSize(solid) / 2;
@@ -498,15 +508,22 @@ export function solidAnnotations(solid: SolidGeometry, angles: SolidAngles = sol
   const real = new Set(solidEdgePairs(solid).map(([i, j]) => `v${i}|v${j}`));
   // Un tramo que va de un vértice al punto medio de su arista también está ya dibujado.
   for (const [i, j] of solidEdgePairs(solid)) for (const end of [i, j]) real.add(`m${i}-${j}|v${end}`);
-  const drawn = new Set<string>();
-  const segment = (a: string, b: string) => {
+  const drawn = new Map<string, number>();
+  const segment = (a: string, b: string, owner: string) => {
     const key = [a, b].sort().join('|');
-    if (real.has(`${a}|${b}`) || real.has(`${b}|${a}`) || drawn.has(key)) return;
-    drawn.add(key);
+    if (real.has(`${a}|${b}`) || real.has(`${b}|${a}`)) return;
+    const found = drawn.get(key);
+    if (found !== undefined) {
+      if (!result.segmentOwners[found].includes(owner)) result.segmentOwners[found].push(owner);
+      return;
+    }
+    drawn.set(key, result.segments.length);
     result.segments.push([view.get(a)!, view.get(b)!]);
+    result.segmentOwners.push([owner]);
   };
-  const billboard = (key: string, tex: string, color: string, anchor: Flat, depth: number, box: { w: number; h: number }) => {
-    result.labels.push({ key, tex, color, x: center + anchor.x, y: center + anchor.y, ...box, at: { x: anchor.x, y: -anchor.y, z: depth } });
+  const billboard = (key: string, tex: string, color: string, anchor: Flat, depth: number, box: { w: number; h: number }, ends?: [Vec3, Vec3]) => {
+    const part = key.startsWith('angle:') ? key : `label:${key}`;
+    result.labels.push({ key, part, tex, color, x: center + anchor.x, y: center + anchor.y, ...box, at: { x: anchor.x, y: -anchor.y, z: depth }, ...(ends ? { ends } : {}) });
   };
 
   for (const label of solid.labels ?? []) {
@@ -521,7 +538,7 @@ export function solidAnnotations(solid: SolidGeometry, angles: SolidAngles = sol
       continue;
     }
     const b = view.get(target.b)!;
-    segment(target.a, target.b);
+    segment(target.a, target.b, `label:${label.target}`);
     const mid = along(a, [sub3(b, a), 0.5]);
     // La normal 3D (del centro hacia la arista, perpendicular a ella) elige el lado; la separación se mide en pantalla.
     const dir3 = unit3(sub3(b, a));
@@ -536,14 +553,14 @@ export function solidAnnotations(solid: SolidGeometry, angles: SolidAngles = sol
       if (Math.abs(score) < 1e-6) score = -normal.x || -normal.y;
       if (score < 0) normal = { x: -normal.x, y: -normal.y };
     }
-    billboard(label.target, tex, solid.stroke, pushOut(flat(mid), normal, label.offset, box), mid.z, box);
+    billboard(label.target, tex, solid.stroke, pushOut(flat(mid), normal, label.offset, box), mid.z, box, [a, b]);
   }
 
   for (const angle of solid.angles ?? []) {
     const g = angle3d(view.get(angle.vertex)!, view.get(angle.a)!, view.get(angle.b)!, angle.radius);
     if (!g) continue;
-    segment(angle.vertex, angle.a);
-    segment(angle.vertex, angle.b);
+    segment(angle.vertex, angle.a, `angle:${angle.id}`);
+    segment(angle.vertex, angle.b, `angle:${angle.id}`);
     const right = isRightAngle(angle, g);
     const points = angleOutline(g, right);
     result.angles.push({ id: angle.id, color: angle.color, width: angle.width, right, geometry: g, points });
@@ -567,20 +584,26 @@ function annotationSvg(solid: SolidGeometry, angles: SolidAngles): string {
   const line = (points: Vec3[]) => points.map((p, i) => `${i ? 'L' : 'M'}${num(c + p.x)} ${num(c - p.y)}`).join(' ');
   const auxWidth = Math.max(1, solid.strokeWidth * 0.7);
   const dash = `${num(Math.max(4, auxWidth * 3.5))} ${num(Math.max(3, auxWidth * 2.8))}`;
-  const segments = notes.segments.map((points) =>
-    `<path data-solid-edge="aux" data-solid-kind="aux" d="${line(points)}" fill="none" stroke="${solid.stroke}" stroke-width="${num(auxWidth)}" stroke-opacity="0.85" stroke-dasharray="${dash}" data-mm-dash="${dash}"/>`);
+  const owners = (parts: string[]) => `data-solid-part="${escapeXml(parts.join(' '))}"`;
+  const segments = notes.segments.map((points, i) =>
+    `<path data-solid-edge="aux" data-solid-kind="aux" ${owners(notes.segmentOwners[i])} d="${line(points)}" fill="none" stroke="${solid.stroke}" stroke-width="${num(auxWidth)}" stroke-opacity="0.85" stroke-dasharray="${dash}" data-mm-dash="${dash}"/>`);
+  // Resaltado de la arista o dimensión etiquetada: invisible salvo durante un `Indicate` de su etiqueta.
+  const highlights = notes.labels.filter((label) => label.ends).map((label) =>
+    `<path data-solid-highlight="" ${owners([label.part])} d="${line(label.ends!)}" fill="none" stroke="${solid.stroke}" stroke-width="${num(Math.max(2, solid.strokeWidth))}" stroke-opacity="0" stroke-linecap="round"/>`);
   const arcs = notes.angles.filter((a) => a.points.length).map((a) =>
-    `<path data-solid-edge="angle" data-solid-kind="angle" d="${line(a.points)}" fill="none" stroke="${a.color}" stroke-width="${num(a.width)}" stroke-linecap="round" stroke-linejoin="round"/>`);
+    `<path data-solid-edge="angle" data-solid-kind="angle" ${owners([`angle:${a.id}`])} d="${line(a.points)}" fill="none" stroke="${a.color}" stroke-width="${num(a.width)}" stroke-linecap="round" stroke-linejoin="round"/>`);
   // Cartel plano: solo se traslada y escala en pantalla, nunca se deforma con el giro 3D.
   const labels = notes.labels.map((label) => {
     const entry = latexCache.get(label.tex);
+    const center = `data-solid-center="${num(label.x)} ${num(label.y)}"`;
     if (!entry) {
-      return `<text data-solid-label="" x="${num(label.x)}" y="${num(label.y)}" text-anchor="middle" dominant-baseline="central" font-family="serif" font-style="italic" font-size="${num(solid.labelSize)}" fill="${label.color}">${escapeXml(label.tex)}</text>`;
+      return `<text data-solid-label="" ${owners([label.part])} ${center} x="${num(label.x)}" y="${num(label.y)}" text-anchor="middle" dominant-baseline="central" font-family="serif" font-style="italic" font-size="${num(solid.labelSize)}" fill="${label.color}">${escapeXml(label.tex)}</text>`;
     }
     const [vx, vy, vw] = entry.vb;
-    return `<g data-solid-label="" color="${label.color}" transform="translate(${num(label.x - label.w / 2)} ${num(label.y - label.h / 2)}) scale(${Number((label.w / vw).toPrecision(6))}) translate(${num(-vx)} ${num(-vy)})">${entry.inner}</g>`;
+    const scale = Number((label.w / vw).toPrecision(6));
+    return `<g data-solid-label="" ${owners([label.part])} ${center} data-solid-scale="${scale}" color="${label.color}" transform="translate(${num(label.x - label.w / 2)} ${num(label.y - label.h / 2)}) scale(${scale}) translate(${num(-vx)} ${num(-vy)})">${entry.inner}</g>`;
   });
-  const content = [...segments, ...arcs, ...labels].join('');
+  const content = [...segments, ...highlights, ...arcs, ...labels].join('');
   return content ? `<g data-name="Ángulos y etiquetas" data-solid-annotations="">${content}</g>` : '';
 }
 
@@ -787,4 +810,83 @@ export function solidAnglesAt(solid: SolidAngles, clips: readonly Clip[], object
     angles.rotZ += spec.z * k;
   }
   return angles;
+}
+
+// ------------------------------------------------------------------ animación por sub-elemento
+
+export interface SolidPartEntrance { mode: 'draw' | 'appear'; progress: number; start: number }
+export interface SolidPartPulse { amount: number; scale: number; fill: string | null; stroke: string; strokeWidth: number | null }
+export interface SolidPartState { entrance: SolidPartEntrance | null; pulse: SolidPartPulse | null }
+
+/**
+ * Estado en el instante `t` de los ángulos y etiquetas con clip propio: función pura de (clips, t), así que la vista
+ * previa y la exportación MP4 coinciden. Manda la primera entrada (Create / FadeIn); `Indicate` va y vuelve.
+ */
+export function solidPartsAt(clips: readonly Clip[], objectId: string, t: number): Map<string, SolidPartState> {
+  const parts = new Map<string, SolidPartState>();
+  for (const clip of clips) {
+    if (clip.targetId !== objectId) continue;
+    const sub = solidSubElementOf(clip);
+    if (!sub) continue;
+    const state = parts.get(sub.part) ?? { entrance: null, pulse: null };
+    parts.set(sub.part, state);
+    const raw = (t - clip.start) / clip.duration;
+    const progress = clamp(raw, 0, 1);
+    if (clip.type === 'draw' || clip.type === 'appear') {
+      if (!state.entrance || clip.start < state.entrance.start) state.entrance = { mode: clip.type, progress, start: clip.start };
+    } else if (clip.type === 'indicate' && raw > 0 && raw < 1) {
+      const k = progress < 0.5 ? 2 * progress : 2 - 2 * progress;
+      const amount = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      if (state.pulse && state.pulse.amount >= amount) continue;
+      const spec = indicateSpecOf(clip.parameters);
+      const color = typeof clip.parameters.color === 'string' && clip.parameters.color ? clip.parameters.color : '#ffff00';
+      state.pulse = {
+        amount,
+        scale: typeof clip.parameters.scale === 'number' ? clip.parameters.scale : 1.3,
+        fill: spec.useFill ? color : spec.strokeColor,
+        stroke: spec.strokeColor ?? color,
+        strokeWidth: spec.strokeColor ? spec.strokeWidth : null,
+      };
+    }
+  }
+  return parts;
+}
+
+/**
+ * Entrada que rige un trazo o cartel usado por `owners`. `null` = sigue la entrada del sólido (basta con que uno de sus
+ * dueños no tenga entrada propia). Un segmento compartido aparece con el primero de sus dueños que se muestre.
+ */
+export function solidPartEntrance(parts: ReadonlyMap<string, SolidPartState>, owners: readonly string[]): SolidPartEntrance | null {
+  let first: SolidPartEntrance | null = null;
+  for (const owner of owners) {
+    const entrance = parts.get(owner)?.entrance;
+    if (!entrance) return null;
+    if (!first || entrance.start < first.start) first = entrance;
+  }
+  return first;
+}
+
+/** Pulso `Indicate` más intenso entre los dueños de un trazo o cartel. */
+export function solidPartPulse(parts: ReadonlyMap<string, SolidPartState>, owners: readonly string[]): SolidPartPulse | null {
+  let best: SolidPartPulse | null = null;
+  for (const owner of owners) {
+    const pulse = parts.get(owner)?.pulse;
+    if (pulse && (!best || pulse.amount > best.amount)) best = pulse;
+  }
+  return best;
+}
+
+/** Nombre legible de un sub-elemento: `Ángulo 2`, `Arista AB`, `Altura`, `Vértice C`. */
+export function solidSubName(solid: SolidGeometry | undefined, sub: { kind: 'angle' | 'label'; id: string }): string {
+  if (sub.kind === 'angle') {
+    const index = solid?.angles.findIndex((angle) => angle.id === sub.id) ?? -1;
+    return index >= 0 ? `Ángulo ${index + 1}` : `Ángulo ${sub.id}`;
+  }
+  const [kind, key] = sub.id.split(':');
+  if (!solid) return sub.id;
+  const points = solidPointRefs(solid);
+  const nameOf = (ref: string) => points.find((point) => point.ref === ref)?.label ?? ref;
+  if (kind === 'edge') return `Arista ${key.split('-').map((i) => nameOf(`v${i}`).replace('Vértice ', '')).join('')}`;
+  if (kind === 'dim') return solidDimensions(solid).find((entry) => entry.key === key)?.label ?? sub.id;
+  return nameOf(key);
 }

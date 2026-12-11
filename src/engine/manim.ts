@@ -1,5 +1,5 @@
 import {
-  DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground,
+  DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground, solidSubElementOf,
   sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, rotate3dSpecOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
 } from '../types';
 import { svgWithVertices } from './vertices';
@@ -690,6 +690,103 @@ const SOLID_CREATE_HELPER = `def create_solid(solid, run_time):
     return UpdateFromAlphaFunc(solid, update, run_time=run_time, rate_func=linear)
 `;
 
+const SOLID_PART_HELPER = `def hide_part(*mobs):
+    # Ángulo o etiqueta con entrada propia: sigue dentro del grupo del sólido (rota con él), pero invisible.
+    for mob in mobs:
+        for part in mob.family_members_with_points():
+            part.saved_opacity = (part.get_stroke_opacity(), part.get_fill_opacity())
+            part.set_stroke(opacity=0)
+            part.set_fill(opacity=0)
+
+
+def show_part(mob):
+    for part in mob.family_members_with_points():
+        if hasattr(part, "saved_opacity"):
+            stroke, fill = part.saved_opacity
+            part.set_stroke(opacity=stroke)
+            part.set_fill(opacity=fill)
+    return mob
+
+
+def flash_edge(line, color, width, run_time):
+    # Resalta una arista real: aparece y se desvanece sobre ella.
+    def update(mob, alpha):
+        mob.set_stroke(color=color, width=width, opacity=there_and_back(alpha))
+
+    return UpdateFromAlphaFunc(line, update, run_time=run_time, rate_func=linear)
+`;
+
+interface SolidPartMobjects { strokes: string[]; labels: string[]; edges: string[] }
+
+/**
+ * Posición de cada ángulo y etiqueta dentro de los grupos `<id>_notes` / `<id>_labels` que genera `solidCode`:
+ * `reveal` = lo que cada parte con entrada propia debe mostrar (un segmento compartido va con la primera que entra) y
+ * `pulse` = lo que resalta su `Indicate`. `edges` son líneas invisibles sobre las aristas etiquetadas.
+ */
+function solidPartLayout(object: Obj2D, clips: readonly Clip[]) {
+  const notes = solidAnnotations(object.solid!);
+  const entrances = new Map<string, number>();
+  const indicated = new Set<string>();
+  for (const clip of clips) {
+    const part = clip.targetId === object.id ? solidSubElementOf(clip)?.part : undefined;
+    if (!part) continue;
+    if (clip.type === 'indicate') indicated.add(part);
+    else entrances.set(part, Math.min(entrances.get(part) ?? Infinity, clip.start));
+  }
+  const reveal = new Map<string, SolidPartMobjects>();
+  const pulse = new Map<string, SolidPartMobjects>();
+  const put = (map: Map<string, SolidPartMobjects>, part: string, kind: keyof SolidPartMobjects, ref: string) => {
+    const entry = map.get(part) ?? { strokes: [], labels: [], edges: [] };
+    map.set(part, entry);
+    entry[kind].push(ref);
+  };
+  const add = (owners: string[], kind: keyof SolidPartMobjects, ref: string) => {
+    for (const owner of owners) put(pulse, owner, kind, ref);
+    if (!owners.every((owner) => entrances.has(owner))) return;
+    put(reveal, [...owners].sort((a, b) => entrances.get(a)! - entrances.get(b)!)[0], kind, ref);
+  };
+  const arcs = notes.angles.filter((angle) => angle.points.length);
+  const labels = notes.labels.filter((label) => !solidLatexFailed(label.tex));
+  notes.segmentOwners.forEach((owners, i) => add(owners, 'strokes', `${object.id}_notes[${i}]`));
+  arcs.forEach((angle, i) => add([`angle:${angle.id}`], 'strokes', `${object.id}_notes[${notes.segments.length + i}]`));
+  labels.forEach((label, i) => add([label.part], 'labels', `${object.id}_labels[${i}]`));
+  // Solo las aristas con `Indicate` necesitan una línea propia, a continuación de los arcos.
+  const highlights = notes.labels.filter((label) => label.ends && indicated.has(label.part));
+  highlights.forEach((label, i) => put(pulse, label.part, 'edges', `${object.id}_notes[${notes.segments.length + arcs.length + i}]`));
+  return { reveal, pulse, highlights };
+}
+
+/** Animación de un clip de ángulo o etiqueta; `null` si no tiene nada que animar (ya no existe o no se exporta). */
+function solidPartAnimation(clip: Clip, object: Obj2D, clips: readonly Clip[]): string | null {
+  const part = solidSubElementOf(clip)!.part;
+  const layout = solidPartLayout(object, clips);
+  const duration = `run_time=${n(clip.duration)}`;
+  let items: string[] = [];
+  if (clip.type === 'indicate') {
+    const target = layout.pulse.get(part);
+    if (!target) return null;
+    const color = quoted(cssColor(String(clip.parameters.color)) ?? '#ffff00');
+    const factor = n(typeof clip.parameters.scale === 'number' ? clip.parameters.scale : 1.3);
+    items = [
+      ...target.labels.map((ref) => `Indicate(${ref}, scale_factor=${factor}, color=${color}, ${duration})`),
+      ...target.strokes.map((ref) => `Indicate(${ref}, scale_factor=1, color=${color}, ${duration})`),
+      ...target.edges.map((ref) => `flash_edge(${ref}, ${color}, ${n(Math.max(2, object.solid!.strokeWidth) * 2.5 * object.scale)}, ${n(clip.duration)})`),
+    ];
+  } else {
+    // Solo la primera entrada revela la parte: las posteriores no tienen nada oculto.
+    const first = clips.filter((c) => c.targetId === object.id && c.parameters.subElementId === clip.parameters.subElementId && c.type !== 'indicate')
+      .sort((a, b) => a.start - b.start)[0];
+    const target = first === clip ? layout.reveal.get(part) : undefined;
+    if (!target) return null;
+    const draw = clip.type === 'draw';
+    items = [
+      ...target.strokes.map((ref) => `${draw ? 'Create' : 'FadeIn'}(show_part(${ref}), ${duration})`),
+      ...target.labels.map((ref) => `${draw ? 'Write' : 'FadeIn'}(show_part(${ref}), ${duration})`),
+    ];
+  }
+  return items.length ? `AnimationGroup(${items.join(', ')})` : null;
+}
+
 const SOLID_ROTATE_HELPER = `def rotate_solid(solid, start, delta, center, roll, run_time):
     state = {"matrix": solid_matrix(*start)}
     screen = rotation_matrix(roll * DEGREES, OUT)
@@ -715,7 +812,7 @@ const SOLID_ROTATE_HELPER = `def rotate_solid(solid, start, delta, center, roll,
  * `Sphere`; la pirámide, un `Polyhedron` porque Manim CE no tiene `Pyramid`). Las aristas, generatrices y arcos son
  * los mismos del editor para la vista inicial (las ocultas, discontinuas).
  */
-function solidCode(object: Obj2D, style: NodeStyle, width: number, height: number): string[] {
+function solidCode(object: Obj2D, style: NodeStyle, width: number, height: number, clips: readonly Clip[]): string[] {
   const solid = object.solid!;
   const name = object.id;
   const unit = FRAME_HEIGHT / height;
@@ -781,6 +878,10 @@ function solidCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
       strokes.push(`${shape}.set_stroke(color=${quoted(cssColor(angle.color) ?? '#FFD166')}, width=${n(angle.width * object.scale)})`
         + `.apply_matrix(np.column_stack([${basis}]), about_point=ORIGIN).shift(${vec(g.vertex)})`);
     }
+    const layout = solidPartLayout(object, clips);
+    for (const label of layout.highlights) {
+      strokes.push(`Line(${vec(label.ends![0])}, ${vec(label.ends![1])}).set_stroke(color=${color}, width=${n(solid.strokeWidth * object.scale)}, opacity=0)`);
+    }
     const labels = notes.labels.filter((label) => !solidLatexFailed(label.tex));
     // Misma altura de letra que en el editor (en Manim, `font_size=48` equivale a 0,5 unidades de em).
     const fontSize = n(solid.labelSize * unit * 96);
@@ -798,6 +899,8 @@ function solidCode(object: Obj2D, style: NodeStyle, width: number, height: numbe
   if (object.scale !== 1) lines.push(`${name}.scale(${n(object.scale)}, about_point=ORIGIN)`);
   if (object.rotation) lines.push(`${name}.rotate(${n(-object.rotation)} * DEGREES, axis=OUT, about_point=ORIGIN)`);
   lines.push(`${name}.shift(${stagePoint(object, width, height)})`);
+  const hidden = [...solidPartLayout(object, clips).reveal.values()].flatMap((part) => [...part.strokes, ...part.labels]);
+  if (hidden.length) lines.push(`hide_part(${hidden.join(', ')})`);
   return lines;
 }
 
@@ -833,7 +936,7 @@ function solidAnimation(clip: Clip, object: Obj2D, clips: readonly Clip[], width
 }
 
 function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>, threeD = false, clips: readonly Clip[] = []) {
-  if (object.solid) return solidCode(object, style, width, height);
+  if (object.solid) return solidCode(object, style, width, height, clips);
   if (object.plane) return planeCode(object, style, width, height, ownGuides, threeD, clips);
   if (object.tableData) return tableCode(object, style, width, height, clips);
   const name = object.id;
@@ -1394,11 +1497,28 @@ export function generateManim(project: Project): { script: string; notes: string
       events.push({ start, time: clip.duration, id: target, code: `TransformFromCopy(${object.id}_${plot.id}, ${target}, run_time=${n(clip.duration)}, rate_func=smooth)`, entrance: false, overlay: false, reveal: [target] });
       continue;
     }
+    if (object.solid && solidSubElementOf(clip)) {
+      const code = solidPartAnimation(clip, object, project.clips);
+      if (!code) {
+        notes.add('Se omitieron clips de ángulos o etiquetas 3D que ya no existen o no tienen nada propio que animar.');
+        continue;
+      }
+      // Van después de la entrada del sólido y de lo que ya lo esté modificando; entre sí pueden ir en paralelo.
+      const key = `${object.id}:${clip.parameters.subElementId}`;
+      const entrance = project.clips.filter((c) => c.targetId === object.id && !solidSubElementOf(c) && isEntrance(c)).sort((a, b) => a.start - b.start)[0];
+      const start = Math.max(clip.start, ends.get(key) ?? 0, ends.get(object.id) ?? 0, entrance ? entrance.start + entrance.duration : 0);
+      if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+      ends.set(key, start + clip.duration);
+      events.push({ start, time: clip.duration, id: object.id, code, entrance: false, overlay: false, reveal: [] });
+      continue;
+    }
     if (object.solid) {
       const code = solidAnimation(clip, object, project.clips, w, h);
       if (code !== undefined) {
         if (!code) continue;
-        const start = Math.max(clip.start, ends.get(object.id) ?? 0);
+        // El sólido espera a los clips de sus ángulos y etiquetas que ya estén en marcha.
+        const start = [...ends].filter(([key]) => key === object.id || key.startsWith(`${object.id}:solid-`))
+          .reduce((max, [, end]) => Math.max(max, end), clip.start);
         if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
         ends.set(object.id, start + clip.duration);
         events.push({ start, time: clip.duration, id: object.id, code, entrance: isEntrance(clip), overlay: false, reveal: [] });
@@ -1638,7 +1758,8 @@ export function generateManim(project: Project): { script: string; notes: string
       `config.background_color = ${quoted(cssColor(background.bgColor) ?? '#141414')}`, '',
       ...(svg ? [SVG_HELPER] : []),
       ...(solids.length ? [SOLID_HELPER] : []),
-      ...(project.clips.some((clip) => clip.type === 'draw' && solids.some((object) => object.id === clip.targetId)) ? [SOLID_CREATE_HELPER] : []),
+      ...(project.clips.some((clip) => clip.type === 'draw' && !solidSubElementOf(clip) && solids.some((object) => object.id === clip.targetId)) ? [SOLID_CREATE_HELPER] : []),
+      ...(project.clips.some((clip) => solidSubElementOf(clip) && solids.some((object) => object.id === clip.targetId)) ? [SOLID_PART_HELPER] : []),
       ...(project.clips.some((clip) => clip.type === 'rotate3d' && solids.some((object) => object.id === clip.targetId)) ? [SOLID_ROTATE_HELPER] : []),
       ...(events.length ? [TIMELINE_HELPER] : []), ...(spotlight ? [FOCUS_HELPER] : []),
       `class EscenaMathMotion(${scene3d ? 'ThreeDScene' : 'Scene'}):`,

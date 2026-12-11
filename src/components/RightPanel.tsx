@@ -2184,13 +2184,32 @@ function SolidInspector() {
         <Toggle label="Aristas ocultas discontinuas" checked={solid.dashedHiddenEdges}
           onChange={(dashedHiddenEdges) => patch({ dashedHiddenEdges })} />
       </Section>
-      <SolidLabelsSection key={object.id} solid={solid} patch={patch} />
-      <SolidAnglesSection solid={solid} patch={patch} />
+      <SolidLabelsSection key={object.id} objectId={object.id} solid={solid} patch={patch} />
+      <SolidAnglesSection objectId={object.id} solid={solid} patch={patch} />
     </>
   );
 }
 
 type SolidPatch = (change: Partial<SolidGeometry>, group?: symbol) => void;
+
+/** Animación propia de un ángulo o etiqueta en la línea de tiempo (sin separarlo del sólido). */
+function SolidPartControls({ objectId, subElementId, name }: { objectId: string; subElementId: string; name: string }) {
+  const clips = useStore((s) => s.project.clips);
+  const entrance = clips.find((c) => c.targetId === objectId && c.parameters.subElementId === subElementId && (c.type === 'draw' || c.type === 'appear'));
+  const now = () => Math.round(store.getState().ui.time * 100) / 100;
+  const button = (active: boolean) => `${btn} flex-1 justify-center text-[10px] ${active ? 'border-accent bg-accent-soft' : ''}`;
+  return (
+    <div className="flex gap-1" role="group" aria-label={`Animar ${name} en el Timeline`}>
+      {([['draw', 'Create', 1.5], ['appear', 'FadeIn', 0.8]] as const).map(([type, label, duration]) => (
+        <button key={type} className={button(entrance?.type === type)} aria-pressed={entrance?.type === type} aria-label={`${label} de ${name}`}
+          title={entrance?.type === type ? 'Quitar su entrada propia (vuelve a entrar con el sólido)' : 'Entrada propia: oculto hasta que empiece el clip'}
+          onClick={() => actions.toggleSolidPartEntrance(objectId, subElementId, type, now(), duration)}>{label}</button>
+      ))}
+      <button className={button(false)} aria-label={`Indicate de ${name}`} title="Añade un pulso que resalta el elemento en el cabezal"
+        onClick={() => actions.addClip({ targetId: objectId, type: 'indicate', start: now(), duration: 1, parameters: { subElementId } })}>Indicate</button>
+    </div>
+  );
+}
 
 /** Campo LaTeX que aplica cada pulsación; una sesión de escritura es una sola entrada de historial. */
 function LiveTexInput({ value, label, placeholder, onFocus, onValue }: {
@@ -2209,7 +2228,7 @@ function LiveTexInput({ value, label, placeholder, onFocus, onValue }: {
 }
 
 /** Etiquetas LaTeX de dimensiones principales, otras aristas y vértices. Vaciar el campo quita la etiqueta. */
-function SolidLabelsSection({ solid, patch }: { solid: SolidGeometry; patch: SolidPatch }) {
+function SolidLabelsSection({ objectId, solid, patch }: { objectId: string; solid: SolidGeometry; patch: SolidPatch }) {
   // Filas añadidas a mano o en edición: siguen visibles aunque se vacíe su texto.
   const [kept, setKept] = useState<string[]>([]);
   const keep = (target: string) => setKept((current) => (!target || current.includes(target) ? current : [...current, target]));
@@ -2247,6 +2266,7 @@ function SolidLabelsSection({ solid, patch }: { solid: SolidGeometry; patch: Sol
                 </div>
               )}
             </div>
+            {found && <SolidPartControls objectId={objectId} subElementId={`solid-label:${target}`} name={label} />}
           </div>
         );
       })}
@@ -2263,7 +2283,7 @@ function SolidLabelsSection({ solid, patch }: { solid: SolidGeometry; patch: Sol
 }
 
 /** Ángulos espaciales del sólido: preset o puntos `A–V–B`, apariencia y etiqueta. */
-function SolidAnglesSection({ solid, patch }: { solid: SolidGeometry; patch: SolidPatch }) {
+function SolidAnglesSection({ objectId, solid, patch }: { objectId: string; solid: SolidGeometry; patch: SolidPatch }) {
   const points = solidPointRefs(solid);
   const presets = solidAnglePresets(solid);
   const edit = (id: string, change: Partial<SolidAngle3D>, group?: symbol) =>
@@ -2332,6 +2352,7 @@ function SolidAnglesSection({ solid, patch }: { solid: SolidGeometry; patch: Sol
               <NumberInput className={`${input} w-20`} ariaLabel={`Separación de la etiqueta de ${name} (px)`} value={angle.offset}
                 min={SOLID_LIMITS.labelOffset.min} max={SOLID_LIMITS.labelOffset.max} step={2} onChange={(offset) => edit(angle.id, { offset })} />
             </Field>
+            <SolidPartControls objectId={objectId} subElementId={`solid-angle:${angle.id}`} name={name} />
           </div>
         );
       })}

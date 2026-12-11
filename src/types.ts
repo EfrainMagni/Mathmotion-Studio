@@ -1154,6 +1154,23 @@ export function planeSubElementOf(clip: Pick<Clip, 'parameters'>): { kind: Plane
   return match ? { kind: match[1] as PlaneSubKind, id: match[2] } : null;
 }
 
+/**
+ * Sub-elemento de un sólido 3D al que apunta un clip (`parameters.subElementId`): `solid-angle:<angleId>` o
+ * `solid-label:<target>` (`edge:0-1`, `dim:h`, `point:v2`). El sólido es siempre `targetId`, así que al duplicarlo
+ * los clips de la copia apuntan a la copia. `part` es la clave que usan el SVG, el runtime y Manim.
+ */
+export const SOLID_SUB_ID = /^solid-(?:angle:([A-Za-z0-9_-]{1,40})|label:((?:dim|edge|point):[A-Za-z0-9_-]{1,32}))$/;
+export type SolidSubElement = { kind: 'angle' | 'label'; id: string; part: string };
+
+export function solidSubElementOf(clip: Pick<Clip, 'parameters'>): SolidSubElement | null {
+  const raw = clip.parameters.subElementId;
+  const match = typeof raw === 'string' ? SOLID_SUB_ID.exec(raw) : null;
+  if (!match) return null;
+  const kind = match[1] !== undefined ? 'angle' : 'label';
+  const id = match[1] ?? match[2];
+  return { kind, id, part: `${kind}:${id}` };
+}
+
 /** Límite (en unidades matemáticas de cada eje) de un desplazamiento `shift3d`. */
 export const SHIFT3D_LIMIT = 1000;
 
