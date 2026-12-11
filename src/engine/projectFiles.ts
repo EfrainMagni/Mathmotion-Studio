@@ -5,6 +5,7 @@ import {
 } from '../types';
 import { prepareSvg } from './svgImport';
 import { normalizePlane, planeSvg } from './cartesianPlane';
+import { normalizeSolid, solidBoxSize, solidSvg } from './solids3d';
 import { normalizeTable } from './mathTable';
 
 const number = z.number();
@@ -93,6 +94,14 @@ const tableData = z.object({
   stretchX: number, stretchY: number,
 }).partial();
 const baseObject = { id: objectId, name: z.string(), scale: positive, rotation: number };
+// Sólido 3D (opcional: los archivos antiguos no lo tienen). `normalizeSolid` completa y recorta los valores.
+const solid = z.object({
+  type: z.enum(['box', 'cylinder', 'cone', 'sphere', 'pyramid']),
+  w: positive.optional(), d: positive.optional(), h: positive.optional(), r: positive.optional(), sides: z.int().min(3).max(6).optional(),
+  rotX: number.optional(), rotY: number.optional(), rotZ: number.optional(),
+  fill: hex.optional(), fillOpacity: number.min(0).max(1).optional(), stroke: hex.optional(), strokeWidth: nonnegative.optional(),
+  dashedHiddenEdges: z.boolean().optional(),
+});
 const object2D = z.object({
   ...baseObject, kind: z.enum(['svg', 'formula']), sourceSvg: z.string(),
   vector: z.object({
@@ -120,6 +129,7 @@ const object2D = z.object({
     .refine((vector) => vector.tool !== 'arc' || !!vector.arc).optional(),
   plane: plane.optional(),
   tableData: tableData.optional(),
+  solid: solid.optional(),
   x: number, y: number, bw: positive, bh: positive, tex: z.string().optional(),
   glyphStyles: z.record(z.string().regex(/^\d+$/), glyphStyle).optional(), terms: z.array(term).optional(),
 });
@@ -226,7 +236,7 @@ const project = z.object({
   clips: z.array(z.object({
     id: clipId, targetId, type: z.enum([
       'draw', 'radar', 'glow', 'appear', 'rotate', 'orbit', // 'orbit' es legado 3D: se descarta al abrir
-      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep',
+      'indicate', 'circumscribe', 'focus', 'transform', 'transformMatch', 'colorChange', 'groupTransform', 'disappear', 'camera3d', 'projectCurve3d', 'shift3d', 'highlightTable', 'revealTableStep', 'rotate3d',
     ]),
     start: nonnegative, duration: positive, sound: sound.nullable(),
     parameters,
@@ -296,22 +306,32 @@ export function parseProject(text: string): Project {
       const plane = normalizePlane(object.plane);
       const sourceSvg = planeSvg(plane);
       // Un plano nunca lleva tabla: se descarta el `tableData` crudo del esquema (no es un `TableData` saneado).
-      return [{ ...object, plane, tableData: undefined, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup }];
+      return [{ ...object, plane, tableData: undefined, solid: undefined, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup }];
+    }
+    if (object.solid) {
+      // El SVG de un sólido se regenera siempre desde su geometría (saneada).
+      const geometry = normalizeSolid(object.solid);
+      const sourceSvg = solidSvg(geometry);
+      const size = solidBoxSize(geometry);
+      return [{ ...object, plane: undefined, tableData: undefined, solid: geometry, sourceSvg, bw: size, bh: size, markup: prepareSvg(sourceSvg, object.id).markup }];
     }
     if (object.tableData) {
       // Tabla: se sanean los datos; el SVG guardado ya incluye las fórmulas LaTeX compuestas (no hace falta MathJax al abrir).
       const tableData = normalizeTable(object.tableData as Partial<TableData>);
       const { markup } = prepareSvg(object.sourceSvg, object.id);
-      return [{ ...object, plane: undefined, tableData, markup }];
+      return [{ ...object, plane: undefined, tableData, solid: undefined, markup }];
     }
     // El archivo nunca se monta directamente. Se reconstruyen los mismos IDs de nodo.
     const { markup } = prepareSvg(object.sourceSvg, object.id);
-    return [{ ...object, plane: undefined, tableData: undefined, markup }];
+    return [{ ...object, plane: undefined, tableData: undefined, solid: undefined, markup }];
   });
   const targets = new Set(objects.map((object) => object.id));
   // Un clip de cámara 3D solo tiene sentido sobre un plano cartesiano: sobre otro objeto se descarta.
   const planeIds = new Set(objects.filter((object) => object.plane).map((object) => object.id));
   p.clips = p.clips.filter((clip) => clip.type !== 'camera3d' || planeIds.has(clip.targetId));
+  // Rotación 3D: solo sobre un sólido.
+  const solidIds = new Set(objects.filter((object) => object.solid).map((object) => object.id));
+  p.clips = p.clips.filter((clip) => clip.type !== 'rotate3d' || solidIds.has(clip.targetId));
   // Desplazamiento 3D: solo sobre un plano cuyo sub-elemento (gráfica o punto) exista.
   p.clips = p.clips.filter((clip) => {
     if (clip.type !== 'shift3d') return true;

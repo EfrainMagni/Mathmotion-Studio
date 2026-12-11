@@ -2,11 +2,15 @@ import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
+import { newSolid, normalizeSolid, solidBoxSize, solidSvg } from './engine/solids3d';
 import { booleanOp, bridgeHoles, isBooleanCompatible, objectRings, simplifyRing, SIMPLIFY_TOLERANCE } from './engine/booleanOps';
 import { ensureTableLatex, fillTableFormula, fillTableSeries, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
 import {
+  SOLID_TYPES,
   STAGE_SIZES,
+  type SolidGeometry,
+  type SolidType,
   SAVED_GROUP_NAME_MAX,
   DEFAULT_FOCUS,
   focusParams,
@@ -299,6 +303,8 @@ export function defaultClipParams(type: ClipType): ClipParams {
       };
     case 'revealTableStep':
       return { revealAxis: 'row', revealIndex: 0, revealWithLine: true };
+    case 'rotate3d':
+      return { rotX: 0, rotY: 360, rotZ: 0 };
     default:
       return {};
   }
@@ -575,6 +581,31 @@ export const actions = {
     actions.updateObject(object.id, {
       ...extra, plane, sourceSvg, bw: plane.width, bh: plane.height, markup: prepareSvg(sourceSvg, object.id).markup,
     }, group);
+  },
+
+  /** Inserta un sólido 3D (`solids3d`) centrado en el lienzo y lo deja seleccionado. */
+  addSolid(type: SolidType, position?: { x: number; y: number }) {
+    const id = actions.reserveObjectId();
+    const solid = newSolid(type);
+    const sourceSvg = solidSvg(solid);
+    const size = solidBoxSize(solid);
+    const label = SOLID_TYPES.find((entry) => entry.id === type)?.label ?? 'Sólido 3D';
+    const n = state.project.objects.filter((o) => o.solid?.type === type).length + 1;
+    actions.addObject2D({
+      id, kind: 'svg', name: n === 1 ? label : `${label} ${n}`, solid, bw: size, bh: size,
+      position, fit: 1, sourceSvg, markup: prepareSvg(sourceSvg, id).markup,
+    });
+  },
+
+  /** Edita un sólido 3D y regenera su SVG; el centro del objeto no se mueve. */
+  editSolid(object: Obj2D, patch: Partial<SolidGeometry>, group?: symbol) {
+    const current = state.project.objects.find((entry) => entry.id === object.id)?.solid;
+    if (!current) return;
+    const solid = normalizeSolid({ ...current, ...patch });
+    if ((Object.keys(solid) as (keyof SolidGeometry)[]).every((key) => solid[key] === current[key])) return;
+    const sourceSvg = solidSvg(solid);
+    const size = solidBoxSize(solid);
+    actions.updateObject(object.id, { solid, sourceSvg, bw: size, bh: size, markup: prepareSvg(sourceSvg, object.id).markup }, group);
   },
 
   /**

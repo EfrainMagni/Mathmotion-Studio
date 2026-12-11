@@ -1,10 +1,11 @@
 import {
   DEFAULT_GUIDE_WIDTH, SCENE_GRID_LINE_WIDTH, STAGE_SIZES, disappearModeOf, focusSpecOf, groupTransformOf, isEntranceClip, isPathTool, planeSubElementOf, projectionSpecOf, resolveSceneBackground,
-  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
+  sceneBackgroundGeometry, sceneDuration, cameraSpecOf, planeIs3D, tableHighlightOf, tableRevealOf, rotate3dSpecOf, VECTOR_FIELD_PALETTES, type Clip, type TableData, type TableRevealSpec, type NodeStyle, type Obj2D, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlaneSubKind, type Project, type SceneObject, type VectorFieldConfig,
 } from '../types';
 import { svgWithVertices } from './vertices';
 import { cellTex } from './mathTable';
 import { dashPattern, expressionToPython, expressionToPython2, expressionToPython3, formatPlaneNumber, normalizePlane, parametricToPython, resolveSurface, surfacePalette, vectorFieldSamples, zAxisOf } from './cartesianPlane';
+import { solidAnglesAt, solidMesh, solidPolyhedron } from './solids3d';
 import { clipGlyphs, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphRuns } from './glyphs';
 import { VECTOR_FILL, VECTOR_STROKE, VECTOR_STROKE_WIDTH, arcAsPath, isLinearVector, pathBody } from './vector';
 
@@ -656,7 +657,133 @@ function tableRevealCode(clip: Clip, object: Obj2D) {
     : `${cells}, run_time=${d})`;
 }
 
+/** Helpers Python de los sólidos 3D: misma matriz `Rz · Rx · Ry` y mismas fases de `Create` que el editor. */
+const SOLID_HELPER = `def solid_matrix(rot_x, rot_y, rot_z):
+    return rotation_matrix(rot_z * DEGREES, OUT) @ rotation_matrix(rot_x * DEGREES, RIGHT) @ rotation_matrix(rot_y * DEGREES, UP)
+
+
+def solid_dashed(line, num_dashes):
+    return DashedVMobject(line, num_dashes=num_dashes, dashed_ratio=0.55)
+`;
+
+const SOLID_CREATE_HELPER = `def create_solid(solid, run_time):
+    # Primero se trazan las aristas y después se rellenan las caras.
+    faces, edges = solid[0], solid[1]
+    full_faces, full_edges = faces.copy(), edges.copy()
+
+    def update(_mob, alpha):
+        drawn = min(1, alpha / 0.65)
+        filled = smooth(max(0, (alpha - 0.65) / 0.35))
+        for part, full in zip(edges.family_members_with_points(), full_edges.family_members_with_points()):
+            part.pointwise_become_partial(full, 0, drawn)
+        for part, full in zip(faces.family_members_with_points(), full_faces.family_members_with_points()):
+            part.set_fill(opacity=full.get_fill_opacity() * filled)
+
+    return UpdateFromAlphaFunc(solid, update, run_time=run_time, rate_func=linear)
+`;
+
+const SOLID_ROTATE_HELPER = `def rotate_solid(solid, start, delta, center, roll, run_time):
+    state = {"matrix": solid_matrix(*start)}
+    screen = rotation_matrix(roll * DEGREES, OUT)
+
+    def update(mob, alpha):
+        now = solid_matrix(*(np.array(start) + np.array(delta) * alpha))
+        mob.apply_matrix(screen @ now @ state["matrix"].T @ screen.T, about_point=center)
+        state["matrix"] = now
+
+    return UpdateFromAlphaFunc(solid, update, run_time=run_time)
+`;
+
+/**
+ * Sólido 3D → `VGroup(caras, aristas)`. Las caras son las clases nativas (`Cube`, `Prism`, `Cylinder`, `Cone`,
+ * `Sphere`; la pirámide, un `Polyhedron` porque Manim CE no tiene `Pyramid`). Las aristas, generatrices y arcos son
+ * los mismos del editor para la vista inicial (las ocultas, discontinuas).
+ */
+function solidCode(object: Obj2D, style: NodeStyle, width: number, height: number): string[] {
+  const solid = object.solid!;
+  const name = object.id;
+  const unit = FRAME_HEIGHT / height;
+  const u = (v: number) => n(v * unit);
+  const vec = (p: { x: number; y: number; z: number }) => `[${u(p.x)}, ${u(p.y)}, ${u(p.z)}]`;
+  const faces = `${name}_faces`;
+  const edges = `${name}_edges`;
+  const lines: string[] = [];
+  if (solid.type === 'box') {
+    lines.push(solid.w === solid.h && solid.h === solid.d
+      ? `${faces} = Cube(side_length=${u(solid.w)})`
+      : `${faces} = Prism(dimensions=[${u(solid.w)}, ${u(solid.h)}, ${u(solid.d)}])`);
+  } else if (solid.type === 'cylinder') {
+    lines.push(`${faces} = Cylinder(radius=${u(solid.r)}, height=${u(solid.h)})`,
+      `${faces}.rotate(-PI / 2, axis=RIGHT, about_point=ORIGIN)`);
+  } else if (solid.type === 'cone') {
+    lines.push(`${faces} = Cone(base_radius=${u(solid.r)}, height=${u(solid.h)}, show_base=True)`,
+      `${faces}.rotate(-PI / 2, axis=RIGHT, about_point=ORIGIN)`, `${faces}.move_to(ORIGIN)`);
+  } else if (solid.type === 'sphere') {
+    lines.push(`${faces} = Sphere(radius=${u(solid.r)})`, `${faces}.rotate(-PI / 2, axis=RIGHT, about_point=ORIGIN)`);
+  } else {
+    const model = solidPolyhedron(solid)!;
+    lines.push(`${faces} = Polyhedron(vertex_coords=[${model.vertices.map(vec).join(', ')}], faces_list=${JSON.stringify(model.faces)}).faces`);
+  }
+  lines.push(
+    `${faces}.set_fill(color=${quoted(cssColor(solid.fill) ?? '#58C4DD')}, opacity=${n(solid.fillOpacity)})`,
+    `${faces}.set_stroke(width=0)`,
+    `${faces}.apply_matrix(solid_matrix(${n(solid.rotX)}, ${n(solid.rotY)}, ${n(solid.rotZ)}), about_point=ORIGIN)`,
+  );
+  const color = quoted(cssColor(solid.stroke) ?? '#FFFFFF');
+  const parts = solidMesh(solid).edges
+    .filter((edge) => solid.strokeWidth > 0 && (!edge.hidden || solid.dashedHiddenEdges))
+    .map((edge) => {
+      const guide = edge.kind === 'guide';
+      const opacity = edge.hidden ? (guide ? 0.35 : 0.6) : guide ? 0.6 : 1;
+      const line = `VMobject().set_points_as_corners([${edge.points.map(vec).join(', ')}])`
+        + `.set_stroke(color=${color}, width=${n(solid.strokeWidth * (guide ? 0.6 : 1) * object.scale)}, opacity=${n(opacity)})`;
+      if (!edge.hidden) return line;
+      const length = edge.points.slice(1).reduce((sum, p, i) => sum + Math.hypot(p.x - edge.points[i].x, p.y - edge.points[i].y), 0);
+      return `solid_dashed(${line}, ${Math.max(2, Math.min(60, Math.round(length / 14)))})`;
+    });
+  lines.push(`${edges} = VGroup(${parts.length ? `\n            ${parts.join(',\n            ')},\n        ` : ''})`,
+    `${name} = VGroup(${faces}, ${edges})`);
+  const opacity = style.opacity ?? 1;
+  if (opacity !== 1) lines.push(`${name}.fade(${n(1 - opacity)})`);
+  if (object.scale !== 1) lines.push(`${name}.scale(${n(object.scale)}, about_point=ORIGIN)`);
+  if (object.rotation) lines.push(`${name}.rotate(${n(-object.rotation)} * DEGREES, axis=OUT, about_point=ORIGIN)`);
+  lines.push(`${name}.shift(${stagePoint(object, width, height)})`);
+  return lines;
+}
+
+/** Clips propios de un sólido; `undefined` = se usa la animación genérica (FadeIn, Pop, salidas…). */
+function solidAnimation(clip: Clip, object: Obj2D, clips: readonly Clip[], width: number, height: number): string | null | undefined {
+  const name = object.id;
+  const params = clip.parameters;
+  const duration = `run_time=${n(clip.duration)}`;
+  if (clip.type === 'draw') return `create_solid(${name}, ${n(clip.duration)})`;
+  if (clip.type === 'rotate3d') {
+    const start = solidAnglesAt(object.solid!, clips.filter((c) => c !== clip && c.start < clip.start), name, Number.MAX_SAFE_INTEGER);
+    const delta = rotate3dSpecOf(params);
+    return `rotate_solid(${name}, (${n(start.rotX)}, ${n(start.rotY)}, ${n(start.rotZ)}), (${n(delta.x)}, ${n(delta.y)}, ${n(delta.z)}), `
+      + `${stagePoint(object, width, height)}, ${n(-object.rotation)}, ${n(clip.duration)})`;
+  }
+  if (clip.type === 'rotate') {
+    const degrees = params.mode === 'spin' && typeof params.speed === 'number'
+      ? params.speed * clip.duration : typeof params.angle === 'number' ? params.angle : 360;
+    return `Rotate(${name}, angle=${n(-degrees)} * DEGREES, axis=OUT, about_point=${stagePoint(object, width, height)}, ${duration})`;
+  }
+  if (clip.type === 'indicate') {
+    return `Indicate(${name}, scale_factor=${n(typeof params.scale === 'number' ? params.scale : 1.3)}, color=${quoted(cssColor(String(params.color)) ?? '#ffff00')}, ${duration})`;
+  }
+  if (clip.type === 'colorChange') {
+    // El relleno va a las caras y el contorno a las aristas.
+    const changes = [
+      colorChangeCode({ ...clip, parameters: { ...params, strokeEnabled: false } }, `${name}[0]`),
+      colorChangeCode({ ...clip, parameters: { ...params, fillEnabled: false } }, `${name}[1]`),
+    ].filter(Boolean);
+    return changes.length ? `AnimationGroup(${changes.join(', ')})` : null;
+  }
+  return undefined;
+}
+
 function objectCode(object: SceneObject, style: NodeStyle, width: number, height: number, styles: Project['styles'], ownGuides?: ReadonlySet<string>, threeD = false, clips: readonly Clip[] = []) {
+  if (object.solid) return solidCode(object, style, width, height);
   if (object.plane) return planeCode(object, style, width, height, ownGuides, threeD, clips);
   if (object.tableData) return tableCode(object, style, width, height, clips);
   const name = object.id;
@@ -1145,10 +1272,12 @@ function focusEvent(
 
 export function generateManim(project: Project): { script: string; notes: string[] } {
   const { w, h } = STAGE_SIZES[project.format];
-  const svg = project.objects.some((object) => !object.vector && !object.plane && !object.tableData && (object.kind === 'svg' || !object.tex));
+  const svg = project.objects.some((object) => !object.vector && !object.plane && !object.tableData && !object.solid && (object.kind === 'svg' || !object.tex));
   // Planos en 3D (ThreeDAxes): la escena pasa a ser una ThreeDScene.
   const threeDIds = new Set(project.objects.filter((object) => planeNeeds3D(object, project.clips)).map((object) => object.id));
-  const scene3d = threeDIds.size > 0;
+  const solids = project.objects.filter((object) => object.solid);
+  // Los sólidos necesitan una ThreeDScene (orden por profundidad); van fijos al marco, en proyección ortográfica.
+  const scene3d = threeDIds.size > 0 || solids.length > 0;
   const notes = new Set<string>();
   const byId = new Map(project.objects.map((object) => [object.id, object]));
   const ends = new Map<string, number>();
@@ -1214,6 +1343,17 @@ export function generateManim(project: Project): { script: string; notes: string
       ends.set(target, start + clip.duration);
       events.push({ start, time: clip.duration, id: target, code: `TransformFromCopy(${object.id}_${plot.id}, ${target}, run_time=${n(clip.duration)}, rate_func=smooth)`, entrance: false, overlay: false, reveal: [target] });
       continue;
+    }
+    if (object.solid) {
+      const code = solidAnimation(clip, object, project.clips, w, h);
+      if (code !== undefined) {
+        if (!code) continue;
+        const start = Math.max(clip.start, ends.get(object.id) ?? 0);
+        if (start > clip.start + 1e-9) notes.add('Los clips superpuestos de un mismo objeto se ejecutan en secuencia.');
+        ends.set(object.id, start + clip.duration);
+        events.push({ start, time: clip.duration, id: object.id, code, entrance: isEntrance(clip), overlay: false, reveal: [] });
+        continue;
+      }
     }
     const sub = planeSubElementOf(clip);
     if (sub || clip.parameters.subElementId !== undefined) {
@@ -1367,7 +1507,8 @@ export function generateManim(project: Project): { script: string; notes: string
   }
   events.sort((a, b) => a.start - b.start);
   if (project.objects.some((object) => object.plane?.plots?.length)) notes.add('Gráficas f(x): Manim no recorta al área del plano; las funciones con dominio restringido o asíntotas pueden requerir ajustar x_range o discontinuities.');
-  if (scene3d) {
+  if (solids.length) notes.add('Sólidos 3D: las aristas visibles y ocultas se calculan para la vista inicial; durante una rotación giran con el sólido sin recalcularse, y el sombreado es el de Manim.');
+  if (threeDIds.size > 0) {
     notes.add('Modo 3D: el plano se exporta como ThreeDAxes (con un NumberPlane como suelo) en una ThreeDScene; Manim usa su propia perspectiva y no recorta las superficies a [zMin, zMax].');
     notes.add('Modo 3D: los objetos que no son planos se fijan al marco (add_fixed_in_frame_mobjects) y no giran con la cámara; las etiquetas de ejes y puntos giran con la escena.');
     if (project.objects.some((object) => threeDIds.has(object.id) && object.plane?.points?.some((entry) => entry.strokeWidth))) notes.add('Modo 3D: los puntos son Dot3D (esferas) y no tienen contorno.');
@@ -1437,7 +1578,11 @@ export function generateManim(project: Project): { script: string; notes: string
       `config.pixel_width = ${w}`, `config.pixel_height = ${h}`,
       `config.frame_width = ${n(FRAME_HEIGHT * w / h)}`, `config.frame_height = ${FRAME_HEIGHT}`,
       `config.background_color = ${quoted(cssColor(background.bgColor) ?? '#141414')}`, '',
-      ...(svg ? [SVG_HELPER] : []), ...(events.length ? [TIMELINE_HELPER] : []), ...(spotlight ? [FOCUS_HELPER] : []),
+      ...(svg ? [SVG_HELPER] : []),
+      ...(solids.length ? [SOLID_HELPER] : []),
+      ...(project.clips.some((clip) => clip.type === 'draw' && solids.some((object) => object.id === clip.targetId)) ? [SOLID_CREATE_HELPER] : []),
+      ...(project.clips.some((clip) => clip.type === 'rotate3d' && solids.some((object) => object.id === clip.targetId)) ? [SOLID_ROTATE_HELPER] : []),
+      ...(events.length ? [TIMELINE_HELPER] : []), ...(spotlight ? [FOCUS_HELPER] : []),
       `class EscenaMathMotion(${scene3d ? 'ThreeDScene' : 'Scene'}):`,
       '    def construct(self):', ...body.map((line) => line ? '        ' + line : ''), '',
     ].join('\n'),

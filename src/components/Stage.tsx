@@ -23,7 +23,9 @@ type Drag =
   /** Nodo (`side: null`) o manejador Bézier de un trazado, editado con Selección Directa. `base` = objeto al empezar. */
   | { kind: 'path'; base: Obj2D; index: number; side: 'in' | 'out' | null; start: Vertex; inverse: DOMMatrix }
   /** Manejador de inicio (`end: false`) o fin del arco; `last` = último ángulo del puntero (para barridos > 180°). */
-  | { kind: 'arc'; id: string; end: boolean; inverse: DOMMatrix; last: number };
+  | { kind: 'arc'; id: string; end: boolean; inverse: DOMMatrix; last: number }
+  /** Giro 3D de un sólido desde su tirador: `rotX`/`rotY` = ángulos al empezar. */
+  | { kind: 'solid'; base: Obj2D; sx: number; sy: number; rotX: number; rotY: number };
 
 /** Manejador Bézier visible: posición del manejador y de su nodo, en coordenadas del escenario. */
 type HandleMark = { index: number; side: 'in' | 'out'; at: Vertex; node: Vertex };
@@ -280,6 +282,13 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       const object = s.project.objects.find((o) => o.id === id);
       return !!object && isScalable(object);
     });
+  });
+
+  // Tirador de giro 3D: un único sólido seleccionado.
+  const canSpin = useStore((s) => {
+    const ui = s.ui;
+    return ui.pointerTool === 'select' && !ui.vectorTool && !ui.termEdit && !ui.multiSelection.length && !ui.playing && ui.recording.phase === 'idle'
+      && s.project.objects.some((o) => o.id === ui.selection && !!o.solid);
   });
 
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -544,6 +553,13 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       return;
     }
 
+    if (e.target instanceof HTMLElement && e.target.dataset.solidHandle !== undefined) {
+      e.stopPropagation();
+      const base = project.objects.find((o) => o.id === ui.selection);
+      dragRef.current = base?.solid ? { kind: 'solid', base, sx: e.clientX, sy: e.clientY, rotX: base.solid.rotX, rotY: base.solid.rotY } : null;
+      return;
+    }
+
     if (!ui.termEdit && e.target instanceof HTMLElement && e.target.dataset.scaleHandle) {
       e.stopPropagation();
       const handleName = e.target.dataset.scaleHandle;
@@ -762,6 +778,12 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     }
     const dx = e.clientX - d.sx;
     const dy = e.clientY - d.sy;
+    if (d.kind === 'solid') {
+      // Medio grado por píxel: horizontal gira (rotY) y vertical inclina (rotX). Mayús: pasos de 15°.
+      const step = (v: number) => (e.shiftKey ? Math.round(v / 15) * 15 : Math.round(v));
+      actions.editSolid(d.base, { rotY: step(d.rotY + dx * 0.5), rotX: step(d.rotX + dy * 0.5) }, active.group);
+      return;
+    }
     if (d.kind === 'group') {
       if (d.copyOnMove) {
         if (Math.hypot(dx, dy) < 3) return;
@@ -1145,6 +1167,17 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
                   style={{ left: vertex.x - anchorSize / 2, top: vertex.y - anchorSize / 2,
                     width: anchorSize, height: anchorSize, borderWidth: anchorSize / 8 }} />
               ))}
+              {canSpin && box && (() => {
+                const size = 20 / (k * viewportScale);
+                return (
+                  <span data-solid-handle="" title="Girar en 3D: arrastra (Mayús: pasos de 15°)"
+                    className="pointer-events-auto absolute flex cursor-grab items-center justify-center rounded-full border border-accent bg-white font-bold text-slate-900"
+                    style={{ zIndex: 20, pointerEvents: 'all', left: box.x + box.w / 2 - size / 2, top: box.y - size * 1.4,
+                      width: size, height: size, fontSize: size * 0.5, borderWidth: size / 16, userSelect: 'none' }}>
+                    3D
+                  </span>
+                );
+              })()}
               {canScale && scaleBox && SCALE_HANDLES.map(([name, hx, hy, cursor]) => {
                 const size = 8 / (k * viewportScale);
                 return (

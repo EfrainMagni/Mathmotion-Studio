@@ -237,7 +237,7 @@ export function nextSfxId(list: readonly SfxClip[] | undefined): string {
 export type ClipType =
   | 'draw' | 'radar' | 'glow' | 'appear' | 'rotate'
   | 'indicate' | 'circumscribe' | 'focus' | 'transform' | 'transformMatch' | 'colorChange' | 'groupTransform'
-  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep';
+  | 'disappear' | 'camera3d' | 'projectCurve3d' | 'shift3d' | 'highlightTable' | 'revealTableStep' | 'rotate3d';
 /** Clips de entrada: ocultan su alcance antes de empezar (o desde el final de una salida previa). */
 export const ENTRANCE_CLIPS: ReadonlySet<ClipType> = new Set<ClipType>(['draw', 'appear']);
 export const isEntranceClip = (clip: Pick<Clip, 'type'>) => ENTRANCE_CLIPS.has(clip.type);
@@ -260,6 +260,7 @@ export const CLIP_LABEL: Record<ClipType, string> = {
   shift3d: 'Desplazar 3D',
   highlightTable: 'Resaltar celda / fila / columna',
   revealTableStep: 'Revelar fila / columna',
+  rotate3d: 'Rotar 3D',
 };
 
 /**
@@ -1289,6 +1290,48 @@ export interface Term {
   glyphs: number[];
 }
 
+export type SolidType = 'box' | 'cylinder' | 'cone' | 'sphere' | 'pyramid';
+export const SOLID_TYPES: readonly { id: SolidType; label: string }[] = [
+  { id: 'box', label: 'Cubo / Paralelepípedo' }, { id: 'cylinder', label: 'Cilindro' }, { id: 'cone', label: 'Cono' },
+  { id: 'sphere', label: 'Esfera' }, { id: 'pyramid', label: 'Pirámide' },
+];
+export const SOLID_BASE_SIDES = [3, 4, 5, 6] as const;
+
+/**
+ * Sólido 3D (`solids3d.ts`): proyección ortográfica en SVG puro. Dimensiones en px del objeto y ángulos en grados:
+ * `rotY` gira sobre el eje vertical del sólido, `rotX` lo inclina hacia la cámara y `rotZ` lo ladea en pantalla.
+ * Cada tipo usa solo sus dimensiones (caja: `w`, `h`, `d`; esfera: `r`; el resto: `r`, `h`; pirámide además `sides`).
+ */
+export interface SolidGeometry {
+  type: SolidType;
+  w: number;
+  d: number;
+  h: number;
+  r: number;
+  sides: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  fill: string;
+  fillOpacity: number;
+  stroke: string;
+  strokeWidth: number;
+  dashedHiddenEdges: boolean;
+}
+export const SOLID_DEFAULTS: SolidGeometry = {
+  type: 'box', w: 220, d: 220, h: 220, r: 120, sides: 4, rotX: 22, rotY: -30, rotZ: 0,
+  fill: '#58C4DD', fillOpacity: 0.28, stroke: '#FFFFFF', strokeWidth: 3, dashedHiddenEdges: true,
+};
+export const SOLID_LIMITS = {
+  size: { min: 10, max: 1600 }, angle: { min: -180, max: 180 }, strokeWidth: { min: 0, max: 20 }, spin: { min: -3600, max: 3600 },
+} as const;
+
+/** Parámetros del clip `rotate3d`: grados que se suman (`smooth`) a cada ángulo del sólido; se conservan al terminar. */
+export function rotate3dSpecOf(params: ClipParams): { x: number; y: number; z: number } {
+  const read = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(SOLID_LIMITS.spin.max, Math.max(SOLID_LIMITS.spin.min, v)) : 0);
+  return { x: read(params.rotX), y: read(params.rotY), z: read(params.rotZ) };
+}
+
 export interface Obj2D {
   id: string;
   kind: 'svg' | 'formula';
@@ -1309,6 +1352,8 @@ export interface Obj2D {
   plane?: PlaneGeometry;
   /** Tabla matemática nativa (`MathTable`): su SVG se genera siempre a partir de estos datos. */
   tableData?: TableData;
+  /** Sólido 3D nativo (`solids3d`): su SVG se genera siempre a partir de esta geometría. */
+  solid?: SolidGeometry;
   /** SVG original o generado por MathJax, para reconstruir el objeto al abrir un archivo. */
   sourceSvg: string;
   /** Solo fórmulas: estilo por glifo (índice → propiedades). */

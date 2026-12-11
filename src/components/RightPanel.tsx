@@ -7,6 +7,7 @@ import {
   ARC_LIMITS, DEFAULT_ARC, DEFAULT_CAMERA3D, DEFAULT_TEXT_STYLE, PLANE_3D_DEFAULTS, PLANE_3D_LIMITS, PLANE_VIEW_PRESETS, FONT_CATALOG, isPathTool, GRID_BG_COLOR, SCENE_BG_LIMITS, resolveSceneBackground, sceneBackgroundGeometry, PLANE_STYLE_3B1B, DEFAULT_GUIDE_WIDTH, PLANE_DASHES, PLANE_STROKE_LIMITS, SURFACE_LIMITS, SCALE_MAX, SCALE_MIN, SCALE_STEP, SOUND_IDS, SOUND_LABEL, STAGE_SIZES, fontInfo, fontStack, glyphIdOf,
   SAVED_GROUP_NAME_MAX, glyphTransformParams, DEFAULT_FOCUS, FOCUS_LIMITS, focusParams, mergeFocusTargets,
   type Box, type FocusTarget, type ClipParams, type ClipType, type FillGradient, type FontId, type FontWeight, type LineTip, type NodeStyle, type Obj2D, type PlaneArrowTips, type PlaneDash, type PlaneGeometry, type PlanePlot, type PlanePoint, type SceneBackground, type SceneBackgroundType, type SoundId, type SurfaceColorMode, type TableCell, type TableData, type TableInnerLines, type TextAlign, type TextStyle,
+  SOLID_BASE_SIDES, SOLID_LIMITS, SOLID_TYPES, rotate3dSpecOf, type SolidGeometry, type SolidType,
   TABLE_LIMITS, TABLE_HIGHLIGHT_COLORS, TABLE_HIGHLIGHT_LIMITS, TABLE_HIGHLIGHT_SCOPES, tableHighlightOf, TABLE_REVEAL_AXES, tableRevealOf, type TableRevealAxis,
   BOOLEAN_OP_LABEL,
   type BooleanOp,
@@ -724,7 +725,7 @@ function Inspector() {
       </div>
 
       <Section title="Estilo">
-        {!obj.plane && !obj.tableData && !paint && <p className="text-[11px] text-slate-500">Este elemento no tiene geometría con relleno ni trazo.</p>}
+        {!obj.plane && !obj.tableData && !obj.solid && !paint && <p className="text-[11px] text-slate-500">Este elemento no tiene geometría con relleno ni trazo.</p>}
         <Field label="Opacidad (%)">
           <NumberInput className={`${input} w-20`} value={(style.opacity ?? 1) * 100} min={0} max={100} step={5}
             onChange={(value) => actions.setStyle(selection, { opacity: value / 100 })} />
@@ -734,12 +735,12 @@ function Inspector() {
         {isLinearVector(obj.vector) && <LineTipFields object={obj} />}
       </Section>
 
-      {!obj.plane && !obj.tableData && paint && (
+      {!obj.plane && !obj.tableData && !obj.solid && paint && (
         <Section title="Relleno">
           <PaintBlocks part="fill" selection={selection} style={style} fill={fill} stroke={stroke} strokeWidth={strokeWidth} linear={linear} />
         </Section>
       )}
-      {!obj.plane && !obj.tableData && paint && (
+      {!obj.plane && !obj.tableData && !obj.solid && paint && (
         <Section title="Trazo / Contorno">
           <PaintBlocks part="stroke" selection={selection} style={style} fill={fill} stroke={stroke} strokeWidth={strokeWidth} linear={linear} />
         </Section>
@@ -2116,6 +2117,93 @@ function TableHighlightClipInspector() {
  * Animaciones del Objeto: disponibles para TODO objeto del lienzo (figuras, trazados, textos, planos cartesianos y
  * ecuaciones completas). Las herramientas glifo a glifo viven aparte, en «Animaciones de Glifos y Fórmulas».
  */
+/** Propiedades de un sólido 3D: tipo, dimensiones, ángulos, caras y aristas. Todo es reversible con Ctrl+Z. */
+function SolidInspector() {
+  const object = useStore((s) => {
+    const id = s.ui.selection;
+    return id ? s.project.objects.find((o) => o.id === id && o.solid) ?? null : null;
+  });
+  if (!object?.solid) return null;
+  const solid = object.solid;
+  const patch = (change: Partial<SolidGeometry>, group?: symbol) => actions.editSolid(object, change, group);
+  const dimension = (key: 'w' | 'd' | 'h' | 'r', label: string) => (
+    <Field label={label}>
+      <NumberInput className={`${input} w-20`} value={solid[key]} min={SOLID_LIMITS.size.min} max={SOLID_LIMITS.size.max} step={10}
+        ariaLabel={label} onChange={(value) => patch({ [key]: value })} />
+    </Field>
+  );
+  const angle = (key: 'rotX' | 'rotY' | 'rotZ', label: string) => (
+    <Mini label={label}>
+      <FrameSlider label={label} value={Math.round(solid[key])} min={SOLID_LIMITS.angle.min} max={SOLID_LIMITS.angle.max} step={1}
+        onValue={(value, group) => patch({ [key]: value }, group)} />
+    </Mini>
+  );
+  return (
+    <>
+      <Section title="Sólido 3D" defaultOpen>
+        <Field label="Tipo">
+          <select className={`${input} w-36`} value={solid.type} aria-label="Tipo de sólido"
+            onChange={(event) => patch({ type: event.target.value as SolidType })}>
+            {SOLID_TYPES.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </Field>
+        {solid.type === 'box' && <>{dimension('w', 'Ancho (w)')}{dimension('d', 'Profundidad (d)')}{dimension('h', 'Alto (h)')}</>}
+        {solid.type !== 'box' && dimension('r', 'Radio (r)')}
+        {(solid.type === 'cylinder' || solid.type === 'cone' || solid.type === 'pyramid') && dimension('h', 'Altura (h)')}
+        {solid.type === 'pyramid' && (
+          <Field label="Lados de la base">
+            <select className={`${input} w-20`} value={solid.sides} aria-label="Lados de la base"
+              onChange={(event) => patch({ sides: Number(event.target.value) })}>
+              {SOLID_BASE_SIDES.map((sides) => <option key={sides} value={sides}>{sides}</option>)}
+            </select>
+          </Field>
+        )}
+        {angle('rotX', 'Inclinación (rotX)')}
+        {angle('rotY', 'Giro (rotY)')}
+        {angle('rotZ', 'Ladeo (rotZ)')}
+      </Section>
+      <Section title="Caras y aristas" defaultOpen>
+        <Field label="Relleno">
+          <FrameColor value={solid.fill} label="Color de relleno" onValue={(fill, group) => patch({ fill }, group)} />
+        </Field>
+        <Mini label="Opacidad de caras">
+          <FrameSlider label="Opacidad de caras" value={solid.fillOpacity} min={0} max={1} step={0.02}
+            onValue={(fillOpacity, group) => patch({ fillOpacity }, group)} />
+        </Mini>
+        <Field label="Contorno">
+          <FrameColor value={solid.stroke} label="Color de contorno" onValue={(stroke, group) => patch({ stroke }, group)} />
+        </Field>
+        <Field label="Grosor">
+          <NumberInput className={`${input} w-20`} value={solid.strokeWidth} min={SOLID_LIMITS.strokeWidth.min} max={SOLID_LIMITS.strokeWidth.max}
+            step={0.5} ariaLabel="Grosor de aristas" onChange={(strokeWidth) => patch({ strokeWidth })} />
+        </Field>
+        <Toggle label="Aristas ocultas discontinuas" checked={solid.dashedHiddenEdges}
+          onChange={(dashedHiddenEdges) => patch({ dashedHiddenEdges })} />
+      </Section>
+    </>
+  );
+}
+
+/** Edición de un clip «Rotar 3D» seleccionado en la línea de tiempo. */
+function SolidRotationClipInspector() {
+  const clip = useStore((s) => {
+    const found = s.ui.selectedClip ? s.project.clips.find((c) => c.id === s.ui.selectedClip) : undefined;
+    return found && found.type === 'rotate3d' ? found : null;
+  });
+  if (!clip) return null;
+  const spec = rotate3dSpecOf(clip.parameters);
+  return (
+    <Section title="Rotar 3D (clip)" defaultOpen>
+      {([['rotX', 'Δ Inclinación (°)', spec.x], ['rotY', 'Δ Giro (°)', spec.y], ['rotZ', 'Δ Ladeo (°)', spec.z]] as const).map(([key, label, value]) => (
+        <Field key={key} label={label}>
+          <NumberInput className={`${input} w-20`} value={value} min={SOLID_LIMITS.spin.min} max={SOLID_LIMITS.spin.max} step={15} ariaLabel={label}
+            onChange={(next) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, [key]: next } })} />
+        </Field>
+      ))}
+    </Section>
+  );
+}
+
 function Animations() {
   const selection = useStore((s) => s.ui.selection);
   const time = useStore((s) => s.ui.time);
@@ -2131,6 +2219,9 @@ function Animations() {
   // Indicate: color de relleno (`color`), relleno activable (`useFill`) y contorno propio (`strokeColor`, `strokeWidth`).
   const [indicateParams, setIndicateParams] = useState<ClipParams>({ color: '#ffff00' });
   const [colorParams, setColorParams] = useState<ClipParams>(() => defaultClipParams('colorChange'));
+
+  const isSolid = useStore((s) => s.project.objects.some((o) => o.id === selection && !!o.solid));
+  const [spin, setSpin] = useState({ rotX: 0, rotY: 360, rotZ: 0 });
 
   const info = selection ? engine.runtime?.getNodeInfo(selection) ?? null : null;
   const enabled = !!selection && !!info;
@@ -2226,6 +2317,20 @@ function Animations() {
           />
         </div>
       </Section>
+
+      {isSolid && (
+        <Section title="Rotación 3D" defaultOpen>
+          <button className={button} title="Gira el sólido en 3D; los ángulos se conservan al terminar" onClick={() => add('rotate3d', spin)}>
+            <RotateCw size={14} /> Rotar 3D
+          </button>
+          {([['rotX', 'Δ Inclinación (°)'], ['rotY', 'Δ Giro (°)'], ['rotZ', 'Δ Ladeo (°)']] as const).map(([key, label]) => (
+            <Field key={key} label={label}>
+              <NumberInput className={`${input} w-20`} value={spin[key]} step={15} ariaLabel={label}
+                onChange={(value) => setSpin((current) => ({ ...current, [key]: value }))} />
+            </Field>
+          ))}
+        </Section>
+      )}
 
       <Section title="Salida">
         <button className={button} disabled={!enabled} title={reason ?? 'FadeOut: la opacidad baja de 1 a 0 y el objeto queda oculto hasta una nueva entrada'}
@@ -3183,6 +3288,8 @@ export function RightPanel() {
           {tab === 'props' && (
             <>
               <Inspector />
+              <SolidInspector />
+              <SolidRotationClipInspector />
               <TableInspector />
               <TableHighlightClipInspector />
               <TableRevealClipInspector />
@@ -3199,6 +3306,7 @@ export function RightPanel() {
           {tab === 'anim' && (
             <>
               <Animations />
+              <SolidRotationClipInspector />
               <TableAnimations />
               <TableHighlightClipInspector />
               <TableRevealClipInspector />
