@@ -2,7 +2,7 @@ import { History } from './engine/history';
 import { prepareSvg } from './engine/svgImport';
 import { VECTOR_LABEL, nodesBounds, scaleVector, toggleNodeType, translateNodes, vectorSvg } from './engine/vector';
 import { normalizePlane, planeSvg } from './engine/cartesianPlane';
-import { ensureSolidLatex, newSolid, normalizeSolid, solidBoxSize, solidSvg } from './engine/solids3d';
+import { ensureSolidLatex, newSolid, normalizeSolid, solidBoxSize, solidFaces, solidSvg } from './engine/solids3d';
 import { booleanOp, bridgeHoles, isBooleanCompatible, objectRings, simplifyRing, SIMPLIFY_TOLERANCE } from './engine/booleanOps';
 import { ensureTableLatex, fillTableFormula, fillTableSeries, keepTableSize, normalizeTable, sampleTable, tableSvg } from './engine/mathTable';
 import { useSyncExternalStore } from 'react';
@@ -64,6 +64,8 @@ export interface RecordingState {
   lastFile: { url: string; name: string; size: number; mime: string } | null;
 }
 
+export type SolidFaceRef = { objectId: string; faceId: string };
+
 export interface UIState {
   selection: string | null;
   /**
@@ -72,6 +74,9 @@ export interface UIState {
    */
   multiSelection: string[];
   selectedClip: string | null;
+  /** Cara de un sólido 3D elegida o bajo el cursor (solo interfaz: ni se guarda ni entra en el historial). */
+  solidFace: SolidFaceRef | null;
+  solidFaceHover: SolidFaceRef | null;
   time: number;
   playing: boolean;
   speed: 0.5 | 1 | 1.5;
@@ -127,6 +132,8 @@ function defaultUI(): UIState {
     selection: null,
     multiSelection: [],
     selectedClip: null,
+    solidFace: null,
+    solidFaceHover: null,
     time: 0,
     playing: false,
     speed: 1,
@@ -632,9 +639,10 @@ export const actions = {
     const size = solidBoxSize(solid);
     // Un ángulo eliminado arrastra sus clips (su id se reutiliza) en la misma entrada de historial. Los de etiquetas se
     // conservan, inactivos, para no perderlos al vaciar el campo mientras se reescribe.
-    const kept = new Set(solid.angles.map((angle) => `solid-angle:${angle.id}`));
+    // Igual con las caras que dejan de existir (menos lados u otro tipo de sólido).
+    const kept = new Set([...solid.angles.map((angle) => `solid-angle:${angle.id}`), ...solidFaces(solid).map((face) => `solid-face:${face.id}`)]);
     const orphan = (clip: Clip) => clip.targetId === object.id
-      && String(clip.parameters.subElementId ?? '').startsWith('solid-angle:') && !kept.has(String(clip.parameters.subElementId));
+      && /^solid-(angle|face):/.test(String(clip.parameters.subElementId ?? '')) && !kept.has(String(clip.parameters.subElementId));
     const prune = state.project.clips.some(orphan);
     const step = group ?? (prune ? Symbol('solid-edit') : undefined);
     actions.updateObject(object.id, { solid, sourceSvg, bw: size, bh: size, markup: prepareSvg(sourceSvg, object.id).markup }, step);

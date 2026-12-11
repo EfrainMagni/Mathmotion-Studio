@@ -9,6 +9,42 @@ import { SceneRuntime } from '../engine/runtime';
 import { Playback } from '../engine/playback';
 import { PolygonOptions } from './PolygonOptions';
 
+/** Contorno de la cara elegida o bajo el cursor. Vive en la capa de interfaz, así que nunca sale en la grabación. */
+function SolidFaceHighlight({ stageRef, width, height }: { stageRef: { current: HTMLDivElement | null }; width: number; height: number }) {
+  const selection = useStore((s) => s.ui.selection);
+  const picked = useStore((s) => s.ui.solidFace);
+  const hovered = useStore((s) => s.ui.solidFaceHover);
+  const project = useStore((s) => s.project);
+  const time = useStore((s) => s.ui.time);
+  const [shapes, setShapes] = useState<{ d: string; strong: boolean }[]>([]);
+  useEffect(() => {
+    // En el fotograma siguiente, cuando el runtime ya ha regenerado el SVG del sólido.
+    const frame = requestAnimationFrame(() => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const rect = stage.getBoundingClientRect();
+      setShapes([[picked, true] as const, [hovered, false] as const].flatMap(([ref, strong]) => {
+        if (!ref || ref.objectId !== selection) return [];
+        const el = stage.querySelector<SVGPathElement>(`[data-mm-obj="${ref.objectId}"] [data-solid-face-id="${ref.faceId}"]`);
+        const m = el?.getScreenCTM();
+        if (!el || !m) return [];
+        const d = (el.getAttribute('d') ?? '').replace(/(-?[\d.]+) (-?[\d.]+)/g, (_, x, y) =>
+          `${(m.a * +x + m.c * +y + m.e - rect.left) * width / rect.width} ${(m.b * +x + m.d * +y + m.f - rect.top) * height / rect.height}`);
+        return [{ d, strong }];
+      }));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [selection, picked, hovered, project, time, stageRef, width, height]);
+  return (
+    <svg className="pointer-events-none absolute inset-0" width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+      {shapes.map((shape, i) => (
+        <path key={i} d={shape.d} fill="#FFD166" fillOpacity={shape.strong ? 0.18 : 0.1} stroke="#FFD166"
+          strokeWidth={shape.strong ? 3 : 1.5} vectorEffect="non-scaling-stroke" />
+      ))}
+    </svg>
+  );
+}
+
 type Drag =
   | { kind: 'root'; id: string; sx: number; sy: number; ox: number; oy: number }
   | { kind: 'child'; id: string; sx: number; sy: number; ox: number; oy: number; inv: DOMMatrix }
@@ -507,6 +543,9 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     };
   }
 
+  /** Cara pulsada de un sólido ya seleccionado: se elige al soltar sin haber arrastrado. */
+  const faceClick = useRef<{ objectId: string; faceId: string; x: number; y: number } | null>(null);
+
   const onPointerDown = (e: React.PointerEvent) => {
     const { ui, project } = store.getState();
     if (pointer.current || e.button !== 0 || ui.playing || ui.recording.phase !== 'idle') return;
@@ -518,6 +557,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     element.setPointerCapture(e.pointerId);
     pointer.current = { id: e.pointerId, generation: store.projectGeneration(), group: Symbol() };
     snapRef.current = null;
+    faceClick.current = null;
 
     if (ui.vectorTool === 'pen') {
       const p = position(e);
@@ -691,6 +731,15 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       lastClick.current = null;
       return;
     }
+    const faceId = (e.target as Element).closest('[data-solid-face-id]')?.getAttribute('data-solid-face-id');
+    const solidObject = project.objects.find((o) => o.id === root && o.solid);
+    if (selectTool && faceId && solidObject && ui.selection === root) {
+      faceClick.current = { objectId: root, faceId, x: e.clientX, y: e.clientY };
+      lastClick.current = null;
+      dragRef.current = { kind: 'root', id: root, sx: e.clientX, sy: e.clientY, ox: solidObject.x, oy: solidObject.y };
+      snapRef.current = buildSnapContext(rt, [root], W, H);
+      return;
+    }
     actions.select(id);
     // Doble clic (o herramienta Selección Directa) sobre una ecuación: edición de términos.
     const formula = project.objects.find((o) => o.id === id && o.kind === 'formula' && !o.vector);
@@ -732,6 +781,14 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
       const p = position(e);
       setPenView({ nodes: pen.current, cursor: e.shiftKey && last ? snap45(last, p) : p });
       return;
+    }
+    if (!active) {
+      const { ui } = store.getState();
+      const el = (e.target as Element).closest('[data-solid-face-id]');
+      const objectId = el?.closest<HTMLElement>('[data-mm-obj]')?.dataset.mmObj;
+      const faceId = el?.getAttribute('data-solid-face-id');
+      const next = objectId && faceId && objectId === ui.selection && !ui.vectorTool ? { objectId, faceId } : null;
+      if (next?.objectId !== ui.solidFaceHover?.objectId || next?.faceId !== ui.solidFaceHover?.faceId) store.setUi({ solidFaceHover: next });
     }
     if (!active || active.id !== e.pointerId || active.generation !== store.projectGeneration()) return;
     if (pen.current && penDrag.current !== null) {
@@ -953,6 +1010,12 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
     const active = pointer.current;
     if (!active || active.id !== event.pointerId) return;
     penDrag.current = null;
+    const face = faceClick.current;
+    faceClick.current = null;
+    if (face && event.type === 'pointerup' && active.generation === store.projectGeneration()
+      && Math.hypot(event.clientX - face.x, event.clientY - face.y) < 4) {
+      store.setUi({ solidFace: { objectId: face.objectId, faceId: face.faceId } });
+    }
     if (event.type === 'pointerup' && dragRef.current?.kind === 'vertex' && active.generation === store.projectGeneration()) {
       moveVertex(dragRef.current, event, active.group);
     }
@@ -1010,6 +1073,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
           onLostPointerCapture={endDrag}
+          onPointerLeave={() => store.setUi({ solidFaceHover: null })}
           style={{
             width: W,
             height: H,
@@ -1077,6 +1141,7 @@ export function Stage({ viewportScale }: { viewportScale: number }) {
           {/* Elementos de interfaz del editor: no existen durante la reproducción ni la grabación */}
           {!hideUi && (
             <div className="mm-ui pointer-events-none absolute inset-0">
+              <SolidFaceHighlight stageRef={stageRef} width={W} height={H} />
               {showGuides && (
                 <>
                   <div className="absolute top-0 bottom-0 left-1/2 w-px bg-white/15" />

@@ -17,8 +17,10 @@ import { NumberInput, btn, input } from './ui';
  */
 export type ParamPatch = Record<string, ClipParams[string] | undefined>;
 
-export function ColorChangeFields({ value, onChange, compact }: {
+export function ColorChangeFields({ value, onChange, compact, fillOnly }: {
   value: ClipParams; onChange: (patch: ParamPatch) => void; compact?: boolean;
+  /** Las caras de un sólido no tienen trazo propio. */
+  fillOnly?: boolean;
 }) {
   const hex = (v: unknown, fallback: string) => (typeof v === 'string' && /^#[\da-f]{6}$/i.test(v) ? v : fallback);
   const fillOn = value.fillEnabled !== false && typeof value.targetFillColor === 'string';
@@ -47,7 +49,7 @@ export function ColorChangeFields({ value, onChange, compact }: {
           disabled={!fillOn || !opacityOn} ariaLabel="Opacidad de relleno objetivo (%)"
           onChange={(v) => onChange({ targetFillOpacity: Math.min(1, Math.max(0, v / 100)) })} />
       </label>
-      <label className={row} title="Nuevo color de trazo / contorno, también para líneas, flechas y puntas (targetStrokeColor)">
+      {!fillOnly && <label className={row} title="Nuevo color de trazo / contorno, también para líneas, flechas y puntas (targetStrokeColor)">
         <span className="flex items-center gap-1">
           <input type="checkbox" checked={strokeOn}
             onChange={(e) => onChange({ strokeEnabled: e.target.checked, targetStrokeColor: hex(value.targetStrokeColor, '#ffff00') })} />
@@ -55,8 +57,8 @@ export function ColorChangeFields({ value, onChange, compact }: {
         </span>
         <input type="color" className={swatch} aria-label="Nuevo color de trazo" disabled={!strokeOn}
           value={hex(value.targetStrokeColor, '#ffff00')} onChange={(e) => onChange({ targetStrokeColor: e.target.value, strokeEnabled: true })} />
-      </label>
-      {strokeOn && (
+      </label>}
+      {!fillOnly && strokeOn && (
         <label className={row} title="Grosor del trazo al terminar, en px (targetStrokeWidth). En glifos crece hacia fuera">
           <span>Grosor (px)</span>
           <NumberInput className={`${input} w-14`} value={typeof value.targetStrokeWidth === 'number' ? value.targetStrokeWidth : 2} min={0.5} max={20} step={0.5}
@@ -377,14 +379,23 @@ function ClipEditor() {
             }} />
         </label>
       )}
-      {clip.type === 'indicate' && (
+      {clip.type === 'indicate' && solidSubElementOf(clip)?.kind === 'face' && (
+        <label className="flex items-center gap-1">
+          Destello
+          <input type="color" className="h-6 w-8 cursor-pointer rounded border border-bezel bg-transparent" aria-label="Color del destello de la cara"
+            value={/^#[\da-f]{6}$/i.test(String(clip.parameters.color)) ? String(clip.parameters.color) : '#ffff00'}
+            onPointerDown={startGroup} onFocus={startGroup}
+            onChange={(e) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, color: e.target.value } }, pickGroup({ color: e.target.value }))} />
+        </label>
+      )}
+      {clip.type === 'indicate' && solidSubElementOf(clip)?.kind !== 'face' && (
         <label className="flex items-center gap-1">
           Escala
           <NumberInput className={`${input} w-14`} value={typeof clip.parameters.scale === 'number' ? clip.parameters.scale : 1.3} min={0.1} step={0.1}
             onChange={(v) => actions.updateClip(clip.id, { parameters: { ...clip.parameters, scale: v } })} ariaLabel="Escala del énfasis" />
         </label>
       )}
-      {clip.type === 'indicate' && (
+      {clip.type === 'indicate' && solidSubElementOf(clip)?.kind !== 'face' && (
         <IndicateFields value={clip.parameters} onPickStart={startGroup}
           onChange={(patch) => actions.updateClip(clip.id, { parameters: patchParams(clip.parameters, patch) }, pickGroup(patch))} />
       )}
@@ -459,7 +470,7 @@ function ClipEditor() {
         </>
       )}
       {clip.type === 'colorChange' && (
-        <ColorChangeFields value={clip.parameters}
+        <ColorChangeFields value={clip.parameters} fillOnly={solidSubElementOf(clip)?.kind === 'face'}
           onChange={(patch) => actions.updateClip(clip.id, { parameters: patchParams(clip.parameters, patch) })} />
       )}
       {(clip.type === 'circumscribe' || (clip.type === 'focus' && !focus)) && (

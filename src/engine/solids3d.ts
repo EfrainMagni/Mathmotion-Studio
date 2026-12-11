@@ -18,7 +18,7 @@ export interface SolidAngles { rotX: number; rotY: number; rotZ: number }
 export type Matrix3 = [Vec3, Vec3, Vec3];
 
 /** Cara proyectada (coordenadas de vista, centradas en el sólido). `shade` modula la opacidad del relleno. */
-export interface SolidFace { points: Vec3[]; front: boolean; depth: number; shade: number }
+export interface SolidFace { points: Vec3[]; front: boolean; depth: number; shade: number; id?: string }
 /** Arista o arco: `silhouette` = generatriz o contorno; `guide` = ecuador y meridianos de la esfera. */
 export interface SolidEdge { points: Vec3[]; hidden: boolean; kind: 'edge' | 'rim' | 'silhouette' | 'guide' }
 export interface SolidMesh { faces: SolidFace[]; edges: SolidEdge[] }
@@ -57,9 +57,13 @@ export function normalizeSolid(input: Partial<SolidGeometry> = {}): SolidGeometr
     stroke: color(input.stroke, dflt.stroke),
     strokeWidth: clamp(finite(input.strokeWidth, dflt.strokeWidth), SOLID_LIMITS.strokeWidth.min, SOLID_LIMITS.strokeWidth.max),
     dashedHiddenEdges: typeof input.dashedHiddenEdges === 'boolean' ? input.dashedHiddenEdges : dflt.dashedHiddenEdges,
-    angles: [], labels: [],
+    angles: [], labels: [], faceColors: {},
     labelSize: clamp(finite(input.labelSize, dflt.labelSize), SOLID_LIMITS.labelSize.min, SOLID_LIMITS.labelSize.max),
   };
+  for (const { id } of solidFaces(solid)) {
+    const own = input.faceColors?.[id];
+    if (typeof own === 'string' && HEX.test(own)) solid.faceColors[id] = own;
+  }
   // Se descarta lo que apunta a puntos o dimensiones que este sólido no tiene (p. ej. al cambiar de tipo).
   const refs = new Set(solidPointRefs(solid).map((entry) => entry.ref));
   const text = (v: unknown) => (typeof v === 'string' ? v.slice(0, SOLID_LIMITS.tex) : '');
@@ -167,6 +171,16 @@ export function solidPolyhedron(solid: SolidGeometry): { vertices: Vec3[]; faces
     };
   }
   return null;
+}
+
+/** Caras de la caja en el orden de `solidPolyhedron`. */
+const BOX_FACES = [['front', 'Frontal'], ['back', 'Trasera'], ['right', 'Derecha'], ['left', 'Izquierda'], ['top', 'Superior'], ['bottom', 'Inferior']];
+
+/** Caras planas con identificador estable, en el mismo orden que `solidPolyhedron`. Vacío en las superficies curvas. */
+export function solidFaces(solid: Pick<SolidGeometry, 'type' | 'sides'>): { id: string; name: string }[] {
+  if (solid.type === 'box') return BOX_FACES.map(([id, name]) => ({ id, name }));
+  if (solid.type !== 'pyramid') return [];
+  return [{ id: 'base', name: 'Base' }, ...Array.from({ length: solid.sides }, (_, i) => ({ id: `side-${i}`, name: `Cara lateral ${i + 1}` }))];
 }
 
 // ------------------------------------------------------------------ puntos, dimensiones y presets
@@ -707,7 +721,9 @@ export function solidMesh(solid: SolidGeometry, angles: SolidAngles = solid): So
   if (solid.type === 'sphere') return sphere(solid, m);
   if (solid.type === 'cylinder' || solid.type === 'cone') return revolution(solid, m, solid.type === 'cone');
   const model = solidPolyhedron(solid)!;
-  return polyhedron(model.vertices.map((p) => apply(m, p.x, p.y, p.z)), model.faces);
+  const mesh = polyhedron(model.vertices.map((p) => apply(m, p.x, p.y, p.z)), model.faces);
+  const ids = solidFaces(solid);
+  return { ...mesh, faces: mesh.faces.map((f, i) => ({ ...f, id: ids[i].id })) };
 }
 
 /** Lado del lienzo cuadrado: contiene la esfera circunscrita, así que no cambia al girar (el sólido no «salta»). */
@@ -739,7 +755,7 @@ export function solidSvg(input: SolidGeometry, angles?: SolidAngles): string {
   const curved = solid.type === 'sphere' || solid.type === 'cylinder' || solid.type === 'cone';
 
   const faces = (front: boolean) => mesh.faces.filter((f) => f.front === front).sort((a, b) => a.depth - b.depth)
-    .map((f) => `<path data-solid-face="${front ? 'front' : 'back'}" d="${path(f.points, true)}" fill="${solid.fill}" fill-opacity="${num(clamp(solid.fillOpacity * f.shade, 0, 1))}" stroke="none"/>`)
+    .map((f) => `<path data-solid-face="${front ? 'front' : 'back'}"${f.id ? ` data-solid-face-id="${f.id}"` : ''} d="${path(f.points, true)}" fill="${(f.id && solid.faceColors[f.id]) || solid.fill}" fill-opacity="${num(clamp(solid.fillOpacity * f.shade, 0, 1))}" stroke="none"/>`)
     .join('');
 
   const edges = (hidden: boolean) => {
@@ -877,7 +893,8 @@ export function solidPartPulse(parts: ReadonlyMap<string, SolidPartState>, owner
 }
 
 /** Nombre legible de un sub-elemento: `Ángulo 2`, `Arista AB`, `Altura`, `Vértice C`. */
-export function solidSubName(solid: SolidGeometry | undefined, sub: { kind: 'angle' | 'label'; id: string }): string {
+export function solidSubName(solid: SolidGeometry | undefined, sub: { kind: 'angle' | 'label' | 'face'; id: string }): string {
+  if (sub.kind === 'face') return (solid && solidFaces(solid).find((entry) => entry.id === sub.id)?.name) || `Cara ${sub.id}`;
   if (sub.kind === 'angle') {
     const index = solid?.angles.findIndex((angle) => angle.id === sub.id) ?? -1;
     return index >= 0 ? `Ángulo ${index + 1}` : `Ángulo ${sub.id}`;
@@ -889,4 +906,41 @@ export function solidSubName(solid: SolidGeometry | undefined, sub: { kind: 'ang
   if (kind === 'edge') return `Arista ${key.split('-').map((i) => nameOf(`v${i}`).replace('Vértice ', '')).join('')}`;
   if (kind === 'dim') return solidDimensions(solid).find((entry) => entry.key === key)?.label ?? sub.id;
   return nameOf(key);
+}
+
+/** Mezclas de relleno de una cara en un instante: `[destino, cantidad]`, en orden de inicio de los clips. */
+export interface SolidFacePaint { fill: [string, number][]; opacity: [number, number][]; glow: number }
+
+/**
+ * Pintura de una cara con `Indicate` o «Cambiar Color» propios; `null` si no los tiene (la pinta el sólido). Incluye
+ * los del sólido completo para que manden por orden de inicio. Mismas curvas que el runtime. Función pura de (clips, t).
+ */
+export function solidFacePaint(clips: readonly Clip[], objectId: string, faceId: string, t: number): SolidFacePaint | null {
+  const sub = `solid-face:${faceId}`;
+  const mine = clips.filter((c) => c.targetId === objectId && (c.type === 'indicate' || c.type === 'colorChange')
+    && (c.parameters.subElementId === sub || c.parameters.subElementId === undefined));
+  if (!mine.some((c) => c.parameters.subElementId === sub)) return null;
+  const paint: SolidFacePaint = { fill: [], opacity: [], glow: 0 };
+  for (const clip of mine.sort((a, b) => a.start - b.start)) {
+    const raw = (t - clip.start) / clip.duration;
+    const p = clamp(raw, 0, 1);
+    const par = clip.parameters;
+    if (raw < 0) continue;
+    if (clip.type === 'indicate') {
+      const k = p < 0.5 ? 2 * p : 2 - 2 * p;
+      const b = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      if (raw >= 1 || b <= 0) continue;
+      const color = typeof par.color === 'string' && par.color ? par.color : '#ffff00';
+      if (indicateSpecOf(par).useFill) paint.fill.push([color, b]);
+      if (par.subElementId === sub) paint.glow = Math.max(paint.glow, b);
+    } else {
+      const e = par.revertOnEnd === true
+        ? (raw >= 1 ? 0 : p < 0.25 ? smooth(p / 0.25) : p <= 0.75 ? 1 : smooth((1 - p) / 0.25))
+        : smooth(p);
+      if (e <= 0 || par.fillEnabled === false) continue;
+      if (typeof par.targetFillColor === 'string') paint.fill.push([par.targetFillColor, e]);
+      if (typeof par.targetFillOpacity === 'number') paint.opacity.push([clamp(par.targetFillOpacity, 0, 1), e]);
+    }
+  }
+  return paint;
 }

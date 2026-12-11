@@ -1156,18 +1156,19 @@ export function planeSubElementOf(clip: Pick<Clip, 'parameters'>): { kind: Plane
 
 /**
  * Sub-elemento de un sólido 3D al que apunta un clip (`parameters.subElementId`): `solid-angle:<angleId>` o
- * `solid-label:<target>` (`edge:0-1`, `dim:h`, `point:v2`). El sólido es siempre `targetId`, así que al duplicarlo
+ * `solid-label:<target>` (`edge:0-1`, `dim:h`, `point:v2`) o `solid-face:<faceId>` (`base`, `side-0`, `top`…, solo
+ * pirámide y caja). El sólido es siempre `targetId`, así que al duplicarlo
  * los clips de la copia apuntan a la copia. `part` es la clave que usan el SVG, el runtime y Manim.
  */
-export const SOLID_SUB_ID = /^solid-(?:angle:([A-Za-z0-9_-]{1,40})|label:((?:dim|edge|point):[A-Za-z0-9_-]{1,32}))$/;
-export type SolidSubElement = { kind: 'angle' | 'label'; id: string; part: string };
+export const SOLID_SUB_ID = /^solid-(?:angle:([A-Za-z0-9_-]{1,40})|label:((?:dim|edge|point):[A-Za-z0-9_-]{1,32})|face:(base|side-[0-5]|top|bottom|front|back|left|right))$/;
+export type SolidSubElement = { kind: 'angle' | 'label' | 'face'; id: string; part: string };
 
 export function solidSubElementOf(clip: Pick<Clip, 'parameters'>): SolidSubElement | null {
   const raw = clip.parameters.subElementId;
   const match = typeof raw === 'string' ? SOLID_SUB_ID.exec(raw) : null;
   if (!match) return null;
-  const kind = match[1] !== undefined ? 'angle' : 'label';
-  const id = match[1] ?? match[2];
+  const kind = match[1] !== undefined ? 'angle' : match[2] !== undefined ? 'label' : 'face';
+  const id = match[1] ?? match[2] ?? match[3];
   return { kind, id, part: `${kind}:${id}` };
 }
 
@@ -1371,11 +1372,13 @@ export interface SolidGeometry {
   labels: SolidLabel[];
   /** Tamaño de letra de las etiquetas (px del objeto). */
   labelSize: number;
+  /** Color de relleno propio por cara (`faceId` → hex); las que no figuran usan `fill`. */
+  faceColors: Record<string, string>;
 }
 export const SOLID_DEFAULTS: SolidGeometry = {
   type: 'box', w: 220, d: 220, h: 220, r: 120, sides: 4, rotX: 22, rotY: -30, rotZ: 0,
   fill: '#58C4DD', fillOpacity: 0.28, stroke: '#FFFFFF', strokeWidth: 3, dashedHiddenEdges: true,
-  angles: [], labels: [], labelSize: 28,
+  angles: [], labels: [], labelSize: 28, faceColors: {},
 };
 export const SOLID_LIMITS = {
   size: { min: 10, max: 1600 }, angle: { min: -180, max: 180 }, strokeWidth: { min: 0, max: 20 }, spin: { min: -3600, max: 3600 },

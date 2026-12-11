@@ -3,7 +3,7 @@ import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
 import { planeSvg } from './cartesianPlane';
-import { solidAnglesAt, solidPartEntrance, solidPartPulse, solidPartsAt, solidSvg, type SolidPartState } from './solids3d';
+import { solidAnglesAt, solidFacePaint, solidPartEntrance, solidPartPulse, solidPartsAt, solidSvg, type SolidPartState } from './solids3d';
 import { tableGeometry } from './mathTable';
 import {
   clipGlyphs, connectorPlan, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphChar, glyphKey, glyphRuns, matchGlyphs, mixColor,
@@ -1220,10 +1220,42 @@ export class SceneRuntime {
     });
   }
 
+  /**
+   * Caras de pirámides y cajas. Antes de las mezclas del objeto pone el color propio de cada cara; la función devuelta,
+   * después, pinta las que tienen `Indicate` o «Cambiar Color» propios.
+   */
+  private prepareSolidFaces(p: Project, t: number, P: (el: Element) => Props): () => void {
+    const later: (() => void)[] = [];
+    for (const o of p.objects) {
+      const svg = o.solid && this.objs.get(o.id)?.svg;
+      if (!o.solid || !svg) continue;
+      for (const el of Array.from(svg.querySelectorAll('[data-solid-face-id]'))) {
+        const faceId = el.getAttribute('data-solid-face-id')!;
+        const own = o.solid.faceColors?.[faceId];
+        if (own) P(el).fill = own;
+        const paint = solidFacePaint(p.clips, o.id, faceId, t);
+        if (!paint) continue;
+        const info = this.geomInfo(el);
+        const color = P(el).fill ?? info.fill;
+        const opacity = Number(P(el)['fill-opacity'] ?? info.fillOpacity);
+        later.push(() => {
+          const pr = P(el);
+          pr.fill = paint.fill.reduce((c, [to, a]) => mixColor(c, to, a), color);
+          const target = paint.opacity.reduce((v, [to, a]) => v + (to - v) * a, Number.isFinite(opacity) ? opacity : 1);
+          // El destello gana cuerpo y brillo para leerse también con rellenos muy transparentes.
+          pr['fill-opacity'] = String(target + (Math.max(target, 0.85) - target) * paint.glow);
+          if (paint.glow > 0) pr.filter = `brightness(${(1 + 0.35 * paint.glow).toFixed(3)})`;
+        });
+      }
+    }
+    return () => later.forEach((run) => run());
+  }
+
   /** `Create` de un sólido: primero se trazan las aristas (las ocultas con su patrón) y después se rellenan las caras. */
   private animateSolid(svg: SVGSVGElement, progress: number, P: (el: Element) => Props, mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void, parts: ReadonlyMap<string, SolidPartState>) {
     // Los ángulos y etiquetas con entrada propia no siguen el `Create` del sólido.
-    const inherits = (el: Element) => !solidPartEntrance(parts, el.getAttribute('data-solid-part')?.split(' ') ?? ['']);
+    const inherits = (el: Element) => !solidPartEntrance(parts, el.getAttribute('data-solid-part')?.split(' ')
+      ?? [`face:${el.getAttribute('data-solid-face-id')}`]);
     const edges = Array.from(svg.querySelectorAll('[data-solid-edge]')).filter(inherits);
     const lag = 0.06;
     const slice = 1 / (1 + Math.max(0, edges.length - 1) * lag);
@@ -1248,6 +1280,11 @@ export class SceneRuntime {
    * después muestra la fórmula; `Indicate` pulsa (color, grosor y escala) y regresa.
    */
   private animateSolidParts(svg: SVGSVGElement, parts: ReadonlyMap<string, SolidPartState>, P: (el: Element) => Props, mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void) {
+    // FadeIn propio de una cara: oculta hasta que empieza su clip.
+    for (const el of Array.from(svg.querySelectorAll('[data-solid-face-id]'))) {
+      const entrance = parts.get(`face:${el.getAttribute('data-solid-face-id')}`)?.entrance;
+      if (entrance) mul(el, 'opacity', easeOut(entrance.progress), this.baseOpacity(el));
+    }
     const elements = Array.from(svg.querySelectorAll('[data-solid-part]'));
     const ownersOf = (el: Element) => el.getAttribute('data-solid-part')!.split(' ');
     const stroked = new Set(elements.filter((el) => el.hasAttribute('data-solid-edge')).flatMap(ownersOf));
@@ -1415,7 +1452,9 @@ export class SceneRuntime {
     }
 
     this.syncTips(next, P);
+    const paintFaces = this.prepareSolidFaces(p, t, P);
     this.applyColorMix(states, P);
+    paintFaces();
 
     // 2) transformaciones, opacidad y resplandor por nodo hijo
     for (const id of childIds) {
