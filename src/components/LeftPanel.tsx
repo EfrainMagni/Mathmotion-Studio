@@ -1,6 +1,7 @@
 import { VECTOR_LABEL } from '../engine/vector';
 import { useEffect, useRef, useState } from 'react';
 import {
+  Box as SolidIcon,
   Slash, MousePointer, MousePointer2, PenTool, Pentagon, Settings2, Shapes, Type, X,
   ChevronDown,
   ChevronRight,
@@ -21,7 +22,7 @@ import {
 } from 'lucide-react';
 import { actions, selectedObjectIds, store, useStore } from '../store';
 import {
-  SFX_VOLUME_MAX, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, STAGE_SIZES, nextSfxId, type SoundId, type VectorTool,
+  SFX_VOLUME_MAX, SOLID_TYPES, SOUND_CATEGORIES, SOUND_IDS, SOUND_LABEL, SOUND_META, STAGE_SIZES, nextSfxId, type SoundId, type VectorTool,
 } from '../types';
 import { audio, engine } from '../engine';
 import { SAMPLE_SVG, prepareSvg } from '../engine/svgImport';
@@ -605,7 +606,23 @@ const groupOf = (id: string | null) => (id ? TOOL_GROUPS.find((group) => (group.
 const toolTitle = ({ id, label, shortcut }: { id: string; label: string; shortcut: string }) =>
   id === 'line' || id === 'pen' ? `${label} (${shortcut})` : `${label} · ${shortcut}`;
 
+/** Un botón por sólido 3D: se inserta centrado en el lienzo y queda seleccionado. */
+function SolidsSection() {
+  const disabled = useStore((s) => s.ui.playing || s.ui.recording.phase !== 'idle');
+  return (
+    <>
+      {SOLID_TYPES.map(({ id, label }) => (
+        <button key={id} type="button" className={`${btn} w-full justify-start`} disabled={disabled}
+          onClick={() => { store.setUi({ vectorTool: null, pointerTool: 'select' }); actions.addSolid(id); }}>
+          <SolidIcon size={14} aria-hidden="true" /> {label}
+        </button>
+      ))}
+    </>
+  );
+}
+
 const MODULES = [
+  { id: 'solids', label: 'Sólidos 3D', shortcut: '6', icon: SolidIcon, content: SolidsSection },
   { id: 'layers', label: 'Capas / Objetos', shortcut: '2', icon: Layers, content: ObjectsSection },
   { id: 'svg', label: 'Importar SVG', shortcut: '3', icon: FileUp, content: SvgSection },
   { id: 'latex', label: 'Editor LaTeX', shortcut: '4', icon: Sigma, content: LatexSection },
@@ -789,7 +806,8 @@ export function LeftPanel({ visible }: { visible: boolean }) {
   };
   const menuGroup = groupMenu && !disabled ? TOOL_GROUPS.find((group) => group.id === groupMenu.id) : undefined;
   const latexModule = MODULES.find((module) => module.id === 'latex');
-  const bottomModules = MODULES.filter((module) => module.id !== 'latex');
+  const solidsModule = MODULES.find((module) => module.id === 'solids');
+  const bottomModules = MODULES.filter((module) => module.id !== 'latex' && module.id !== 'solids');
 
   return (
     <aside ref={rail} className="studio-left" aria-label="Herramientas y módulos">
@@ -813,6 +831,7 @@ export function LeftPanel({ visible }: { visible: boolean }) {
             title="Tabla matemática (estilo Manim)" disabled={disabled} onClick={insertTable}>
             <TableIcon size={15} aria-hidden="true" />
           </button>
+          {solidsModule && moduleButton(solidsModule)}
           {active === 'polygon' && (
             <button type="button" className="studio-rail-button" disabled={disabled}
               aria-label="Opciones de polígono" title="Opciones de polígono"

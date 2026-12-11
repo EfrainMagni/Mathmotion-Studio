@@ -3,6 +3,7 @@ import { vertexAttributes, vertexGeometry } from './vertices';
 import { arcAsPath, arcCircle, arcEndAngle, arcPoint, gradientId, gradientMarkup, isLinearVector, lineTips, pathLayout, tipLayout } from './vector';
 import { SELECTABLE_SHAPES, prepareSvg } from './svgImport';
 import { planeSvg } from './cartesianPlane';
+import { solidAnglesAt, solidSvg } from './solids3d';
 import { tableGeometry } from './mathTable';
 import {
   clipGlyphs, connectorPlan, directedGlyphClips, directedTargets, entranceScope, findGlyphElements, glyphChar, glyphKey, glyphRuns, matchGlyphs, mixColor,
@@ -25,6 +26,8 @@ const GEOM_TAGS = new Set(['path', 'line', 'circle', 'ellipse', 'rect', 'polylin
 const PLANE_PHASES: Record<string, [number, number]> = { grid: [0, 0.5], axis: [0.3, 0.75], label: [0.55, 0.9], plot: [0.5, 1], 'vector-field': [0.55, 1], point: [0.75, 1] };
 /** Fracción del clip que tarda la onda radial de un campo vectorial en llegar del centro a la flecha más lejana. */
 const VF_WAVE = 0.55;
+/** Fracción de `Create` de un sólido 3D dedicada a trazar las aristas; el resto rellena las caras. */
+const SOLID_EDGE_PHASE = 0.65;
 
 type Props = Record<string, string>;
 
@@ -517,7 +520,8 @@ export class SceneRuntime {
       isRoot: true,
     };
     this.nodes.set(o.id, rootNode);
-    if (o.kind === 'svg') {
+    // Un sólido 3D es una sola pieza: sus caras y aristas se regeneran al girar y no son nodos seleccionables.
+    if (o.kind === 'svg' && !o.solid) {
       svg.querySelectorAll('[data-mm-id]').forEach((el) => {
         const id = el.getAttribute('data-mm-id')!;
         const parentEl = el.parentElement?.closest('[data-mm-id]') ?? null;
@@ -651,7 +655,7 @@ export class SceneRuntime {
     const node = this.nodes.get(id);
     if (!node) return null;
     const object = this.project?.objects.find((entry) => entry.id === node.objId);
-    if (!object || object.kind === 'formula') return null;
+    if (!object || object.kind === 'formula' || object.solid) return null;
     const svg = this.objs.get(node.objId)?.svg;
     // Arco circular: manejadores de inicio y fin (con Selección y con Selección Directa).
     if (object.vector?.tool === 'arc' && object.vector.arc) {
@@ -1046,11 +1050,13 @@ export class SceneRuntime {
         const info = this.geomInfo(el);
         const fill = pr.fill ?? info.fill;
         if (st.fillMix.length && paintable(fill)) pr.fill = chain(fill, st.fillMix);
-        if (st.fillOpacityTo.length) {
+        // Sólidos 3D: el brillo conserva su opacidad y las caras no reciben contorno (lo dan las aristas).
+        const solidFace = el.getAttribute('data-solid-face');
+        if (st.fillOpacityTo.length && solidFace !== 'shine') {
           const base = pr['fill-opacity'] !== undefined ? parseFloat(pr['fill-opacity']) : info.fillOpacity;
           pr['fill-opacity'] = String(st.fillOpacityTo.reduce((v, [to, a]) => v + (to - v) * a, Number.isFinite(base) ? base : 1));
         }
-        if (st.strokeMix.length) this.applyStroke(el, pr, st.strokeMix, st.strokeWidthTo);
+        if (st.strokeMix.length && !solidFace) this.applyStroke(el, pr, st.strokeMix, st.strokeWidthTo);
       }
       const root = n.isRoot ? this.objs.get(id)?.svg : n.el;
       for (const tip of Array.from(root?.querySelectorAll('[data-mm-tip]') ?? [])) {
@@ -1190,11 +1196,54 @@ export class SceneRuntime {
     });
   }
 
+  /**
+   * Rotación 3D animada (`rotate3d`): el SVG del sólido se regenera con los ángulos de ese instante
+   * (`solidAnglesAt`, función pura de t), así que la vista previa y la exportación MP4 coinciden.
+   */
+  private syncSolids(p: Project, t: number) {
+    p.objects.forEach((o, index) => {
+      const rec = this.objs.get(o.id);
+      if (!rec || !o.solid) return;
+      const angles = solidAnglesAt(o.solid, p.clips, o.id, t);
+      const moved = (['rotX', 'rotY', 'rotZ'] as const).some((axis) => Math.abs(angles[axis] - o.solid![axis]) > 0.05);
+      const key = moved ? `${angles.rotX.toFixed(2)}|${angles.rotY.toFixed(2)}|${angles.rotZ.toFixed(2)}` : '';
+      if (rec.view === key) return;
+      const markup = key ? prepareSvg(solidSvg(o.solid, angles), o.id).markup : o.markup;
+      this.unmount(rec);
+      const next = this.mount(o, markup, key);
+      this.objs.set(o.id, next);
+      next.wrapper.style.width = `${o.bw}px`;
+      next.wrapper.style.height = `${o.bh}px`;
+      this.els.layer.insertBefore(next.wrapper, this.els.layer.children[index] ?? null);
+    });
+  }
+
+  /** `Create` de un sólido: primero se trazan las aristas (las ocultas con su patrón) y después se rellenan las caras. */
+  private animateSolid(svg: SVGSVGElement, progress: number, P: (el: Element) => Props, mul: (el: Element, key: 'opacity' | 'fill-opacity', v: number, base: number) => void) {
+    const edges = Array.from(svg.querySelectorAll('[data-solid-edge]'));
+    const lag = 0.06;
+    const slice = 1 / (1 + Math.max(0, edges.length - 1) * lag);
+    const drawn = clamp01(progress / SOLID_EDGE_PHASE);
+    edges.forEach((el, index) => {
+      const info = this.geomInfo(el);
+      const ps = clamp01((drawn - index * lag * slice) / slice);
+      const pr = P(el);
+      if (ps <= 0) { pr['stroke-opacity'] = '0'; return; }
+      if (ps >= 1 || info.dashLen <= 0) return;
+      const dashed = dashedReveal(el.getAttribute('data-mm-dash'), info.dashLen, ps);
+      pr['stroke-dasharray'] = dashed ?? String(info.dashLen);
+      pr['stroke-dashoffset'] = dashed ? '0' : String(info.dashLen * (1 - ps));
+    });
+    const filled = smooth(clamp01((progress - SOLID_EDGE_PHASE) / (1 - SOLID_EDGE_PHASE)));
+    for (const el of Array.from(svg.querySelectorAll('[data-solid-face]'))) mul(el, 'opacity', filled, this.baseOpacity(el));
+  }
+
   renderAt(t: number) {
     this.time = t;
     const p = this.project;
     if (!p) return;
     this.syncPlaneCameras(p, t);
+    this.syncSolids(p, t);
 
     // Invalida medidas cuando cambian estilos de pintura o clips de dibujo.
     const key =
@@ -1460,6 +1509,11 @@ export class SceneRuntime {
       if (n.isRoot && this.project?.objects.some((o) => o.id === id && o.tableData)) {
         const svg = this.objs.get(id)?.svg;
         if (svg) this.animateTable(svg, st.draw, P, mul, reveals.get(id));
+        continue;
+      }
+      if (n.isRoot && this.project?.objects.some((o) => o.id === id && o.solid)) {
+        const svg = this.objs.get(id)?.svg;
+        if (svg) this.animateSolid(svg, st.draw, P, mul);
         continue;
       }
       // Las gráficas y puntos con clip de entrada propio no siguen el `Create` del plano base.
